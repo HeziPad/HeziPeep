@@ -1,0 +1,103 @@
+<script lang="ts">
+  import { onMount } from "svelte";
+  import { getSettings, saveSettings, type SelfInfo, type Settings } from "$lib/api";
+
+  let { me, onSaved }: { me: SelfInfo | null; onSaved: () => void } = $props();
+
+  let form = $state({ name: "", ranges: "", manual: "", ttl: 1 });
+  let error = $state("");
+  let saving = $state(false);
+  let saved = $state(false);
+
+  function fill(s: Settings) {
+    form = { name: s.display_name, ranges: s.scan_ranges.join("\n"), manual: s.manual_peers.join("\n"), ttl: s.multicast_ttl };
+  }
+
+  const lines = (t: string) => t.split("\n").map((l) => l.trim()).filter(Boolean);
+
+  async function save(e: Event) {
+    e.preventDefault();
+    saving = true;
+    error = "";
+    saved = false;
+    try {
+      fill(await saveSettings({
+        display_name: form.name,
+        scan_ranges: lines(form.ranges),
+        manual_peers: lines(form.manual),
+        multicast_ttl: Number(form.ttl) || 1,
+      }));
+      onSaved();
+      saved = true;
+      setTimeout(() => (saved = false), 2500);
+    } catch (err) {
+      error = String(err);
+    } finally {
+      saving = false;
+    }
+  }
+
+  onMount(async () => fill(await getSettings()));
+</script>
+
+<form class="settings" onsubmit={save}>
+  <h2>Settings</h2>
+
+  <label>
+    <span>Your name</span>
+    <input bind:value={form.name} maxlength="64" required />
+    <small class="muted">Other computers see you by this name.</small>
+  </label>
+
+  <label>
+    <span>IP ranges on other subnets</span>
+    <textarea rows="4" bind:value={form.ranges} placeholder={"10.0.2.0/24\n192.168.20.10-192.168.20.60"}></textarea>
+    <small class="muted">One per line. HeziBoop checks these addresses every 5 minutes. Ranges can be up to a /16 (65,536 addresses).</small>
+  </label>
+
+  <label>
+    <span>Specific computers</span>
+    <textarea rows="3" bind:value={form.manual} placeholder={"10.0.5.20\nreception-pc\n10.0.6.4:45455"}></textarea>
+    <small class="muted">One per line: an IP address or computer name, optionally with a port. Checked every 10 seconds.</small>
+  </label>
+
+  <label class="narrow">
+    <span>Multicast hops</span>
+    <input type="number" min="1" max="32" bind:value={form.ttl} />
+    <small class="muted">Leave at 1 unless your routers forward multicast between subnets.</small>
+  </label>
+
+  {#if error}<p class="error">{error}</p>{/if}
+  <div class="actions">
+    <button type="submit" class="primary" disabled={saving}>{saving ? "Saving…" : "Save"}</button>
+    {#if saved}<span class="ok">Saved</span>{/if}
+  </div>
+
+  {#if me}
+    <section class="about">
+      <h3>This computer</h3>
+      <dl>
+        <dt>Fingerprint</dt><dd class="mono">{me.fingerprint}</dd>
+        <dt>Device ID</dt><dd class="mono">{me.id}</dd>
+        <dt>Addresses</dt><dd>{me.ips.join(", ") || "None"}</dd>
+        <dt>Ports</dt><dd>UDP {me.port} (discovery), UDP {me.quic_port} (connections)</dd>
+      </dl>
+      <small class="muted">
+        If other computers can't find or reach this one, allow UDP ports 45454–45457 and 45460–45463 through its firewall.
+      </small>
+    </section>
+  {/if}
+</form>
+
+<style>
+  .settings { max-width: 560px; display: flex; flex-direction: column; gap: 18px; padding: 28px 32px; }
+  label { display: flex; flex-direction: column; gap: 6px; }
+  label > span { font-weight: 600; }
+  label.narrow input { width: 90px; }
+  textarea { resize: vertical; font-family: ui-monospace, "Cascadia Mono", "DejaVu Sans Mono", monospace; font-size: 13px; }
+  .actions { display: flex; align-items: center; gap: 12px; }
+  .ok { color: var(--ok); }
+  .error { color: var(--err); margin: 0; }
+  .about { border-top: 1px solid var(--line); padding-top: 18px; }
+  .about dl { margin: 0 0 10px; }
+</style>

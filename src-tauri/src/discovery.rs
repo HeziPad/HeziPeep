@@ -82,6 +82,7 @@ pub struct Peer {
     pub os: String,
     pub ip: String,
     pub addr: String,
+    pub quic_port: u16,
     pub online: bool,
     pub via: Via,
     pub last_seen_secs: u64,
@@ -130,6 +131,7 @@ impl Discovery {
     pub async fn start(
         cfg: Config,
         id: String,
+        quic_port: u16,
         settings: Settings,
         on_change: impl Fn(Vec<Peer>) + Send + Sync + 'static,
     ) -> Result<Self> {
@@ -141,6 +143,7 @@ impl Discovery {
             name: settings.display_name.clone(),
             os: std::env::consts::OS.into(),
             disc_port: port,
+            quic_port,
             version: env!("CARGO_PKG_VERSION").into(),
         };
         let inner = Arc::new(Inner {
@@ -189,6 +192,14 @@ impl Discovery {
 
     pub fn peers(&self) -> Vec<Peer> {
         self.0.snapshot()
+    }
+
+    pub fn peer(&self, id: &str) -> Option<Peer> {
+        self.0.peers.lock().unwrap().get(id).map(|e| self.0.view(e, Instant::now()))
+    }
+
+    pub fn is_online(&self, id: &str) -> bool {
+        self.0.is_online(id)
     }
 
     pub fn update_settings(&self, new: Settings) {
@@ -360,19 +371,24 @@ impl Inner {
             .lock()
             .unwrap()
             .values()
-            .map(|e| Peer {
-                id: e.info.id.clone(),
-                name: e.info.name.clone(),
-                os: e.info.os.clone(),
-                ip: e.addr.ip().to_string(),
-                addr: e.addr.to_string(),
-                online: e.online,
-                via: e.via,
-                last_seen_secs: (now - e.last_seen).as_secs(),
-            })
+            .map(|e| self.view(e, now))
             .collect();
         v.sort_by(|a, b| b.online.cmp(&a.online).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
         v
+    }
+
+    fn view(&self, e: &Entry, now: Instant) -> Peer {
+        Peer {
+            id: e.info.id.clone(),
+            name: e.info.name.clone(),
+            os: e.info.os.clone(),
+            ip: e.addr.ip().to_string(),
+            addr: e.addr.to_string(),
+            quic_port: e.info.quic_port,
+            online: e.online,
+            via: e.via,
+            last_seen_secs: (now - e.last_seen).as_secs(),
+        }
     }
 
     fn classify(&self, ip: &Ipv4Addr) -> Via {
@@ -647,7 +663,7 @@ mod tests {
     }
 
     async fn start(c: Config, id: &str, s: Settings) -> Discovery {
-        Discovery::start(c, id.into(), s, |_| {}).await.unwrap()
+        Discovery::start(c, id.into(), 0, s, |_| {}).await.unwrap()
     }
 
     async fn wait_for(d: &Discovery, id: &str) -> Peer {

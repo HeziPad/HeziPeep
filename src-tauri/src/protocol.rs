@@ -12,6 +12,9 @@ pub struct PeerInfo {
     pub name: String,
     pub os: String,
     pub disc_port: u16,
+    /// QUIC port for connections; 0 = none.
+    #[serde(default)]
+    pub quic_port: u16,
     pub version: String,
 }
 
@@ -82,6 +85,7 @@ mod tests {
             name: "desk".into(),
             os: "linux".into(),
             disc_port: 45454,
+            quic_port: 45460,
             version: "0.1.0".into(),
         }
     }

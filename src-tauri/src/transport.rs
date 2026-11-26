@@ -1,0 +1,257 @@
+//! Encrypted QUIC connections between devices: one connection per peer, reused
+//! for everything. Each request/response pair runs on its own bidirectional stream.
+
+use crate::discovery::Discovery;
+use crate::store::Store;
+use crate::{identity, tls};
+use anyhow::{anyhow, bail, Context, Result};
+use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
+use quinn::{Connection, Endpoint};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+use tokio::time::timeout;
+
+pub const QUIC_BASE_PORT: u16 = 45460;
+pub const QUIC_PORT_SPAN: u16 = 4;
+
+const KIND_RPC: u8 = 1;
+const MAX_RPC: usize = 256 * 1024;
+const DIAL_TIMEOUT: Duration = Duration::from_secs(5);
+const RPC_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(tag = "t", rename_all = "snake_case")]
+pub enum Request {
+    Chat { id: String, ts: i64, text: String },
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(tag = "t", rename_all = "snake_case")]
+pub enum Response {
+    Ok,
+    Error { message: String },
+}
+
+/// Handles a request from the (verified) peer with the given id.
+pub type Handler = Arc<dyn Fn(String, Request) -> Response + Send + Sync>;
+
+struct Link {
+    conn: Connection,
+    dialer: String,
+}
+
+struct Inner {
+    endpoint: Endpoint,
+    port: u16,
+    my_id: String,
+    creds: tls::Credentials,
+    disc: OnceLock<Discovery>,
+    store: Arc<Store>,
+    links: Mutex<HashMap<String, Link>>,
+    dial_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    handler: OnceLock<Handler>,
+}
+
+#[derive(Clone)]
+pub struct Transport(Arc<Inner>);
+
+fn transport_config() -> Arc<quinn::TransportConfig> {
+    let mut t = quinn::TransportConfig::default();
+    t.keep_alive_interval(Some(Duration::from_secs(4)));
+    t.max_idle_timeout(Some(Duration::from_secs(15).try_into().expect("valid idle timeout")));
+    Arc::new(t)
+}
+
+impl Transport {
+    /// Bind the first free UDP port in `base..base+span`. Must run inside a tokio runtime.
+    pub fn bind(base: u16, span: u16, my_id: String, creds: tls::Credentials, store: Arc<Store>) -> Result<Self> {
+        let mut server = quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls::server_config(&creds)?)?));
+        server.transport_config(transport_config());
+        let mut last_err = None;
+        for port in base..base + span {
+            match Endpoint::server(server.clone(), SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port)) {
+                Ok(endpoint) => {
+                    log::info!("connections on UDP {port}");
+                    return Ok(Self(Arc::new(Inner {
+                        endpoint,
+                        port,
+                        my_id,
+                        creds,
+                        disc: OnceLock::new(),
+                        store,
+                        links: Mutex::default(),
+                        dial_locks: Mutex::default(),
+                        handler: OnceLock::new(),
+                    })));
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        bail!("UDP ports {base}-{} are all in use ({:?})", base + span - 1, last_err)
+    }
+
+    pub fn port(&self) -> u16 {
+        self.0.port
+    }
+
+    /// Finish wiring and start accepting connections.
+    pub fn start(&self, disc: Discovery, handler: Handler) {
+        let _ = self.0.disc.set(disc);
+        let _ = self.0.handler.set(handler);
+        let t = self.clone();
+        tokio::spawn(async move {
+            while let Some(incoming) = t.0.endpoint.accept().await {
+                let t = t.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = t.accept(incoming).await {
+                        log::info!("rejected incoming connection: {e:#}");
+                    }
+                });
+            }
+        });
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))] // used by tests; the UI will show it later
+    pub fn is_connected(&self, peer_id: &str) -> bool {
+        self.0.live(peer_id).is_some()
+    }
+
+    async fn accept(&self, incoming: quinn::Incoming) -> Result<()> {
+        let conn = timeout(DIAL_TIMEOUT, incoming).await??;
+        let id = identity::device_id(&tls::peer_key(&conn)?);
+        self.adopt(conn, id.clone(), id)?;
+        Ok(())
+    }
+
+    async fn connect(&self, peer_id: &str) -> Result<Connection> {
+        if let Some(c) = self.0.live(peer_id) {
+            return Ok(c);
+        }
+        let lock = self.0.dial_locks.lock().unwrap().entry(peer_id.to_string()).or_default().clone();
+        let _guard = lock.lock().await;
+        if let Some(c) = self.0.live(peer_id) {
+            return Ok(c);
+        }
+        let disc = self.0.disc.get().ok_or_else(|| anyhow!("not started"))?;
+        let peer = disc.peer(peer_id).filter(|p| p.online).ok_or_else(|| anyhow!("{peer_id} is not online"))?;
+        if peer.quic_port == 0 {
+            bail!("{} runs an older HeziBoop without connections", peer.name);
+        }
+        let addr = SocketAddr::new(peer.ip.parse()?, peer.quic_port);
+        let mut cfg = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls::client_config(&self.0.creds, peer_id)?)?));
+        cfg.transport_config(transport_config());
+        let conn = timeout(DIAL_TIMEOUT, self.0.endpoint.connect_with(cfg, addr, tls::SERVER_NAME)?)
+            .await
+            .context("connection timed out")??;
+        self.adopt(conn, peer_id.to_string(), self.0.my_id.clone())
+    }
+
+    /// Pin the peer's key and register the connection, resolving duplicates when both
+    /// sides dialed at once: the connection dialed by the smaller id wins.
+    fn adopt(&self, conn: Connection, peer_id: String, dialer: String) -> Result<Connection> {
+        let key = tls::peer_key(&conn)?;
+        if identity::device_id(&key) != peer_id {
+            conn.close(2u32.into(), b"wrong identity");
+            bail!("peer key does not match {peer_id}");
+        }
+        let (name, os) = self
+            .0
+            .disc
+            .get()
+            .and_then(|d| d.peer(&peer_id))
+            .map(|p| (p.name, p.os))
+            .unwrap_or_default();
+        if let Err(e) = self.0.store.pin(&peer_id, &key, &name, &os) {
+            conn.close(3u32.into(), b"key changed");
+            return Err(e);
+        }
+
+        let preferred = std::cmp::min(self.0.my_id.clone(), peer_id.clone());
+        let mut links = self.0.links.lock().unwrap();
+        if let Some(old) = links.get(&peer_id) {
+            if old.conn.close_reason().is_none() && old.dialer == preferred && dialer != preferred {
+                conn.close(1u32.into(), b"duplicate");
+                return Ok(old.conn.clone());
+            }
+            if old.conn.stable_id() != conn.stable_id() {
+                old.conn.close(1u32.into(), b"duplicate");
+            }
+        }
+        log::info!("connected to {name} ({peer_id})");
+        links.insert(peer_id.clone(), Link { conn: conn.clone(), dialer });
+        drop(links);
+        tokio::spawn(self.clone().serve(conn.clone(), peer_id));
+        Ok(conn)
+    }
+
+    async fn serve(self, conn: Connection, peer_id: String) {
+        while let Ok((send, recv)) = conn.accept_bi().await {
+            let t = self.clone();
+            let id = peer_id.clone();
+            tokio::spawn(async move {
+                if let Err(e) = t.handle_stream(id, send, recv).await {
+                    log::debug!("stream error: {e:#}");
+                }
+            });
+        }
+        let mut links = self.0.links.lock().unwrap();
+        if links.get(&peer_id).is_some_and(|l| l.conn.stable_id() == conn.stable_id()) {
+            links.remove(&peer_id);
+            log::info!("disconnected from {peer_id}");
+        }
+    }
+
+    async fn handle_stream(&self, peer_id: String, mut send: quinn::SendStream, mut recv: quinn::RecvStream) -> Result<()> {
+        let mut kind = [0u8; 1];
+        recv.read_exact(&mut kind).await?;
+        match kind[0] {
+            KIND_RPC => {
+                let body = timeout(RPC_TIMEOUT, recv.read_to_end(MAX_RPC)).await??;
+                let resp = match serde_json::from_slice::<Request>(&body) {
+                    Ok(req) => match self.0.handler.get() {
+                        Some(h) => h(peer_id, req),
+                        None => Response::Error { message: "not ready".into() },
+                    },
+                    Err(_) => Response::Error { message: "unknown request".into() },
+                };
+                send.write_all(&serde_json::to_vec(&resp)?).await?;
+                send.finish()?;
+                Ok(())
+            }
+            other => bail!("unknown stream kind {other}"),
+        }
+    }
+
+    pub async fn request(&self, peer_id: &str, req: &Request) -> Result<Response> {
+        let conn = self.connect(peer_id).await?;
+        let r = timeout(RPC_TIMEOUT, async {
+            let (mut send, mut recv) = conn.open_bi().await?;
+            send.write_all(&[KIND_RPC]).await?;
+            send.write_all(&serde_json::to_vec(req)?).await?;
+            send.finish()?;
+            let body = recv.read_to_end(MAX_RPC).await?;
+            Ok::<_, anyhow::Error>(serde_json::from_slice::<Response>(&body)?)
+        })
+        .await
+        .context("request timed out")
+        .and_then(|r| r);
+        if r.is_err() && conn.close_reason().is_some() {
+            self.0.links.lock().unwrap().retain(|_, l| l.conn.stable_id() != conn.stable_id());
+        }
+        r
+    }
+}
+
+impl Inner {
+    fn live(&self, peer_id: &str) -> Option<Connection> {
+        self.links
+            .lock()
+            .unwrap()
+            .get(peer_id)
+            .filter(|l| l.conn.close_reason().is_none())
+            .map(|l| l.conn.clone())
+    }
+}
