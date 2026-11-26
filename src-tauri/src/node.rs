@@ -2,7 +2,9 @@
 
 use crate::chat::{Chat, OnMessage};
 use crate::discovery::{self, Discovery, Via};
+use crate::capture::ScreenSource;
 use crate::devices::AudioBackend;
+use crate::screen::{Screen, ShareView};
 use crate::files::Files;
 use crate::voice::{CallView, Devices, Voice};
 use crate::identity::Identity;
@@ -59,7 +61,14 @@ pub struct Node {
     pub chat: Chat,
     pub files: Files,
     pub voice: Voice,
+    pub screen: Screen,
     pub store: Arc<Store>,
+}
+
+/// Platform media: sound devices and screen capture.
+pub struct Media {
+    pub audio: Arc<dyn AudioBackend>,
+    pub screen: Arc<dyn ScreenSource>,
 }
 
 /// Callbacks into the UI.
@@ -68,6 +77,7 @@ pub struct Events {
     pub on_message: Box<dyn Fn(&Message) + Send + Sync>,
     pub on_transfer: Box<dyn Fn(&Transfer) + Send + Sync>,
     pub on_call: Box<dyn Fn(&CallView) + Send + Sync>,
+    pub on_share: Box<dyn Fn(&ShareView) + Send + Sync>,
 }
 
 pub fn peer_views(found: Vec<discovery::Peer>, store: &Store) -> Vec<PeerView> {
@@ -125,10 +135,11 @@ impl Node {
         store: Arc<Store>,
         settings: Settings,
         download_dir: PathBuf,
-        audio: Arc<dyn AudioBackend>,
+        media: Media,
         events: Events,
     ) -> Result<Self> {
-        let Events { on_peers, on_message, on_transfer, on_call } = events;
+        let Events { on_peers, on_message, on_transfer, on_call, on_share } = events;
+        let Media { audio, screen: screen_source } = media;
         let devices = Devices {
             input: settings.input_device.clone(),
             output: settings.output_device.clone(),
@@ -145,7 +156,10 @@ impl Node {
         let chat = Chat::new(store.clone(), transport.clone(), disc.clone(), on_message);
         let files = Files::new(store.clone(), transport.clone(), disc.clone(), download_dir, Arc::from(on_transfer));
         let voice = Voice::new(transport.clone(), audio, devices, Arc::from(on_call));
-        let (c, f, v) = (chat.clone(), files.clone(), voice.clone());
+        let screen = Screen::new(transport.clone(), screen_source, Arc::from(on_share));
+        let (c, f, v, sc) = (chat.clone(), files.clone(), voice.clone(), screen.clone());
+        let sc2 = screen.clone();
+        let screen_stream: StreamHandler = Arc::new(move |from, send, recv| Box::pin(sc2.clone().serve(from, send, recv)));
         let v2 = voice.clone();
         let datagrams: DatagramHandler = Arc::new(move |from, d| v2.on_datagram(from, d));
         let f2 = files.clone();
@@ -159,14 +173,16 @@ impl Node {
                 Request::CallInvite { id } => v.on_invite(&from, id),
                 Request::CallAnswer { id, accept } => v.on_answer(&from, id, accept),
                 Request::CallEnd { id } => v.on_end(&from, &id),
+                Request::ScreenOffer { id } => sc.on_offer(&from, id),
+                Request::ScreenStop { id } => sc.on_stop(&from, &id),
             }),
-            HashMap::from([(transport::KIND_FILE, file_stream)]),
+            HashMap::from([(transport::KIND_FILE, file_stream), (transport::KIND_SCREEN, screen_stream)]),
             datagrams,
         );
         chat.start();
         files.start();
         voice.start();
-        Ok(Self { disc, transport, chat, files, voice, store })
+        Ok(Self { disc, transport, chat, files, voice, screen, store })
     }
 
     pub fn peers(&self) -> Vec<PeerView> {
@@ -202,6 +218,7 @@ mod tests {
         inbox: Arc<Mutex<Vec<Message>>>,
         transfers: Arc<Mutex<Vec<Transfer>>>,
         calls: Arc<Mutex<Vec<CallView>>>,
+        shares: Arc<Mutex<Vec<ShareView>>>,
         played: Arc<Mutex<Vec<f32>>>,
         downloads: PathBuf,
     }
@@ -209,6 +226,10 @@ mod tests {
     impl TestNode {
         fn last_transfer(&self) -> Option<Transfer> {
             self.transfers.lock().unwrap().last().cloned()
+        }
+
+        fn last_share(&self) -> Option<ShareView> {
+            self.shares.lock().unwrap().last().cloned()
         }
 
         fn last_call(&self) -> Option<CallView> {
@@ -260,7 +281,8 @@ mod tests {
         let transfers = Arc::new(Mutex::new(Vec::new()));
         let calls = Arc::new(Mutex::new(Vec::new()));
         let played = Arc::new(Mutex::new(Vec::new()));
-        let (i, t, cl) = (inbox.clone(), transfers.clone(), calls.clone());
+        let shares = Arc::new(Mutex::new(Vec::new()));
+        let (i, t, cl, sh) = (inbox.clone(), transfers.clone(), calls.clone(), shares.clone());
         let settings = Settings { display_name: name.into(), voice_processing: false, ..Settings::default() };
         let downloads = std::env::temp_dir().join(format!("heziboop-dl-{}-{}", std::process::id(), id.id));
         let _ = std::fs::remove_dir_all(&downloads);
@@ -269,10 +291,11 @@ mod tests {
             on_message: Box::new(move |m| i.lock().unwrap().push(m.clone())),
             on_transfer: Box::new(move |x| t.lock().unwrap().push(x.clone())),
             on_call: Box::new(move |x| cl.lock().unwrap().push(x.clone())),
+            on_share: Box::new(move |x| sh.lock().unwrap().push(x.clone())),
         };
-        let audio = Arc::new(FakeAudio { played: played.clone() });
-        let node = Node::start(c, id, Arc::new(Store::memory()), settings, downloads.clone(), audio, events).await.unwrap();
-        TestNode { node, inbox, transfers, calls, played, downloads }
+        let media = Media { audio: Arc::new(FakeAudio { played: played.clone() }), screen: Arc::new(crate::capture::FakeSource) };
+        let node = Node::start(c, id, Arc::new(Store::memory()), settings, downloads.clone(), media, events).await.unwrap();
+        TestNode { node, inbox, transfers, calls, shares, played, downloads }
     }
 
     fn test_file(name: &str, len: usize) -> (PathBuf, Vec<u8>) {
@@ -399,6 +422,47 @@ mod tests {
         a.node.voice.hang_up();
         until("ended at B", || b.last_call().is_some_and(|x| x.status == Status::Ended && x.ended_reason.as_deref() == Some("They hung up."))).await;
         assert!(a.node.voice.current().is_none() && b.node.voice.current().is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn screen_share_end_to_end() {
+        use crate::screen::Status;
+        let (ia, ib) = (ident(13), ident(14));
+        let a = start(cfg(53454, 53460), &ia, "A").await;
+        let b = start(cfg(53454, 53460), &ib, "B").await;
+        until("discovery", || a.node.disc.is_online(&ib.id) && b.node.disc.is_online(&ia.id)).await;
+
+        let share = a.node.screen.start_share(&ib.id).await.unwrap();
+        assert_eq!(share.status, Status::Sharing);
+        assert!(a.node.screen.start_share(&ib.id).await.is_err(), "one share at a time");
+        until("offer at B", || b.last_share().is_some_and(|s| s.id == share.id && s.status == Status::Offered)).await;
+
+        b.node.screen.watch(&share.id).unwrap();
+        until("viewer counted", || a.last_share().is_some_and(|s| s.viewers == 1)).await;
+        until("first frame", || b.node.screen.frame(&share.id, 0).is_some()).await;
+
+        // Frames keep coming, with the right size and colours.
+        let f1 = b.node.screen.frame(&share.id, 0).unwrap();
+        let seq1 = u32::from_le_bytes(f1[0..4].try_into().unwrap());
+        until("more frames", || b.node.screen.frame(&share.id, seq1).is_some()).await;
+        let f = b.node.screen.frame(&share.id, 0).unwrap();
+        let (w, h) = (u32::from_le_bytes(f[4..8].try_into().unwrap()), u32::from_le_bytes(f[8..12].try_into().unwrap()));
+        assert_eq!((w, h), (640, 360));
+        // Most of the picture is the background colour (Y≈98); the moving bar is white.
+        let ys = &f[12..12 + 640 * 360];
+        let background = ys.iter().filter(|&&y| (y as i32 - 98).abs() <= 6).count();
+        assert!(background > 640 * 360 * 3 / 4, "mostly background colour ({background})");
+
+        // Viewer leaves and comes back.
+        b.node.screen.unwatch(&share.id);
+        until("viewer left", || a.last_share().is_some_and(|s| s.viewers == 0)).await;
+        b.node.screen.watch(&share.id).unwrap();
+        until("viewer back", || a.last_share().is_some_and(|s| s.viewers == 1)).await;
+
+        a.node.screen.stop_share();
+        until("ended at B", || b.last_share().is_some_and(|s| s.status == Status::Ended)).await;
+        assert!(b.node.screen.frame(&share.id, 0).is_none());
+        assert!(a.node.screen.list().is_empty() && b.node.screen.list().is_empty());
     }
 
     fn cleanup(nodes: &[&TestNode], files: &[&std::path::Path]) {

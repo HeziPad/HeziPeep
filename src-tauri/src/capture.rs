@@ -1,0 +1,345 @@
+//! Screen capture.
+//!
+//! Linux: xdg-desktop-portal ScreenCast (the desktop shows its own "choose a screen or
+//! window" dialog) + PipeWire for the frames. Works on Wayland and X11.
+//! Other platforms: not implemented yet; they can still watch shared screens.
+
+use anyhow::Result;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use tokio::sync::watch;
+
+pub const CANCELED: &str = "Screen sharing was canceled.";
+
+/// Byte order of a 4-byte pixel in memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PixFmt {
+    Bgrx,
+    Rgbx,
+    Xbgr,
+    Xrgb,
+}
+
+#[derive(Debug)]
+pub struct RawFrame {
+    pub width: usize,
+    pub height: usize,
+    pub stride: usize,
+    pub format: PixFmt,
+    pub data: Vec<u8>,
+}
+
+/// A running capture. Dropping it stops capturing.
+pub struct Capture {
+    /// The latest frame (older ones are dropped automatically).
+    pub frames: watch::Receiver<Option<Arc<RawFrame>>>,
+    /// Becomes true when capture stops by itself (e.g. "Stop sharing" in the desktop's menu).
+    pub closed: watch::Receiver<bool>,
+    pub _stop: Box<dyn Send>,
+}
+
+pub type CaptureFuture = Pin<Box<dyn Future<Output = Result<Capture>> + Send>>;
+
+pub trait ScreenSource: Send + Sync {
+    fn start(&self) -> CaptureFuture;
+}
+
+pub struct SystemSource;
+
+#[cfg(target_os = "linux")]
+impl ScreenSource for SystemSource {
+    fn start(&self) -> CaptureFuture {
+        Box::pin(linux::start())
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+impl ScreenSource for SystemSource {
+    fn start(&self) -> CaptureFuture {
+        Box::pin(async { anyhow::bail!("Sharing your screen from this system isn't supported yet. You can still watch others.") })
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use super::*;
+    use anyhow::anyhow;
+    use ashpd::desktop::screencast::{CursorMode, Screencast, SelectSourcesOptions, SourceType};
+    use ashpd::desktop::{PersistMode, ResponseError, Session};
+    use pipewire as pw;
+    use pw::{properties::properties, spa};
+    use std::os::fd::OwnedFd;
+
+    fn portal_err(e: ashpd::Error) -> anyhow::Error {
+        match e {
+            ashpd::Error::Response(ResponseError::Cancelled) => anyhow!(CANCELED),
+            e => anyhow!("Screen sharing isn't available on this desktop ({e})."),
+        }
+    }
+
+    struct Stop {
+        quit: pw::channel::Sender<()>,
+        session: Option<Session<Screencast>>,
+    }
+
+    impl Drop for Stop {
+        fn drop(&mut self) {
+            let _ = self.quit.send(());
+            if let (Some(s), Ok(rt)) = (self.session.take(), tokio::runtime::Handle::try_current()) {
+                rt.spawn(async move {
+                    let _ = s.close().await;
+                });
+            }
+        }
+    }
+
+    pub async fn start() -> Result<Capture> {
+        let proxy = Screencast::new().await.map_err(portal_err)?;
+        let session = proxy.create_session(Default::default()).await.map_err(portal_err)?;
+        let cursor = match proxy.available_cursor_modes().await {
+            Ok(m) if m.contains(CursorMode::EMBEDDED) => CursorMode::EMBEDDED,
+            _ => CursorMode::HIDDEN,
+        };
+        proxy
+            .select_sources(
+                &session,
+                SelectSourcesOptions::default()
+                    .set_cursor_mode(cursor)
+                    .set_sources(SourceType::MONITOR | SourceType::WINDOW)
+                    .set_multiple(false)
+                    .set_persist_mode(PersistMode::DoNot),
+            )
+            .await
+            .map_err(portal_err)?;
+        let resp = proxy
+            .start(&session, None, Default::default())
+            .await
+            .map_err(portal_err)?
+            .response()
+            .map_err(portal_err)?;
+        let node = resp.streams().first().ok_or_else(|| anyhow!(CANCELED))?.pipe_wire_node_id();
+        let fd = proxy.open_pipe_wire_remote(&session, Default::default()).await.map_err(portal_err)?;
+
+        let (tx, frames) = watch::channel(None);
+        let (closed_tx, closed) = watch::channel(false);
+        let (quit, quit_rx) = pw::channel::channel::<()>();
+        std::thread::Builder::new().name("heziboop-pipewire".into()).spawn(move || {
+            if let Err(e) = run(node, fd, tx, quit_rx) {
+                log::warn!("screen capture stopped: {e}");
+            }
+            let _ = closed_tx.send(true);
+        })?;
+        Ok(Capture { frames, closed, _stop: Box::new(Stop { quit, session: Some(session) }) })
+    }
+
+    struct UserData {
+        format: spa::param::video::VideoInfoRaw,
+        tx: watch::Sender<Option<Arc<RawFrame>>>,
+        streaming: bool,
+    }
+
+    fn run(node: u32, fd: OwnedFd, tx: watch::Sender<Option<Arc<RawFrame>>>, quit: pw::channel::Receiver<()>) -> Result<()> {
+        use spa::param::video::VideoFormat as F;
+        pw::init();
+        let mainloop = pw::main_loop::MainLoopRc::new(None)?;
+        let context = pw::context::ContextRc::new(&mainloop, None)?;
+        let core = context.connect_fd_rc(fd, None)?;
+
+        let ml = mainloop.clone();
+        let _quit = quit.attach(mainloop.loop_(), move |_| ml.quit());
+
+        let stream = pw::stream::StreamRc::new(
+            core,
+            "heziboop-screen",
+            properties! {
+                *pw::keys::MEDIA_TYPE => "Video",
+                *pw::keys::MEDIA_CATEGORY => "Capture",
+                *pw::keys::MEDIA_ROLE => "Screen",
+            },
+        )?;
+
+        let ml = mainloop.clone();
+        let _listener = stream
+            .add_local_listener_with_user_data(UserData { format: Default::default(), tx, streaming: false })
+            .state_changed(move |_, ud, _old, new| match new {
+                pw::stream::StreamState::Streaming => ud.streaming = true,
+                pw::stream::StreamState::Error(e) => {
+                    log::warn!("screen stream error: {e}");
+                    ml.quit();
+                }
+                // The user stopped sharing from the desktop, or the source went away.
+                pw::stream::StreamState::Unconnected if ud.streaming => ml.quit(),
+                _ => {}
+            })
+            .param_changed(|_, ud, id, param| {
+                let Some(param) = param else { return };
+                if id != spa::param::ParamType::Format.as_raw() {
+                    return;
+                }
+                if let Ok((spa::param::format::MediaType::Video, spa::param::format::MediaSubtype::Raw)) =
+                    spa::param::format_utils::parse_format(param)
+                {
+                    if ud.format.parse(param).is_ok() {
+                        log::info!(
+                            "screen capture: {:?} {}x{}",
+                            ud.format.format(),
+                            ud.format.size().width,
+                            ud.format.size().height
+                        );
+                    }
+                }
+            })
+            .process(|stream, ud| {
+                let Some(mut buffer) = stream.dequeue_buffer() else { return };
+                let datas = buffer.datas_mut();
+                let Some(d) = datas.first_mut() else { return };
+                let (offset, size, stride) = (d.chunk().offset() as usize, d.chunk().size() as usize, d.chunk().stride());
+                if size == 0 {
+                    return; // cursor-only or empty update
+                }
+                let format = match ud.format.format() {
+                    F::BGRx | F::BGRA => PixFmt::Bgrx,
+                    F::RGBx | F::RGBA => PixFmt::Rgbx,
+                    F::xBGR | F::ABGR => PixFmt::Xbgr,
+                    F::xRGB | F::ARGB => PixFmt::Xrgb,
+                    _ => return,
+                };
+                let (width, height) = (ud.format.size().width as usize, ud.format.size().height as usize);
+                let stride = if stride > 0 { stride as usize } else { width * 4 };
+                let Some(bytes) = d.data() else { return };
+                let need = stride * height;
+                if width == 0 || height == 0 || offset + need > bytes.len() {
+                    return;
+                }
+                let frame = RawFrame { width, height, stride, format, data: bytes[offset..offset + need].to_vec() };
+                let _ = ud.tx.send(Some(Arc::new(frame)));
+            })
+            .register()?;
+
+        let obj = spa::pod::object!(
+            spa::utils::SpaTypes::ObjectParamFormat,
+            spa::param::ParamType::EnumFormat,
+            spa::pod::property!(spa::param::format::FormatProperties::MediaType, Id, spa::param::format::MediaType::Video),
+            spa::pod::property!(spa::param::format::FormatProperties::MediaSubtype, Id, spa::param::format::MediaSubtype::Raw),
+            spa::pod::property!(
+                spa::param::format::FormatProperties::VideoFormat,
+                Choice,
+                Enum,
+                Id,
+                F::BGRx,
+                F::BGRx,
+                F::BGRA,
+                F::RGBx,
+                F::RGBA,
+                F::xRGB,
+                F::xBGR
+            ),
+            spa::pod::property!(
+                spa::param::format::FormatProperties::VideoSize,
+                Choice,
+                Range,
+                Rectangle,
+                spa::utils::Rectangle { width: 1920, height: 1080 },
+                spa::utils::Rectangle { width: 1, height: 1 },
+                spa::utils::Rectangle { width: 8192, height: 8192 }
+            ),
+            spa::pod::property!(
+                spa::param::format::FormatProperties::VideoFramerate,
+                Choice,
+                Range,
+                Fraction,
+                spa::utils::Fraction { num: 30, denom: 1 },
+                spa::utils::Fraction { num: 0, denom: 1 },
+                spa::utils::Fraction { num: 60, denom: 1 }
+            ),
+        );
+        let values: Vec<u8> = spa::pod::serialize::PodSerializer::serialize(std::io::Cursor::new(Vec::new()), &spa::pod::Value::Object(obj))
+            .map_err(|e| anyhow!("pod: {e:?}"))?
+            .0
+            .into_inner();
+        let mut params = [spa::pod::Pod::from_bytes(&values).ok_or_else(|| anyhow!("bad pod"))?];
+        stream.connect(
+            spa::utils::Direction::Input,
+            Some(node),
+            pw::stream::StreamFlags::AUTOCONNECT | pw::stream::StreamFlags::MAP_BUFFERS,
+            &mut params,
+        )?;
+        mainloop.run();
+        Ok(())
+    }
+}
+
+/// Test source: an animated 640x360 picture at about 20 fps.
+#[cfg(test)]
+pub struct FakeSource;
+
+#[cfg(test)]
+impl ScreenSource for FakeSource {
+    fn start(&self) -> CaptureFuture {
+        Box::pin(async {
+            let (tx, frames) = watch::channel(None);
+            let (closed_tx, closed) = watch::channel(false);
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let s2 = stop.clone();
+            std::thread::spawn(move || {
+                let (w, h) = (640usize, 360usize);
+                let mut t = 0usize;
+                while !s2.load(std::sync::atomic::Ordering::SeqCst) {
+                    let mut data = vec![0u8; w * h * 4];
+                    for y in 0..h {
+                        for x in 0..w {
+                            let i = (y * w + x) * 4;
+                            // Background B=50 G=50 R=200, with a white bar moving across.
+                            let bar = (x + 640 - (t * 8) % 640) % 640 < 40;
+                            let (b, g, r) = if bar { (255, 255, 255) } else { (50, 50, 200) };
+                            data[i..i + 4].copy_from_slice(&[b, g, r, 255]);
+                        }
+                    }
+                    let _ = tx.send(Some(Arc::new(RawFrame { width: w, height: h, stride: w * 4, format: PixFmt::Bgrx, data })));
+                    t += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                let _ = closed_tx.send(true);
+            });
+            struct StopGuard(Arc<std::sync::atomic::AtomicBool>);
+            impl Drop for StopGuard {
+                fn drop(&mut self) {
+                    self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+            Ok(Capture { frames, closed, _stop: Box::new(StopGuard(stop)) })
+        })
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod real_tests {
+    use super::*;
+
+    /// Asks the desktop for a screen (pick one in the dialog), then records 3 seconds
+    /// and encodes it. Run with: cargo test real_screen_capture -- --ignored --nocapture
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn real_screen_capture() {
+        let mut cap = SystemSource.start().await.expect("capture starts");
+        let t0 = std::time::Instant::now();
+        let (mut n, mut info, mut enc, mut encoded, mut enc_ms) = (0, String::new(), None, 0usize, 0f64);
+        while t0.elapsed() < std::time::Duration::from_secs(3) {
+            if tokio::time::timeout(std::time::Duration::from_secs(1), cap.frames.changed()).await.is_err() {
+                continue; // screen didn't change
+            }
+            let Some(f) = cap.frames.borrow_and_update().clone() else { continue };
+            n += 1;
+            info = format!("{}x{} stride {} {:?}", f.width, f.height, f.stride, f.format);
+            let t = std::time::Instant::now();
+            if let Some(e) = crate::video::VideoEncoder::encode(&mut enc, &f, n == 1).unwrap() {
+                encoded += e.data.len();
+            }
+            enc_ms += t.elapsed().as_secs_f64() * 1000.0;
+        }
+        println!("frames: {n} in 3 s ({info}); encode {:.1} ms/frame; {:.2} Mbit/s",
+            enc_ms / n.max(1) as f64, encoded as f64 * 8.0 / 3.0 / 1e6);
+        assert!(n > 0, "got frames");
+    }
+}

@@ -4,10 +4,11 @@
   import SettingsPanel from "$lib/SettingsPanel.svelte";
   import CallBar from "$lib/CallBar.svelte";
   import IncomingCall from "$lib/IncomingCall.svelte";
+  import ShareBar from "$lib/ShareBar.svelte";
   import { getCurrentWindow, UserAttentionType } from "@tauri-apps/api/window";
   import {
-    elapsed, getCall, getPeers, getSelf, onCall, onMessage, onPeers, onTransfer, osLabel, rescan,
-    type CallView, type Peer, type SelfInfo,
+    elapsed, getCall, getPeers, getSelf, getShares, onCall, onMessage, onPeers, onShare, onTransfer, osLabel, rescan,
+    watchShare, type CallView, type Peer, type SelfInfo, type ShareView,
   } from "$lib/api";
 
   let me = $state<SelfInfo | null>(null);
@@ -17,6 +18,17 @@
   let filter = $state("");
   let scanning = $state(false);
   let call = $state<CallView | null>(null);
+  let shares = $state<ShareView[]>([]);
+
+  function handleShare(s: ShareView) {
+    const isNewOffer = !s.outgoing && s.status === "offered" && !shares.some((x) => x.id === s.id);
+    shares = s.status === "ended" ? shares.filter((x) => x.id !== s.id) : [...shares.filter((x) => x.id !== s.id), s];
+    if (s.status === "ended" && s.reason && !s.outgoing) showToast(`${nameOf(s.peer_id)}: ${s.reason}`);
+    // During a call with them, open their screen right away (like a meeting app).
+    if (isNewOffer && call?.status === "active" && call.peer_id === s.peer_id) {
+      watchShare(s.id).catch((e) => showToast(String(e)));
+    }
+  }
   let toast = $state("");
   let toastTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -73,6 +85,8 @@
       await refreshPeers();
       call = await getCall();
       unlisten.push(await onCall(handleCall));
+      shares = await getShares();
+      unlisten.push(await onShare(handleShare));
       unlisten.push(await onPeers((p) => (peers = p)));
       // New messages change unread counts.
       unlisten.push(await onMessage((m) => { if (!m.outgoing) refreshPeers(); }));
@@ -148,11 +162,14 @@
     {#if call && !incoming}
       <CallBar {call} peerName={nameOf(call.peer_id)} />
     {/if}
+    {#each shares as s (s.id)}
+      <ShareBar share={s} peerName={nameOf(s.peer_id)} onError={showToast} />
+    {/each}
     <div class="content">
       {#if showSettings}
         <SettingsPanel {me} onSaved={async () => (me = await getSelf())} />
       {:else if selected}
-        <Chat peer={selected} {me} inCall={call !== null} onChange={refreshPeers} />
+        <Chat peer={selected} {me} inCall={call !== null} sharing={shares.some((s) => s.outgoing)} onChange={refreshPeers} />
       {:else}
         <div class="placeholder muted">
           {peers.length ? "Pick a computer on the left to start chatting." : "Other computers running HeziBoop will appear on the left."}

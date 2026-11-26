@@ -121,6 +121,24 @@ export function elapsed(fromMs: number): string {
   return h ? `${h}:${pad(m % 60)}:${pad(s % 60)}` : `${m}:${pad(s % 60)}`;
 }
 
+export type ShareStatus = "sharing" | "offered" | "watching" | "ended";
+
+export interface ShareView {
+  id: string;
+  peer_id: string;
+  outgoing: boolean;
+  status: ShareStatus;
+  reason: string | null;
+  viewers: number;
+}
+
+export const startShare = (peerId: string) => invoke<ShareView>("start_share", { peerId });
+export const stopShare = () => invoke<void>("stop_share");
+export const getShares = () => invoke<ShareView[]>("get_shares");
+export const watchShare = (id: string) => invoke<void>("watch_share", { id });
+export const screenFrame = (id: string, after: number) => invoke<ArrayBuffer>("screen_frame", { id, after });
+export const onShare = (cb: (s: ShareView) => void): Promise<UnlistenFn> => listen<ShareView>("screen", (e) => cb(e.payload));
+
 export const onTransfer = (cb: (t: Transfer) => void): Promise<UnlistenFn> =>
   listen<Transfer>("transfer", (e) => cb(e.payload));
 

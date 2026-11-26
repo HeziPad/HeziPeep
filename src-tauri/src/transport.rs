@@ -22,6 +22,8 @@ pub const QUIC_PORT_SPAN: u16 = 4;
 const KIND_RPC: u8 = 1;
 /// A file download: the receiver opens it and asks for a file from an offset.
 pub const KIND_FILE: u8 = 2;
+/// A screen-share viewer: the viewer opens it and receives video frames.
+pub const KIND_SCREEN: u8 = 3;
 const MAX_RPC: usize = 256 * 1024;
 const DIAL_TIMEOUT: Duration = Duration::from_secs(5);
 const RPC_TIMEOUT: Duration = Duration::from_secs(15);
@@ -36,6 +38,8 @@ pub enum Request {
     CallInvite { id: String },
     CallAnswer { id: String, accept: bool },
     CallEnd { id: String },
+    ScreenOffer { id: String },
+    ScreenStop { id: String },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]

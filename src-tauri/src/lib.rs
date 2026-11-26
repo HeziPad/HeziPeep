@@ -1,4 +1,5 @@
 mod audio;
+mod capture;
 mod chat;
 mod devices;
 mod discovery;
@@ -6,20 +7,22 @@ mod files;
 mod identity;
 mod node;
 mod protocol;
+mod screen;
 mod ranges;
 mod settings;
 mod store;
 mod tls;
 mod transport;
+mod video;
 mod voice;
 
-use node::{Events, Node, PeerView};
+use node::{Events, Media, Node, PeerView};
 use serde::Serialize;
 use settings::Settings;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use store::{Message, Store, Transfer};
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_opener::OpenerExt;
 
 struct AppState {
@@ -52,16 +55,18 @@ fn err(e: anyhow::Error) -> String {
 
 #[tauri::command]
 fn get_self(state: State<AppState>) -> SelfInfo {
+    // Copy the settings out first: holding the lock while locking it again deadlocks.
+    let settings = state.settings.lock().unwrap().clone();
     SelfInfo {
         id: state.identity.id.clone(),
-        name: state.settings.lock().unwrap().display_name.clone(),
+        name: settings.display_name.clone(),
         fingerprint: state.identity.fingerprint.clone(),
         port: state.node.disc.port(),
         quic_port: state.node.transport.port(),
         ips: state.node.disc.local_ips(),
         os: std::env::consts::OS.into(),
         profile: state.profile.clone(),
-        download_dir: download_dir(&state.settings.lock().unwrap(), &state.default_downloads).to_string_lossy().to_string(),
+        download_dir: download_dir(&settings, &state.default_downloads).to_string_lossy().to_string(),
     }
 }
 
@@ -194,6 +199,55 @@ async fn list_audio_devices() -> devices::DeviceList {
     tauri::async_runtime::spawn_blocking(devices::list).await.unwrap_or_default()
 }
 
+fn viewer_label(share_id: &str) -> String {
+    format!("screen-{share_id}")
+}
+
+#[tauri::command]
+async fn start_share(state: State<'_, AppState>, peer_id: String) -> CmdResult<screen::ShareView> {
+    state.node.screen.start_share(&peer_id).await.map_err(err)
+}
+
+#[tauri::command]
+fn stop_share(state: State<AppState>) {
+    state.node.screen.stop_share();
+}
+
+#[tauri::command]
+fn get_shares(state: State<AppState>) -> Vec<screen::ShareView> {
+    state.node.screen.list()
+}
+
+/// Start receiving a share and show it in its own window.
+#[tauri::command]
+async fn watch_share(app: AppHandle, state: State<'_, AppState>, id: String) -> CmdResult<()> {
+    state.node.screen.watch(&id).map_err(err)?;
+    let label = viewer_label(&id);
+    if let Some(w) = app.get_webview_window(&label) {
+        let _ = w.set_focus();
+        return Ok(());
+    }
+    let peer = state.node.screen.list().into_iter().find(|s| s.id == id).map(|s| s.peer_id).unwrap_or_default();
+    let name = state.node.peers().into_iter().find(|p| p.id == peer).map(|p| p.name).unwrap_or_else(|| "Shared screen".into());
+    WebviewWindowBuilder::new(&app, &label, WebviewUrl::App(format!("viewer?id={id}").into()))
+        .title(format!("{name} — screen"))
+        .inner_size(1280.0, 760.0)
+        .min_inner_size(480.0, 300.0)
+        .build()
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// The newest frame of a share, as raw bytes (empty if nothing newer than `after`).
+/// Async so the multi-megabyte copy stays off the UI thread.
+#[tauri::command]
+async fn screen_frame(state: State<'_, AppState>, id: String, after: u32) -> Result<tauri::ipc::Response, String> {
+    Ok(match state.node.screen.frame(&id, after) {
+        Some(f) => tauri::ipc::Response::new(f.as_ref().clone()),
+        None => tauri::ipc::Response::new(Vec::new()),
+    })
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn,heziboop_lib=info")).init();
@@ -201,6 +255,16 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
+        .on_window_event(|window, event| {
+            // Closing a viewer window stops receiving that share.
+            if let WindowEvent::Destroyed = event {
+                if let Some(id) = window.label().strip_prefix("screen-") {
+                    if let Some(state) = window.app_handle().try_state::<AppState>() {
+                        state.node.screen.unwatch(id);
+                    }
+                }
+            }
+        })
         .setup(|app| {
             // HEZIBOOP_PROFILE=b runs a second, independent copy (own identity, settings and history).
             let profile = std::env::var("HEZIBOOP_PROFILE")
@@ -223,8 +287,13 @@ pub fn run() {
                     Some(p) => format!("HeziBoop ({p})"),
                     None => "HeziBoop".into(),
                 });
-            let (h1, h2, h3, h4) =
-                (app.handle().clone(), app.handle().clone(), app.handle().clone(), app.handle().clone());
+            let (h1, h2, h3, h4, h5) = (
+                app.handle().clone(),
+                app.handle().clone(),
+                app.handle().clone(),
+                app.handle().clone(),
+                app.handle().clone(),
+            );
             let events = Events {
                 on_peers: Box::new(move |peers| {
                     let _ = h1.emit("peers-changed", peers);
@@ -238,6 +307,15 @@ pub fn run() {
                 on_call: Box::new(move |c| {
                     let _ = h4.emit("call", c);
                 }),
+                on_share: Box::new(move |s| {
+                    let _ = h5.emit("screen", s);
+                    // Close the viewer window when the share ends.
+                    if s.status == screen::Status::Ended {
+                        if let Some(w) = h5.get_webview_window(&viewer_label(&s.id)) {
+                            let _ = w.close();
+                        }
+                    }
+                }),
             };
             let node = tauri::async_runtime::block_on(Node::start(
                 node::Config::default(),
@@ -245,7 +323,7 @@ pub fn run() {
                 store,
                 settings.clone(),
                 download_dir(&settings, &default_downloads),
-                Arc::new(devices::CpalBackend),
+                Media { audio: Arc::new(devices::CpalBackend), screen: Arc::new(capture::SystemSource) },
                 events,
             ))?;
 
@@ -276,7 +354,12 @@ pub fn run() {
             hang_up,
             set_muted,
             get_call,
-            list_audio_devices
+            list_audio_devices,
+            start_share,
+            stop_share,
+            get_shares,
+            watch_share,
+            screen_frame
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
