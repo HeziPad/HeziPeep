@@ -2,7 +2,8 @@
 //!
 //! Linux: xdg-desktop-portal ScreenCast (the desktop shows its own "choose a screen or
 //! window" dialog) + PipeWire for the frames. Works on Wayland and X11.
-//! Other platforms: not implemented yet; they can still watch shared screens.
+//! Windows: Windows Graphics Capture with the system picker (Windows 10 1903 or later).
+//! macOS: not implemented yet; it can still watch shared screens.
 
 use anyhow::Result;
 use std::future::Future;
@@ -54,7 +55,14 @@ impl ScreenSource for SystemSource {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+impl ScreenSource for SystemSource {
+    fn start(&self) -> CaptureFuture {
+        Box::pin(windows_impl::start())
+    }
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
 impl ScreenSource for SystemSource {
     fn start(&self) -> CaptureFuture {
         Box::pin(async { anyhow::bail!("Sharing your screen from this system isn't supported yet. You can still watch others.") })
@@ -267,6 +275,129 @@ mod linux {
         )?;
         mainloop.run();
         Ok(())
+    }
+}
+
+#[cfg(windows)]
+mod windows_impl {
+    use super::*;
+    use anyhow::anyhow;
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::System::Threading::GetCurrentThreadId;
+    use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_QUIT};
+    use windows_capture::capture::{Context, GraphicsCaptureApiHandler};
+    use windows_capture::frame::Frame;
+    use windows_capture::graphics_capture_api::InternalCaptureControl;
+    use windows_capture::graphics_capture_picker::{Error as PickError, GraphicsCapturePicker};
+    use windows_capture::settings::{
+        ColorFormat, CursorCaptureSettings, DirtyRegionSettings, DrawBorderSettings, MinimumUpdateIntervalSettings,
+        SecondaryWindowSettings, Settings,
+    };
+
+    type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+    struct Shared {
+        tx: watch::Sender<Option<Arc<RawFrame>>>,
+        closed: watch::Sender<bool>,
+        /// Thread running the capture's message loop (0 until known).
+        thread: Arc<AtomicU32>,
+        stop: Arc<AtomicBool>,
+    }
+
+    struct Handler(Shared);
+
+    impl GraphicsCaptureApiHandler for Handler {
+        type Flags = Shared;
+        type Error = BoxError;
+
+        fn new(ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
+            ctx.flags.thread.store(unsafe { GetCurrentThreadId() }, Ordering::SeqCst);
+            Ok(Self(ctx.flags))
+        }
+
+        fn on_frame_arrived(&mut self, frame: &mut Frame, control: InternalCaptureControl) -> Result<(), Self::Error> {
+            if self.0.stop.load(Ordering::SeqCst) {
+                control.stop();
+                return Ok(());
+            }
+            let mut buf = frame.buffer()?;
+            let (width, height, stride) = (buf.width() as usize, buf.height() as usize, buf.row_pitch() as usize);
+            if width == 0 || height == 0 || stride < width * 4 {
+                return Ok(());
+            }
+            // The last row may be shorter than the pitch.
+            let need = stride * (height - 1) + width * 4;
+            let raw = buf.as_raw_buffer();
+            if raw.len() < need {
+                return Ok(());
+            }
+            let frame = RawFrame { width, height, stride, format: PixFmt::Bgrx, data: raw[..need].to_vec() };
+            let _ = self.0.tx.send(Some(Arc::new(frame)));
+            Ok(())
+        }
+
+        fn on_closed(&mut self) -> Result<(), Self::Error> {
+            // The shared window was closed or the screen went away.
+            let _ = self.0.closed.send(true);
+            Ok(())
+        }
+    }
+
+    struct Stop {
+        thread: Arc<AtomicU32>,
+        stop: Arc<AtomicBool>,
+    }
+
+    impl Drop for Stop {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            let t = self.thread.load(Ordering::SeqCst);
+            if t != 0 {
+                // Ends the capture's message loop even when no new frames arrive.
+                let _ = unsafe { PostThreadMessageW(t, WM_QUIT, WPARAM(0), LPARAM(0)) };
+            }
+        }
+    }
+
+    pub async fn start() -> Result<Capture> {
+        let (tx, frames) = watch::channel(None);
+        let (closed_tx, closed) = watch::channel(false);
+        let thread = Arc::new(AtomicU32::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<Result<()>>();
+        let shared = Shared { tx, closed: closed_tx.clone(), thread: thread.clone(), stop: stop.clone() };
+        // The picked item can't move between threads, so pick and capture on one thread.
+        std::thread::Builder::new().name("heziboop-capture".into()).spawn(move || {
+            let item = match GraphicsCapturePicker::pick_item() {
+                Ok(Some(item)) => item,
+                Ok(None) | Err(PickError::Canceled) => {
+                    let _ = ready_tx.send(Err(anyhow!(CANCELED)));
+                    return;
+                }
+                Err(e) => {
+                    let _ = ready_tx.send(Err(anyhow!("Screen sharing isn't available on this computer ({e}).")));
+                    return;
+                }
+            };
+            let settings = Settings::new(
+                item,
+                CursorCaptureSettings::WithCursor,
+                DrawBorderSettings::Default,
+                SecondaryWindowSettings::Default,
+                MinimumUpdateIntervalSettings::Default,
+                DirtyRegionSettings::Default,
+                ColorFormat::Bgra8,
+                shared,
+            );
+            let _ = ready_tx.send(Ok(()));
+            if let Err(e) = Handler::start(settings) {
+                log::warn!("screen capture stopped: {e}");
+            }
+            let _ = closed_tx.send(true);
+        })?;
+        ready_rx.await.map_err(|_| anyhow!("Screen capture couldn't start."))??;
+        Ok(Capture { frames, closed, _stop: Box::new(Stop { thread, stop }) })
     }
 }
 
