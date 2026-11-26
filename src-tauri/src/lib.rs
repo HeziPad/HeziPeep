@@ -27,9 +27,6 @@ use tauri_plugin_opener::OpenerExt;
 
 struct AppState {
     dir: PathBuf,
-    portable: bool,
-    /// Where the web view keeps its cache (inside `data` in portable mode).
-    webview_dir: Option<PathBuf>,
     default_downloads: PathBuf,
     identity: identity::Identity,
     profile: Option<String>,
@@ -48,7 +45,6 @@ struct SelfInfo {
     os: String,
     profile: Option<String>,
     download_dir: String,
-    portable: bool,
     data_dir: String,
 }
 
@@ -72,7 +68,6 @@ async fn get_self(state: State<'_, AppState>) -> CmdResult<SelfInfo> {
         os: std::env::consts::OS.into(),
         profile: state.profile.clone(),
         download_dir: download_dir(&settings, &state.default_downloads).to_string_lossy().to_string(),
-        portable: state.portable,
         data_dir: state.dir.to_string_lossy().to_string(),
     })
 }
@@ -239,14 +234,12 @@ async fn watch_share(app: AppHandle, state: State<'_, AppState>, id: String) -> 
     }
     let peer = state.node.screen.list().into_iter().find(|s| s.id == id).map(|s| s.peer_id).unwrap_or_default();
     let name = state.node.peers().into_iter().find(|p| p.id == peer).map(|p| p.name).unwrap_or_else(|| "Shared screen".into());
-    let mut b = WebviewWindowBuilder::new(&app, &label, WebviewUrl::App(format!("viewer?id={id}").into()))
+    WebviewWindowBuilder::new(&app, &label, WebviewUrl::App(format!("viewer?id={id}").into()))
         .title(format!("{name} — screen"))
         .inner_size(1280.0, 760.0)
-        .min_inner_size(480.0, 300.0);
-    if let Some(d) = &state.webview_dir {
-        b = b.data_directory(d.clone());
-    }
-    b.build().map_err(|e| e.to_string())?;
+        .min_inner_size(480.0, 300.0)
+        .build()
+        .map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -258,17 +251,6 @@ async fn screen_frame(state: State<'_, AppState>, id: String, after: u32) -> Res
         Some(f) => tauri::ipc::Response::new(f.as_ref().clone()),
         None => tauri::ipc::Response::new(Vec::new()),
     })
-}
-
-/// Portable mode: a `data` folder next to the program (or next to the AppImage file)
-/// holds everything, so the program can run from a USB stick without leaving traces.
-fn portable_data_dir() -> Option<PathBuf> {
-    let base = std::env::var_os("APPIMAGE")
-        .map(PathBuf::from)
-        .and_then(|p| p.parent().map(Path::to_path_buf))
-        .or_else(|| std::env::current_exe().ok()?.parent().map(Path::to_path_buf))?;
-    let d = base.join("data");
-    d.is_dir().then_some(d)
 }
 
 fn startup_error(app: &tauri::App, e: &dyn std::fmt::Display) {
@@ -342,20 +324,11 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let profile = std::env::var("HEZIBOOP_PROFILE")
         .ok()
         .filter(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
-    let portable_root = portable_data_dir();
-    let portable = portable_root.is_some();
-    let mut dir = match &portable_root {
-        Some(d) => d.clone(),
-        None => app.path().app_config_dir()?,
-    };
+    let mut dir = app.path().app_config_dir()?;
     if let Some(p) = &profile {
         dir = dir.join("profiles").join(p);
     }
     std::fs::create_dir_all(&dir)?;
-    let webview_dir = portable.then(|| dir.join("webview"));
-    if portable {
-        log::info!("portable mode: data in {}", dir.display());
-    }
 
     let identity = identity::Identity::load_or_create(&dir)?;
     let settings = Settings::load(&dir);
@@ -410,8 +383,6 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
 
     app.manage(AppState {
         dir,
-        portable,
-        webview_dir,
         default_downloads,
         identity,
         profile,
@@ -419,17 +390,13 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         node,
     });
     // Create the window last: its page calls commands that need the state above.
-    let webview_dir = app.state::<AppState>().webview_dir.clone();
-    let mut main = WebviewWindowBuilder::new(app, "main", WebviewUrl::default())
+    WebviewWindowBuilder::new(app, "main", WebviewUrl::default())
         .title(match &app.state::<AppState>().profile {
             Some(p) => format!("HeziBoop ({p})"),
             None => "HeziBoop".into(),
         })
         .inner_size(1100.0, 720.0)
-        .min_inner_size(640.0, 420.0);
-    if let Some(d) = &webview_dir {
-        main = main.data_directory(d.clone());
-    }
-    main.build()?;
+        .min_inner_size(640.0, 420.0)
+        .build()?;
     Ok(())
 }

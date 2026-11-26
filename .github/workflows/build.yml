@@ -1,8 +1,8 @@
 name: Build
 
 # Tests and builds HeziBoop on Linux and Windows.
-# Every push produces downloadable installers and portable builds (see the run's
-# "Artifacts"); pushing a tag like v0.2.0 also publishes them as a GitHub release.
+# Every push produces downloadable installers (see the run's "Artifacts"); pushing a
+# tag like v0.2.0 also publishes them as a GitHub release.
 
 on:
   push:
@@ -66,35 +66,37 @@ jobs:
         if: runner.os == 'Linux'
         run: npm run tauri build -- --bundles deb,appimage
 
-      - name: Package Linux portable build
+      - name: Collect Linux packages
         if: runner.os == 'Linux'
         run: |
-          out=HeziBoop-portable-linux-x64
-          mkdir -p "$out/data"
-          cp src-tauri/target/release/heziboop "$out/"
-          cp packaging/README-portable-linux.txt "$out/README.txt"
-          tar czf "$out.tar.gz" "$out"
           mkdir -p dist
-          mv "$out.tar.gz" dist/
           cp src-tauri/target/release/bundle/deb/*.deb dist/
           cp src-tauri/target/release/bundle/appimage/*.AppImage dist/
 
       # ---- Windows ----
+      # Small installer: uses the WebView2 that Windows 10/11 already has.
       - name: Build installer
         if: runner.os == 'Windows'
         run: npm run tauri build -- --bundles nsis
 
-      - name: Package Windows portable build
+      - name: Collect installer
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $out = "HeziBoop-portable-windows-x64"
-          New-Item -ItemType Directory -Force "$out/data" | Out-Null
-          Copy-Item src-tauri/target/release/heziboop.exe "$out/HeziBoop.exe"
-          Copy-Item packaging/README-portable-windows.txt "$out/README.txt"
           New-Item -ItemType Directory -Force dist | Out-Null
-          Compress-Archive -Path $out -DestinationPath "dist/$out.zip"
-          Copy-Item src-tauri/target/release/bundle/nsis/*.exe dist/
+          Copy-Item src-tauri/target/release/bundle/nsis/*-setup.exe dist/
+
+      # Offline-full installer: also carries Microsoft's WebView2 (~280 MB) for PCs without it.
+      - name: Build offline-full installer
+        if: runner.os == 'Windows'
+        run: npm run tauri build -- --bundles nsis --config src-tauri/tauri.offline.conf.json
+
+      - name: Collect offline-full installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $f = Get-Item src-tauri/target/release/bundle/nsis/*-setup.exe
+          Copy-Item $f.FullName ("dist/" + ($f.Name -replace '-setup\.exe$', '-setup-offline-full.exe'))
 
       - uses: actions/upload-artifact@v4
         with:

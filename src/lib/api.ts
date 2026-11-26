@@ -28,7 +28,6 @@ export interface SelfInfo {
   os: string;
   profile: string | null;
   download_dir: string;
-  portable: boolean;
   data_dir: string;
 }
 

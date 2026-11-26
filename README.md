@@ -19,18 +19,15 @@ sharing your own screen isn't supported yet.
 Every push builds the apps on GitHub: open **Actions → Build → the latest run →
 Artifacts**. Tagged versions (`v0.2.0`, …) are also published under **Releases**.
 
-| | Install | Portable (no install) |
+| | File | Notes |
 |---|---|---|
-| Windows | `HeziBoop_x.y.z_x64-setup.exe` — works offline, adds the firewall rule | `HeziBoop-portable-windows-x64.zip` |
-| Linux | `HeziBoop_x.y.z_amd64.deb` (`sudo apt install ./HeziBoop_*.deb`) | `HeziBoop_x.y.z_amd64.AppImage` or `HeziBoop-portable-linux-x64.tar.gz` |
-
-**Portable mode:** if a folder named `data` sits next to the program (or next to the
-`.AppImage` file), HeziBoop keeps its identity, history and settings there instead of in
-your user profile. The portable downloads already include it.
+| Windows | `HeziBoop_x.y.z_x64-setup.exe` (~7 MB) | Use this one. Needs Microsoft WebView2, which Windows 11 and updated Windows 10 already have. |
+| Windows | `HeziBoop_x.y.z_x64-setup-offline-full.exe` (~290 MB) | Same app, plus WebView2 for PCs that lack it and have no internet. |
+| Linux | `HeziBoop_x.y.z_amd64.deb` | `sudo apt install ./HeziBoop_*.deb` (Ubuntu/Debian) |
+| Linux | `HeziBoop_x.y.z_amd64.AppImage` | Other distributions: `chmod +x` and run. |
 
 **Firewall:** HeziBoop uses UDP ports **45454–45457** (finding computers) and
-**45460–45463** (connections). The Windows installer allows them on private networks;
-with the portable version, click *Allow* when Windows asks on first start.
+**45460–45463** (connections). The Windows installers allow them on private networks.
 
 ## Building from source
 

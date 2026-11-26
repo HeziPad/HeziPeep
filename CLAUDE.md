@@ -63,8 +63,8 @@ HEZIBOOP_PROFILE=b timeout -s INT 15 gdb -q -batch -ex run -ex "thread 1" -ex "b
 download_dir, Media { audio, screen }, Events)`. `Media` injects platform backends (real:
 `devices::CpalBackend`, `capture::SystemSource`); `Events` are callbacks that `lib.rs` turns into
 Tauri events (`peers-changed`, `chat-message`, `transfer`, `call`, `screen`). `lib.rs` holds
-`AppState`, all commands, portable-mode detection and window creation (windows are created in code,
-not `tauri.conf.json`, so they can get a custom `data_directory`).
+`AppState`, all commands and window creation (windows are created in code,
+not `tauri.conf.json`, and only after `AppState` is managed, because the page calls commands on load).
 
 **Layers**
 - `discovery.rs` (UDP, plain JSON with `HZB1` magic, `protocol.rs`): each copy binds the first free
@@ -107,10 +107,12 @@ main window; `src/lib/api.ts` wraps every command/event and holds shared types a
 
 ## Data and packaging
 
-- Data dir: `~/.config/com.heziboop.app` (Linux) / `%APPDATA%\com.heziboop.app`, or **portable mode**
-  when a `data` folder exists next to the executable (or next to `$APPIMAGE`).
+- Data dir: `~/.config/com.heziboop.app` (Linux) / `%APPDATA%\com.heziboop.app`. (A portable mode
+  existed briefly and was removed at the user's request — don't reintroduce it.)
 - Cargo profiles: dev builds use `opt-level = 1` for this crate and 3 for dependencies so media
   runs in real time in debug; `panic = "abort"` was removed on purpose.
-- Windows: static CRT via `src-tauri/.cargo/config.toml`; NSIS installer is per-machine, embeds the
-  WebView2 offline installer and adds a firewall rule (`src-tauri/windows/hooks.nsh`).
+- Windows: static CRT via `src-tauri/.cargo/config.toml`; NSIS installer is per-machine and adds a
+  firewall rule (`src-tauri/windows/hooks.nsh`). CI builds it twice: the small default (WebView2
+  `downloadBootstrapper`) and `-setup-offline-full.exe` via `--config src-tauri/tauri.offline.conf.json`
+  (embeds the ~280 MB WebView2 offline installer).
 - Firewall ports: UDP 45454–45457 and 45460–45463.

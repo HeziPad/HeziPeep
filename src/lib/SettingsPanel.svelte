@@ -138,7 +138,7 @@
         <dt>Fingerprint</dt><dd class="mono">{me.fingerprint}</dd>
         <dt>Device ID</dt><dd class="mono">{me.id}</dd>
         <dt>Addresses</dt><dd>{me.ips.join(", ") || "None"}</dd>
-        <dt>Data folder</dt><dd>{me.data_dir}{me.portable ? " (portable mode)" : ""}</dd>
+        <dt>Data folder</dt><dd>{me.data_dir}</dd>
         <dt>Ports</dt><dd>UDP {me.port} (discovery), UDP {me.quic_port} (connections)</dd>
       </dl>
       <small class="muted">
