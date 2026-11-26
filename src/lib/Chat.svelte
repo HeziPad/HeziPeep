@@ -5,10 +5,19 @@
   import FileCard from "$lib/FileCard.svelte";
   import {
     clock, day, getMessages, getTransfers, markRead, onMessage, onTransfer, osLabel, seen, sendFiles, sendMessage,
-    setVerified, viaLabel, type Message, type Peer, type SelfInfo, type Transfer,
+    setVerified, startCall, viaLabel, type Message, type Peer, type SelfInfo, type Transfer,
   } from "$lib/api";
 
-  let { peer, me, onChange }: { peer: Peer; me: SelfInfo | null; onChange: () => void } = $props();
+  let { peer, me, inCall, onChange }: { peer: Peer; me: SelfInfo | null; inCall: boolean; onChange: () => void } = $props();
+
+  async function callPeer() {
+    error = "";
+    try {
+      await startCall(peer.id);
+    } catch (e) {
+      error = String(e);
+    }
+  }
 
   let messages = $state<Message[]>([]);
   let transfers = $state<Transfer[]>([]);
@@ -206,6 +215,11 @@
         {peer.online ? "Online" : `Offline · last seen ${seen(peer.last_seen_secs)}`}
       </div>
     </div>
+    <button class="ghost call" disabled={!peer.online || inCall} onclick={callPeer}
+      title={!peer.online ? `${peer.name} is offline` : inCall ? "You're already in a call" : `Call ${peer.name}`}>
+      <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 16.9v3a2 2 0 0 1-2.2 2 19.8 19.8 0 0 1-8.6-3.1 19.5 19.5 0 0 1-6-6A19.8 19.8 0 0 1 2.1 4.2 2 2 0 0 1 4.1 2h3a2 2 0 0 1 2 1.7c.1.9.4 1.8.7 2.7a2 2 0 0 1-.5 2.1L8 9.8a16 16 0 0 0 6 6l1.3-1.3a2 2 0 0 1 2.1-.4c.9.3 1.8.6 2.7.7a2 2 0 0 1 1.7 2z" /></svg>
+      Call
+    </button>
     <button class="ghost" class:active={showInfo} onclick={() => (showInfo = !showInfo)}>Details</button>
   </header>
 
@@ -298,6 +312,8 @@
     background: color-mix(in srgb, var(--accent) 10%, var(--bg)); display: grid; place-items: center;
     font-weight: 600; color: var(--accent); pointer-events: none;
   }
+  .call { display: flex; align-items: center; gap: 6px; }
+  .call:disabled { opacity: 0.5; }
   .attach { border: 0; background: none; color: var(--muted); padding: 8px; border-radius: 8px; display: grid; }
   .attach:hover { background: var(--accent-soft); color: var(--accent); }
   header { display: flex; align-items: center; gap: 12px; padding: 12px 20px; border-bottom: 1px solid var(--line); background: var(--panel); }

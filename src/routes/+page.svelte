@@ -2,7 +2,13 @@
   import { onMount } from "svelte";
   import Chat from "$lib/Chat.svelte";
   import SettingsPanel from "$lib/SettingsPanel.svelte";
-  import { getPeers, getSelf, onMessage, onPeers, onTransfer, osLabel, rescan, type Peer, type SelfInfo } from "$lib/api";
+  import CallBar from "$lib/CallBar.svelte";
+  import IncomingCall from "$lib/IncomingCall.svelte";
+  import { getCurrentWindow, UserAttentionType } from "@tauri-apps/api/window";
+  import {
+    elapsed, getCall, getPeers, getSelf, onCall, onMessage, onPeers, onTransfer, osLabel, rescan,
+    type CallView, type Peer, type SelfInfo,
+  } from "$lib/api";
 
   let me = $state<SelfInfo | null>(null);
   let peers = $state<Peer[]>([]);
@@ -10,6 +16,32 @@
   let showSettings = $state(false);
   let filter = $state("");
   let scanning = $state(false);
+  let call = $state<CallView | null>(null);
+  let toast = $state("");
+  let toastTimer: ReturnType<typeof setTimeout> | undefined;
+
+  const nameOf = (id: string) => peers.find((p) => p.id === id)?.name ?? "Unknown computer";
+  const incoming = $derived(call && !call.outgoing && call.status === "ringing" ? call : null);
+
+  function showToast(msg: string) {
+    toast = msg;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => (toast = ""), 5000);
+  }
+
+  function handleCall(c: CallView) {
+    if (c.status === "ended") {
+      call = null;
+      const dur = c.started_ms ? ` · ${elapsed(c.started_ms)}` : "";
+      showToast(`${nameOf(c.peer_id)}: ${c.ended_reason ?? "Call ended."}${dur}`);
+      return;
+    }
+    const isNewIncoming = !c.outgoing && c.status === "ringing" && call?.id !== c.id;
+    call = c;
+    if (isNewIncoming) {
+      getCurrentWindow().requestUserAttention(UserAttentionType.Critical).catch(() => {});
+    }
+  }
 
   const selected = $derived(peers.find((p) => p.id === selectedId) ?? null);
   const online = $derived(peers.filter((p) => p.online).length);
@@ -39,6 +71,8 @@
     (async () => {
       me = await getSelf();
       await refreshPeers();
+      call = await getCall();
+      unlisten.push(await onCall(handleCall));
       unlisten.push(await onPeers((p) => (peers = p)));
       // New messages change unread counts.
       unlisten.push(await onMessage((m) => { if (!m.outgoing) refreshPeers(); }));
@@ -111,16 +145,28 @@
   </aside>
 
   <main>
-    {#if showSettings}
-      <SettingsPanel {me} onSaved={async () => (me = await getSelf())} />
-    {:else if selected}
-      <Chat peer={selected} {me} onChange={refreshPeers} />
-    {:else}
-      <div class="placeholder muted">
-        {peers.length ? "Pick a computer on the left to start chatting." : "Other computers running HeziBoop will appear on the left."}
-      </div>
+    {#if call && !incoming}
+      <CallBar {call} peerName={nameOf(call.peer_id)} />
     {/if}
+    <div class="content">
+      {#if showSettings}
+        <SettingsPanel {me} onSaved={async () => (me = await getSelf())} />
+      {:else if selected}
+        <Chat peer={selected} {me} inCall={call !== null} onChange={refreshPeers} />
+      {:else}
+        <div class="placeholder muted">
+          {peers.length ? "Pick a computer on the left to start chatting." : "Other computers running HeziBoop will appear on the left."}
+        </div>
+      {/if}
+    </div>
   </main>
+
+  {#if incoming}
+    <IncomingCall peerName={nameOf(incoming.peer_id)} onError={showToast} />
+  {/if}
+  {#if toast}
+    <div class="toast" role="status">{toast}</div>
+  {/if}
 </div>
 
 <style>
@@ -191,7 +237,13 @@
 
   .app { display: grid; grid-template-columns: 300px 1fr; height: 100vh; }
   aside { background: var(--panel); border-right: 1px solid var(--line); display: flex; flex-direction: column; min-height: 0; }
-  main { overflow: auto; min-height: 0; }
+  main { display: flex; flex-direction: column; min-height: 0; min-width: 0; }
+  .content { flex: 1; min-height: 0; overflow: auto; }
+  .toast {
+    position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%); z-index: 60;
+    background: var(--text); color: var(--panel); padding: 10px 16px; border-radius: 10px;
+    box-shadow: 0 8px 30px rgba(0, 0, 0, 0.25); max-width: 80vw;
+  }
 
   .me { display: flex; align-items: center; gap: 10px; padding: 14px; border-bottom: 1px solid var(--line); }
   .me-text { flex: 1; min-width: 0; }

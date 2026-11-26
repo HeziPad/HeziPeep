@@ -2,12 +2,14 @@
 
 use crate::chat::{Chat, OnMessage};
 use crate::discovery::{self, Discovery, Via};
+use crate::devices::AudioBackend;
 use crate::files::Files;
+use crate::voice::{CallView, Devices, Voice};
 use crate::identity::Identity;
 use crate::settings::Settings;
 use crate::store::{now_ms, Message, Store, Transfer};
 use crate::tls;
-use crate::transport::{self, Request, StreamHandler, Transport};
+use crate::transport::{self, DatagramHandler, Request, StreamHandler, Transport};
 use anyhow::Result;
 use serde::Serialize;
 use std::collections::HashMap;
@@ -56,6 +58,7 @@ pub struct Node {
     pub transport: Transport,
     pub chat: Chat,
     pub files: Files,
+    pub voice: Voice,
     pub store: Arc<Store>,
 }
 
@@ -64,6 +67,7 @@ pub struct Events {
     pub on_peers: Box<dyn Fn(Vec<PeerView>) + Send + Sync>,
     pub on_message: Box<dyn Fn(&Message) + Send + Sync>,
     pub on_transfer: Box<dyn Fn(&Transfer) + Send + Sync>,
+    pub on_call: Box<dyn Fn(&CallView) + Send + Sync>,
 }
 
 pub fn peer_views(found: Vec<discovery::Peer>, store: &Store) -> Vec<PeerView> {
@@ -121,9 +125,15 @@ impl Node {
         store: Arc<Store>,
         settings: Settings,
         download_dir: PathBuf,
+        audio: Arc<dyn AudioBackend>,
         events: Events,
     ) -> Result<Self> {
-        let Events { on_peers, on_message, on_transfer } = events;
+        let Events { on_peers, on_message, on_transfer, on_call } = events;
+        let devices = Devices {
+            input: settings.input_device.clone(),
+            output: settings.output_device.clone(),
+            processing: settings.voice_processing,
+        };
         let creds = tls::Credentials::new(&identity.key)?;
         let transport = Transport::bind(cfg.quic_base_port, cfg.quic_port_span, identity.id.clone(), creds, store.clone())?;
         let s = store.clone();
@@ -134,7 +144,10 @@ impl Node {
         let on_message: OnMessage = Arc::from(on_message);
         let chat = Chat::new(store.clone(), transport.clone(), disc.clone(), on_message);
         let files = Files::new(store.clone(), transport.clone(), disc.clone(), download_dir, Arc::from(on_transfer));
-        let (c, f) = (chat.clone(), files.clone());
+        let voice = Voice::new(transport.clone(), audio, devices, Arc::from(on_call));
+        let (c, f, v) = (chat.clone(), files.clone(), voice.clone());
+        let v2 = voice.clone();
+        let datagrams: DatagramHandler = Arc::new(move |from, d| v2.on_datagram(from, d));
         let f2 = files.clone();
         let file_stream: StreamHandler = Arc::new(move |from, send, recv| Box::pin(f2.clone().serve(from, send, recv)));
         transport.start(
@@ -143,12 +156,17 @@ impl Node {
                 Request::Chat { id, ts, text } => c.receive(&from, id, ts, text),
                 Request::FileOffer { id, name, size } => f.receive_offer(&from, id, name, size),
                 Request::FileCancel { id, declined } => f.receive_cancel(&from, &id, declined),
+                Request::CallInvite { id } => v.on_invite(&from, id),
+                Request::CallAnswer { id, accept } => v.on_answer(&from, id, accept),
+                Request::CallEnd { id } => v.on_end(&from, &id),
             }),
             HashMap::from([(transport::KIND_FILE, file_stream)]),
+            datagrams,
         );
         chat.start();
         files.start();
-        Ok(Self { disc, transport, chat, files, store })
+        voice.start();
+        Ok(Self { disc, transport, chat, files, voice, store })
     }
 
     pub fn peers(&self) -> Vec<PeerView> {
@@ -183,6 +201,8 @@ mod tests {
         node: Node,
         inbox: Arc<Mutex<Vec<Message>>>,
         transfers: Arc<Mutex<Vec<Transfer>>>,
+        calls: Arc<Mutex<Vec<CallView>>>,
+        played: Arc<Mutex<Vec<f32>>>,
         downloads: PathBuf,
     }
 
@@ -190,22 +210,69 @@ mod tests {
         fn last_transfer(&self) -> Option<Transfer> {
             self.transfers.lock().unwrap().last().cloned()
         }
+
+        fn last_call(&self) -> Option<CallView> {
+            self.calls.lock().unwrap().last().cloned()
+        }
+
+        fn call_status(&self, s: crate::voice::Status) -> bool {
+            self.last_call().is_some_and(|c| c.status == s)
+        }
+    }
+
+    /// Fake sound devices: the "microphone" plays a tone, the "speaker" records.
+    struct FakeAudio {
+        played: Arc<Mutex<Vec<f32>>>,
+    }
+
+    struct FakeGuard(Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for FakeGuard {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    impl crate::devices::AudioBackend for FakeAudio {
+        fn start(&self, engine: Arc<crate::audio::Engine>, _: &str, _: &str) -> Result<Box<dyn Send>> {
+            use crate::audio::{FRAME_10MS, RATE};
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (s2, played) = (stop.clone(), self.played.clone());
+            std::thread::spawn(move || {
+                let mut n = 0usize;
+                let mut out = vec![0f32; FRAME_10MS];
+                while !s2.load(std::sync::atomic::Ordering::SeqCst) {
+                    let mic: Vec<f32> = (n..n + FRAME_10MS)
+                        .map(|i| (i as f32 / RATE as f32 * 440.0 * std::f32::consts::TAU).sin() * 0.3)
+                        .collect();
+                    n += FRAME_10MS;
+                    engine.capture(&mic);
+                    engine.playout(&mut out);
+                    played.lock().unwrap().extend_from_slice(&out);
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            });
+            Ok(Box::new(FakeGuard(stop)))
+        }
     }
 
     async fn start(c: Config, id: &Identity, name: &str) -> TestNode {
         let inbox = Arc::new(Mutex::new(Vec::new()));
         let transfers = Arc::new(Mutex::new(Vec::new()));
-        let (i, t) = (inbox.clone(), transfers.clone());
-        let settings = Settings { display_name: name.into(), ..Settings::default() };
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let played = Arc::new(Mutex::new(Vec::new()));
+        let (i, t, cl) = (inbox.clone(), transfers.clone(), calls.clone());
+        let settings = Settings { display_name: name.into(), voice_processing: false, ..Settings::default() };
         let downloads = std::env::temp_dir().join(format!("heziboop-dl-{}-{}", std::process::id(), id.id));
         let _ = std::fs::remove_dir_all(&downloads);
         let events = Events {
             on_peers: Box::new(|_| {}),
             on_message: Box::new(move |m| i.lock().unwrap().push(m.clone())),
             on_transfer: Box::new(move |x| t.lock().unwrap().push(x.clone())),
+            on_call: Box::new(move |x| cl.lock().unwrap().push(x.clone())),
         };
-        let node = Node::start(c, id, Arc::new(Store::memory()), settings, downloads.clone(), events).await.unwrap();
-        TestNode { node, inbox, transfers, downloads }
+        let audio = Arc::new(FakeAudio { played: played.clone() });
+        let node = Node::start(c, id, Arc::new(Store::memory()), settings, downloads.clone(), audio, events).await.unwrap();
+        TestNode { node, inbox, transfers, calls, played, downloads }
     }
 
     fn test_file(name: &str, len: usize) -> (PathBuf, Vec<u8>) {
@@ -280,6 +347,58 @@ mod tests {
         assert!(!std::path::Path::new(&part).exists(), "partial file is removed");
         assert!(!b.downloads.join("huge.bin").exists());
         cleanup(&[&a, &b], &[&src]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn voice_call_end_to_end() {
+        use crate::voice::Status;
+        let (ia, ib, ic) = (ident(10), ident(11), ident(12));
+        let a = start(cfg(52454, 52460), &ia, "A").await;
+        let b = start(cfg(52454, 52460), &ib, "B").await;
+        let c = start(cfg(52454, 52460), &ic, "C").await;
+        until("discovery", || a.node.disc.is_online(&ib.id) && c.node.disc.is_online(&ib.id) && b.node.disc.is_online(&ia.id)).await;
+
+        // Declined call.
+        a.node.voice.call(&ib.id).unwrap();
+        until("ringing at B", || b.call_status(Status::Ringing)).await;
+        b.node.voice.decline().unwrap();
+        until("declined at A", || a.last_call().is_some_and(|x| x.status == Status::Ended && x.ended_reason.as_deref() == Some("They declined."))).await;
+
+        // Answered call carries audio both ways.
+        a.node.voice.call(&ib.id).unwrap();
+        until("ringing again", || b.call_status(Status::Ringing)).await;
+        b.node.voice.accept().await.unwrap();
+        until("active at A", || a.call_status(Status::Active)).await;
+        until("active at B", || b.call_status(Status::Active)).await;
+        assert!(a.node.voice.call(&ic.id).is_err(), "one call at a time");
+
+        // C calling B gets a busy signal.
+        c.node.voice.call(&ib.id).unwrap();
+        until("busy", || c.last_call().is_some_and(|x| x.ended_reason.as_deref() == Some("They're on another call."))).await;
+
+        sleep(Duration::from_millis(1500)).await;
+        for (n, who) in [(&a, "A"), (&b, "B")] {
+            let p = n.played.lock().unwrap();
+            let tail = &p[p.len().saturating_sub(24_000)..];
+            let rms = (tail.iter().map(|s| s * s).sum::<f32>() / tail.len().max(1) as f32).sqrt();
+            assert!(rms > 0.1, "{who} hears audio (rms {rms})");
+        }
+        let stats = a.last_call().and_then(|x| x.stats).expect("stats are reported");
+        assert!(stats.audio.loss_pct < 5.0, "{stats:?}");
+
+        // Mute: B stops hearing A's tone.
+        a.node.voice.set_muted(true);
+        sleep(Duration::from_millis(800)).await;
+        {
+            let p = b.played.lock().unwrap();
+            let tail = &p[p.len() - 9_600..];
+            let rms = (tail.iter().map(|s| s * s).sum::<f32>() / tail.len() as f32).sqrt();
+            assert!(rms < 0.02, "muted (rms {rms})");
+        }
+
+        a.node.voice.hang_up();
+        until("ended at B", || b.last_call().is_some_and(|x| x.status == Status::Ended && x.ended_reason.as_deref() == Some("They hung up."))).await;
+        assert!(a.node.voice.current().is_none() && b.node.voice.current().is_none());
     }
 
     fn cleanup(nodes: &[&TestNode], files: &[&std::path::Path]) {

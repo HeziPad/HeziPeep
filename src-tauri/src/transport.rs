@@ -33,6 +33,9 @@ pub enum Request {
     FileOffer { id: String, name: String, size: u64 },
     /// Either side stops a transfer; `declined` when the receiver said no.
     FileCancel { id: String, declined: bool },
+    CallInvite { id: String },
+    CallAnswer { id: String, accept: bool },
+    CallEnd { id: String },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -44,6 +47,9 @@ pub enum Response {
 
 /// Handles a request from the (verified) peer with the given id.
 pub type Handler = Arc<dyn Fn(String, Request) -> Response + Send + Sync>;
+
+/// Handles an unreliable datagram from a peer.
+pub type DatagramHandler = Arc<dyn Fn(&str, bytes::Bytes) + Send + Sync>;
 
 /// Handles a raw stream of a given kind opened by the peer with the given id.
 pub type StreamHandler = Arc<
@@ -66,6 +72,7 @@ struct Inner {
     dial_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     handler: OnceLock<Handler>,
     stream_handlers: OnceLock<HashMap<u8, StreamHandler>>,
+    datagram_handler: OnceLock<DatagramHandler>,
 }
 
 #[derive(Clone)]
@@ -103,6 +110,7 @@ impl Transport {
                         dial_locks: Mutex::default(),
                         handler: OnceLock::new(),
                         stream_handlers: OnceLock::new(),
+                        datagram_handler: OnceLock::new(),
                     })));
                 }
                 Err(e) => last_err = Some(e),
@@ -116,7 +124,14 @@ impl Transport {
     }
 
     /// Finish wiring and start accepting connections.
-    pub fn start(&self, disc: Discovery, handler: Handler, stream_handlers: HashMap<u8, StreamHandler>) {
+    pub fn start(
+        &self,
+        disc: Discovery,
+        handler: Handler,
+        stream_handlers: HashMap<u8, StreamHandler>,
+        datagram_handler: DatagramHandler,
+    ) {
+        let _ = self.0.datagram_handler.set(datagram_handler);
         let _ = self.0.disc.set(disc);
         let _ = self.0.handler.set(handler);
         let _ = self.0.stream_handlers.set(stream_handlers);
@@ -207,6 +222,14 @@ impl Transport {
     }
 
     async fn serve(self, conn: Connection, peer_id: String) {
+        let (c2, id2, t2) = (conn.clone(), peer_id.clone(), self.clone());
+        tokio::spawn(async move {
+            while let Ok(d) = c2.read_datagram().await {
+                if let Some(h) = t2.0.datagram_handler.get() {
+                    h(&id2, d);
+                }
+            }
+        });
         while let Ok((send, recv)) = conn.accept_bi().await {
             let t = self.clone();
             let id = peer_id.clone();
@@ -245,6 +268,18 @@ impl Transport {
                 None => bail!("unknown stream kind {other}"),
             },
         }
+    }
+
+    /// Send an unreliable datagram over an existing connection (never dials).
+    pub fn send_datagram(&self, peer_id: &str, data: bytes::Bytes) -> Result<()> {
+        let conn = self.0.live(peer_id).ok_or_else(|| anyhow!("not connected"))?;
+        conn.send_datagram(data)?;
+        Ok(())
+    }
+
+    /// Round-trip time of the connection to a peer.
+    pub fn rtt(&self, peer_id: &str) -> Option<Duration> {
+        self.0.live(peer_id).map(|c| c.rtt())
     }
 
     /// Open a raw stream of the given kind to a peer.

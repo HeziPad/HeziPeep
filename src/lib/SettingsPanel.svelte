@@ -1,11 +1,13 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { open } from "@tauri-apps/plugin-dialog";
-  import { getSettings, saveSettings, type SelfInfo, type Settings } from "$lib/api";
+  import { getSettings, listAudioDevices, saveSettings, type AudioDevice, type SelfInfo, type Settings } from "$lib/api";
 
   let { me, onSaved }: { me: SelfInfo | null; onSaved: () => void } = $props();
 
-  let form = $state({ name: "", ranges: "", manual: "", ttl: 1, downloads: "" });
+  let form = $state({ name: "", ranges: "", manual: "", ttl: 1, downloads: "", input: "", output: "", processing: true });
+  let inputs = $state<AudioDevice[]>([]);
+  let outputs = $state<AudioDevice[]>([]);
   let error = $state("");
   let saving = $state(false);
   let saved = $state(false);
@@ -17,6 +19,9 @@
       manual: s.manual_peers.join("\n"),
       ttl: s.multicast_ttl,
       downloads: s.download_dir,
+      input: s.input_device,
+      output: s.output_device,
+      processing: s.voice_processing,
     };
   }
 
@@ -34,6 +39,9 @@
         manual_peers: lines(form.manual),
         multicast_ttl: Number(form.ttl) || 1,
         download_dir: form.downloads,
+        input_device: form.input,
+        output_device: form.output,
+        voice_processing: form.processing,
       }));
       onSaved();
       saved = true;
@@ -50,7 +58,12 @@
     if (typeof dir === "string") form.downloads = dir;
   }
 
-  onMount(async () => fill(await getSettings()));
+  onMount(async () => {
+    fill(await getSettings());
+    const d = await listAudioDevices();
+    inputs = d.inputs.filter((x) => !x.default);
+    outputs = d.outputs.filter((x) => !x.default);
+  });
 </script>
 
 <form class="settings" onsubmit={save}>
@@ -82,6 +95,29 @@
     </div>
     <small class="muted">Leave empty to use {me?.download_dir ?? "your Downloads folder"}.</small>
   </div>
+
+  <fieldset>
+    <legend>Calls</legend>
+    <label>
+      <span>Microphone</span>
+      <select bind:value={form.input}>
+        <option value="">System default</option>
+        {#each inputs as d (d.id)}<option value={d.id}>{d.name}</option>{/each}
+      </select>
+    </label>
+    <label>
+      <span>Speakers</span>
+      <select bind:value={form.output}>
+        <option value="">System default</option>
+        {#each outputs as d (d.id)}<option value={d.id}>{d.name}</option>{/each}
+      </select>
+    </label>
+    <small class="muted">“System default” follows your computer's sound settings, which is usually what you want. Changes apply to the next call.</small>
+    <label class="check">
+      <input type="checkbox" bind:checked={form.processing} />
+      <span>Echo cancellation and noise suppression</span>
+    </label>
+  </fieldset>
 
   <label class="narrow">
     <span>Multicast hops</span>
@@ -116,6 +152,11 @@
   label, .field { display: flex; flex-direction: column; gap: 6px; }
   label > span, .field > span { font-weight: 600; }
   .folder { display: flex; gap: 8px; }
+  fieldset { border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px 14px; margin: 0; display: flex; flex-direction: column; gap: 12px; }
+  legend { font-weight: 600; padding: 0 6px; }
+  select { font: inherit; color: var(--text); background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; }
+  label.check { flex-direction: row; align-items: center; gap: 8px; }
+  label.check span { font-weight: 500; }
   .folder input { flex: 1; min-width: 0; }
   label.narrow input { width: 90px; }
   textarea { resize: vertical; font-family: ui-monospace, "Cascadia Mono", "DejaVu Sans Mono", monospace; font-size: 13px; }

@@ -1,4 +1,6 @@
+mod audio;
 mod chat;
+mod devices;
 mod discovery;
 mod files;
 mod identity;
@@ -9,6 +11,7 @@ mod settings;
 mod store;
 mod tls;
 mod transport;
+mod voice;
 
 use node::{Events, Node, PeerView};
 use serde::Serialize;
@@ -86,6 +89,11 @@ fn save_settings(state: State<AppState>, settings: Settings) -> CmdResult<Settin
     s.save(&state.dir).map_err(|e| format!("Couldn't save settings: {e}"))?;
     state.node.disc.update_settings(s.clone());
     state.node.files.set_download_dir(download_dir(&s, &state.default_downloads));
+    state.node.voice.set_devices(voice::Devices {
+        input: s.input_device.clone(),
+        output: s.output_device.clone(),
+        processing: s.voice_processing,
+    });
     *state.settings.lock().unwrap() = s.clone();
     Ok(s)
 }
@@ -150,6 +158,42 @@ fn open_transfer(app: AppHandle, state: State<AppState>, peer_id: String, id: St
     r.map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+async fn start_call(state: State<'_, AppState>, peer_id: String) -> CmdResult<voice::CallView> {
+    state.node.voice.call(&peer_id).map_err(err)
+}
+
+#[tauri::command]
+async fn accept_call(state: State<'_, AppState>) -> CmdResult<()> {
+    state.node.voice.accept().await.map_err(err)
+}
+
+#[tauri::command]
+async fn decline_call(state: State<'_, AppState>) -> CmdResult<()> {
+    state.node.voice.decline().map_err(err)
+}
+
+#[tauri::command]
+async fn hang_up(state: State<'_, AppState>) -> CmdResult<()> {
+    state.node.voice.hang_up();
+    Ok(())
+}
+
+#[tauri::command]
+fn set_muted(state: State<AppState>, muted: bool) {
+    state.node.voice.set_muted(muted);
+}
+
+#[tauri::command]
+fn get_call(state: State<AppState>) -> Option<voice::CallView> {
+    state.node.voice.current()
+}
+
+#[tauri::command]
+async fn list_audio_devices() -> devices::DeviceList {
+    tauri::async_runtime::spawn_blocking(devices::list).await.unwrap_or_default()
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn,heziboop_lib=info")).init();
@@ -179,7 +223,8 @@ pub fn run() {
                     Some(p) => format!("HeziBoop ({p})"),
                     None => "HeziBoop".into(),
                 });
-            let (h1, h2, h3) = (app.handle().clone(), app.handle().clone(), app.handle().clone());
+            let (h1, h2, h3, h4) =
+                (app.handle().clone(), app.handle().clone(), app.handle().clone(), app.handle().clone());
             let events = Events {
                 on_peers: Box::new(move |peers| {
                     let _ = h1.emit("peers-changed", peers);
@@ -190,6 +235,9 @@ pub fn run() {
                 on_transfer: Box::new(move |t| {
                     let _ = h3.emit("transfer", t);
                 }),
+                on_call: Box::new(move |c| {
+                    let _ = h4.emit("call", c);
+                }),
             };
             let node = tauri::async_runtime::block_on(Node::start(
                 node::Config::default(),
@@ -197,6 +245,7 @@ pub fn run() {
                 store,
                 settings.clone(),
                 download_dir(&settings, &default_downloads),
+                Arc::new(devices::CpalBackend),
                 events,
             ))?;
 
@@ -220,7 +269,14 @@ pub fn run() {
             get_transfers,
             accept_transfer,
             cancel_transfer,
-            open_transfer
+            open_transfer,
+            start_call,
+            accept_call,
+            decline_call,
+            hang_up,
+            set_muted,
+            get_call,
+            list_audio_devices
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

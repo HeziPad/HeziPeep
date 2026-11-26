@@ -19,6 +19,11 @@ pub struct Settings {
     pub multicast_ttl: u32,
     /// Where received files go. Empty = Downloads/HeziBoop.
     pub download_dir: String,
+    /// Microphone/speaker device ids; empty = system default.
+    pub input_device: String,
+    pub output_device: String,
+    /// Echo cancellation, noise suppression and automatic gain in calls.
+    pub voice_processing: bool,
 }
 
 impl Default for Settings {
@@ -30,6 +35,9 @@ impl Default for Settings {
             manual_peers: vec![],
             multicast_ttl: 1,
             download_dir: String::new(),
+            input_device: String::new(),
+            output_device: String::new(),
+            voice_processing: true,
         }
     }
 }
@@ -104,7 +112,7 @@ mod tests {
             scan_ranges: vec![" 10.0.2.0/24".into(), "".into(), "10.0.2.0/24".into()],
             manual_peers: vec!["server.local".into(), "10.0.3.4:45455".into()],
             multicast_ttl: 0,
-            download_dir: String::new(),
+            ..Settings::default()
         }
         .normalized()
         .unwrap();

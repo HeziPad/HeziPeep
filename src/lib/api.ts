@@ -36,6 +36,28 @@ export interface Settings {
   manual_peers: string[];
   multicast_ttl: number;
   download_dir: string;
+  input_device: string;
+  output_device: string;
+  voice_processing: boolean;
+}
+
+export type CallStatus = "calling" | "ringing" | "connecting" | "active" | "ended";
+
+export interface CallView {
+  id: string;
+  peer_id: string;
+  outgoing: boolean;
+  status: CallStatus;
+  muted: boolean;
+  started_ms: number | null;
+  ended_reason: string | null;
+  stats: { loss_pct: number; buffer_ms: number; target_ms: number; mic_level: number; rtt_ms: number } | null;
+}
+
+export interface AudioDevice {
+  id: string;
+  name: string;
+  default: boolean;
 }
 
 export interface Message {
@@ -81,6 +103,23 @@ export const acceptTransfer = (peerId: string, id: string) => invoke<void>("acce
 export const cancelTransfer = (peerId: string, id: string) => invoke<void>("cancel_transfer", { peerId, id });
 export const openTransfer = (peerId: string, id: string, reveal: boolean) =>
   invoke<void>("open_transfer", { peerId, id, reveal });
+
+export const startCall = (peerId: string) => invoke<CallView>("start_call", { peerId });
+export const acceptCall = () => invoke<void>("accept_call");
+export const declineCall = () => invoke<void>("decline_call");
+export const hangUp = () => invoke<void>("hang_up");
+export const setMuted = (muted: boolean) => invoke<void>("set_muted", { muted });
+export const getCall = () => invoke<CallView | null>("get_call");
+export const listAudioDevices = () => invoke<{ inputs: AudioDevice[]; outputs: AudioDevice[] }>("list_audio_devices");
+export const onCall = (cb: (c: CallView) => void): Promise<UnlistenFn> => listen<CallView>("call", (e) => cb(e.payload));
+
+export function elapsed(fromMs: number): string {
+  const s = Math.max(0, Math.floor((Date.now() - fromMs) / 1000));
+  const m = Math.floor(s / 60);
+  const h = Math.floor(m / 60);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return h ? `${h}:${pad(m % 60)}:${pad(s % 60)}` : `${m}:${pad(s % 60)}`;
+}
 
 export const onTransfer = (cb: (t: Transfer) => void): Promise<UnlistenFn> =>
   listen<Transfer>("transfer", (e) => cb(e.payload));
