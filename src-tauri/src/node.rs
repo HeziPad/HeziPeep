@@ -175,6 +175,7 @@ impl Node {
                 Request::CallEnd { id } => v.on_end(&from, &id),
                 Request::ScreenOffer { id } => sc.on_offer(&from, id),
                 Request::ScreenStop { id } => sc.on_stop(&from, &id),
+                Request::ScreenPing { id } => sc.on_ping(&from, &id),
             }),
             HashMap::from([(transport::KIND_FILE, file_stream), (transport::KIND_SCREEN, screen_stream)]),
             datagrams,
@@ -182,6 +183,7 @@ impl Node {
         chat.start();
         files.start();
         voice.start();
+        screen.start();
         Ok(Self { disc, transport, chat, files, voice, screen, store })
     }
 
@@ -463,6 +465,16 @@ mod tests {
         until("ended at B", || b.last_share().is_some_and(|s| s.status == Status::Ended)).await;
         assert!(b.node.screen.frame(&share.id, 0).is_none());
         assert!(a.node.screen.list().is_empty() && b.node.screen.list().is_empty());
+
+        // The sharer vanishes without saying so (crash): the viewer notices and drops it.
+        let share2 = a.node.screen.start_share(&ib.id).await.unwrap();
+        until("offer 2", || b.last_share().is_some_and(|s| s.id == share2.id && s.status == Status::Offered)).await;
+        a.node.screen.forget_share_silently();
+        until("stale share dropped", || {
+            b.last_share().is_some_and(|s| s.id == share2.id && s.status == Status::Ended && s.reason.as_deref() == Some("They stopped sharing."))
+        })
+        .await;
+        assert!(b.node.screen.list().is_empty());
     }
 
     fn cleanup(nodes: &[&TestNode], files: &[&std::path::Path]) {

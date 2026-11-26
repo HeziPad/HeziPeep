@@ -40,6 +40,8 @@ pub enum Request {
     CallEnd { id: String },
     ScreenOffer { id: String },
     ScreenStop { id: String },
+    /// Viewer → sharer: "is this share still running?"
+    ScreenPing { id: String },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]

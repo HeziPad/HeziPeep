@@ -22,6 +22,10 @@ const MAX_FRAME_BYTES: usize = 16 << 20;
 const MAX_HEADER: usize = 1024;
 const KEYFRAME_REQUEST: u8 = 1;
 const FLAG_KEY: u8 = 1;
+/// How often a viewer checks that a share it was offered still exists.
+const PING_EVERY: Duration = Duration::from_secs(4);
+/// Unanswered checks before the share is considered gone (the sharer crashed or left).
+const MAX_MISSED_PINGS: u32 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -64,6 +68,7 @@ struct Outgoing {
 
 struct Incoming {
     peer_id: String,
+    missed_pings: u32,
     watching: Option<tokio::task::AbortHandle>,
     latest: Arc<Mutex<Option<Arc<Vec<u8>>>>>,
 }
@@ -101,6 +106,80 @@ impl Screen {
             starting: AtomicBool::new(false),
             incoming: Mutex::default(),
         }))
+    }
+
+    /// Start the loop that drops offered shares whose sharer is gone without saying so.
+    pub fn start(&self) {
+        let s = self.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(PING_EVERY).await;
+                let list: Vec<(String, String)> =
+                    s.0.incoming.lock().unwrap().iter().map(|(id, i)| (id.clone(), i.peer_id.clone())).collect();
+                for (id, peer) in list {
+                    let s = s.clone();
+                    tokio::spawn(async move { s.check(&id, &peer).await });
+                }
+            }
+        });
+    }
+
+    async fn check(&self, id: &str, peer: &str) {
+        let reply = tokio::time::timeout(PING_EVERY, self.0.transport.request(peer, &Request::ScreenPing { id: id.to_string() })).await;
+        let gone = match reply {
+            Ok(Ok(Response::Ok)) => {
+                if let Some(i) = self.0.incoming.lock().unwrap().get_mut(id) {
+                    i.missed_pings = 0;
+                }
+                None
+            }
+            Ok(Ok(Response::Error { .. })) => Some("They stopped sharing."),
+            _ => {
+                let mut inc = self.0.incoming.lock().unwrap();
+                match inc.get_mut(id) {
+                    Some(i) => {
+                        i.missed_pings += 1;
+                        (i.missed_pings >= MAX_MISSED_PINGS).then_some("They're no longer reachable.")
+                    }
+                    None => None,
+                }
+            }
+        };
+        if let Some(reason) = gone {
+            self.drop_incoming(id, peer, reason);
+        }
+    }
+
+    fn drop_incoming(&self, id: &str, peer: &str, reason: &str) {
+        let removed = {
+            let mut inc = self.0.incoming.lock().unwrap();
+            if inc.get(id).is_some_and(|i| i.peer_id == peer) { inc.remove(id) } else { None }
+        };
+        if let Some(i) = removed {
+            if let Some(h) = i.watching {
+                h.abort();
+            }
+            self.emit(ShareView {
+                id: id.to_string(),
+                peer_id: peer.to_string(),
+                outgoing: false,
+                status: Status::Ended,
+                reason: Some(reason.to_string()),
+                viewers: 0,
+            });
+        }
+    }
+
+    /// Sharer side of `ScreenPing`.
+    pub fn on_ping(&self, from: &str, id: &str) -> Response {
+        let ok = self.0.outgoing.lock().unwrap().as_ref().is_some_and(|o| o.id == id && o.peer_id == from);
+        if ok { Response::Ok } else { Response::Error { message: "not sharing".into() } }
+    }
+
+    /// Test hook: forget the share without telling the viewer, as if this app had crashed.
+    #[cfg(test)]
+    pub fn forget_share_silently(&self) {
+        self.0.outgoing.lock().unwrap().take();
     }
 
     fn emit(&self, v: ShareView) {
@@ -313,6 +392,7 @@ impl Screen {
         }
         self.0.incoming.lock().unwrap().entry(id.clone()).or_insert_with(|| Incoming {
             peer_id: from.to_string(),
+            missed_pings: 0,
             watching: None,
             latest: Arc::default(),
         });
@@ -323,23 +403,7 @@ impl Screen {
     }
 
     pub fn on_stop(&self, from: &str, id: &str) -> Response {
-        let removed = {
-            let mut inc = self.0.incoming.lock().unwrap();
-            if inc.get(id).is_some_and(|i| i.peer_id == from) { inc.remove(id) } else { None }
-        };
-        if let Some(i) = removed {
-            if let Some(h) = i.watching {
-                h.abort();
-            }
-            self.emit(ShareView {
-                id: id.to_string(),
-                peer_id: from.to_string(),
-                outgoing: false,
-                status: Status::Ended,
-                reason: Some("They stopped sharing.".into()),
-                viewers: 0,
-            });
-        }
+        self.drop_incoming(id, from, "They stopped sharing.");
         Response::Ok
     }
 

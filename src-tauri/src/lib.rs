@@ -54,10 +54,10 @@ fn err(e: anyhow::Error) -> String {
 }
 
 #[tauri::command]
-fn get_self(state: State<AppState>) -> SelfInfo {
+async fn get_self(state: State<'_, AppState>) -> CmdResult<SelfInfo> {
     // Copy the settings out first: holding the lock while locking it again deadlocks.
     let settings = state.settings.lock().unwrap().clone();
-    SelfInfo {
+    Ok(SelfInfo {
         id: state.identity.id.clone(),
         name: settings.display_name.clone(),
         fingerprint: state.identity.fingerprint.clone(),
@@ -67,7 +67,7 @@ fn get_self(state: State<AppState>) -> SelfInfo {
         os: std::env::consts::OS.into(),
         profile: state.profile.clone(),
         download_dir: download_dir(&settings, &state.default_downloads).to_string_lossy().to_string(),
-    }
+    })
 }
 
 fn download_dir(s: &Settings, default: &Path) -> PathBuf {
@@ -79,17 +79,17 @@ fn download_dir(s: &Settings, default: &Path) -> PathBuf {
 }
 
 #[tauri::command]
-fn get_peers(state: State<AppState>) -> Vec<PeerView> {
-    state.node.peers()
+async fn get_peers(state: State<'_, AppState>) -> CmdResult<Vec<PeerView>> {
+    Ok(state.node.peers())
 }
 
 #[tauri::command]
-fn get_settings(state: State<AppState>) -> Settings {
-    state.settings.lock().unwrap().clone()
+async fn get_settings(state: State<'_, AppState>) -> CmdResult<Settings> {
+    Ok(state.settings.lock().unwrap().clone())
 }
 
 #[tauri::command]
-fn save_settings(state: State<AppState>, settings: Settings) -> CmdResult<Settings> {
+async fn save_settings(state: State<'_, AppState>, settings: Settings) -> CmdResult<Settings> {
     let s = settings.normalized().map_err(err)?;
     s.save(&state.dir).map_err(|e| format!("Couldn't save settings: {e}"))?;
     state.node.disc.update_settings(s.clone());
@@ -104,12 +104,13 @@ fn save_settings(state: State<AppState>, settings: Settings) -> CmdResult<Settin
 }
 
 #[tauri::command]
-fn rescan(state: State<AppState>) {
+async fn rescan(state: State<'_, AppState>) -> CmdResult<()> {
     state.node.disc.rescan();
+    Ok(())
 }
 
 #[tauri::command]
-fn get_messages(state: State<AppState>, peer_id: String, before_ts: Option<i64>) -> CmdResult<Vec<Message>> {
+async fn get_messages(state: State<'_, AppState>, peer_id: String, before_ts: Option<i64>) -> CmdResult<Vec<Message>> {
     state.node.store.messages(&peer_id, before_ts, 100).map_err(err)
 }
 
@@ -119,12 +120,12 @@ async fn send_message(state: State<'_, AppState>, peer_id: String, text: String)
 }
 
 #[tauri::command]
-fn mark_read(state: State<AppState>, peer_id: String) -> CmdResult<()> {
+async fn mark_read(state: State<'_, AppState>, peer_id: String) -> CmdResult<()> {
     state.node.store.mark_read(&peer_id).map_err(err)
 }
 
 #[tauri::command]
-fn set_verified(state: State<AppState>, peer_id: String, verified: bool) -> CmdResult<()> {
+async fn set_verified(state: State<'_, AppState>, peer_id: String, verified: bool) -> CmdResult<()> {
     state.node.store.set_verified(&peer_id, verified).map_err(err)
 }
 
@@ -135,7 +136,7 @@ async fn send_files(state: State<'_, AppState>, peer_id: String, paths: Vec<Stri
 }
 
 #[tauri::command]
-fn get_transfers(state: State<AppState>, peer_id: String) -> CmdResult<Vec<Transfer>> {
+async fn get_transfers(state: State<'_, AppState>, peer_id: String) -> CmdResult<Vec<Transfer>> {
     state.node.files.list(&peer_id).map_err(err)
 }
 
@@ -150,7 +151,7 @@ async fn cancel_transfer(state: State<'_, AppState>, peer_id: String, id: String
 }
 
 #[tauri::command]
-fn open_transfer(app: AppHandle, state: State<AppState>, peer_id: String, id: String, reveal: bool) -> CmdResult<()> {
+async fn open_transfer(app: AppHandle, state: State<'_, AppState>, peer_id: String, id: String, reveal: bool) -> CmdResult<()> {
     let path = state.node.files.path_of(&peer_id, &id).map_err(err)?;
     if !path.exists() {
         return Err("The file is no longer there.".into());
@@ -185,13 +186,14 @@ async fn hang_up(state: State<'_, AppState>) -> CmdResult<()> {
 }
 
 #[tauri::command]
-fn set_muted(state: State<AppState>, muted: bool) {
+async fn set_muted(state: State<'_, AppState>, muted: bool) -> CmdResult<()> {
     state.node.voice.set_muted(muted);
+    Ok(())
 }
 
 #[tauri::command]
-fn get_call(state: State<AppState>) -> Option<voice::CallView> {
-    state.node.voice.current()
+async fn get_call(state: State<'_, AppState>) -> CmdResult<Option<voice::CallView>> {
+    Ok(state.node.voice.current())
 }
 
 #[tauri::command]
@@ -209,13 +211,14 @@ async fn start_share(state: State<'_, AppState>, peer_id: String) -> CmdResult<s
 }
 
 #[tauri::command]
-fn stop_share(state: State<AppState>) {
+async fn stop_share(state: State<'_, AppState>) -> CmdResult<()> {
     state.node.screen.stop_share();
+    Ok(())
 }
 
 #[tauri::command]
-fn get_shares(state: State<AppState>) -> Vec<screen::ShareView> {
-    state.node.screen.list()
+async fn get_shares(state: State<'_, AppState>) -> CmdResult<Vec<screen::ShareView>> {
+    Ok(state.node.screen.list())
 }
 
 /// Start receiving a share and show it in its own window.
