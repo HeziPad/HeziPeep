@@ -26,6 +26,10 @@ const FLAG_KEY: u8 = 1;
 const PING_EVERY: Duration = Duration::from_secs(4);
 /// Unanswered checks before the share is considered gone (the sharer crashed or left).
 const MAX_MISSED_PINGS: u32 = 2;
+/// Encoded frames waiting for the decoder; beyond this the viewer skips to the next keyframe.
+const DECODE_QUEUE: usize = 4;
+/// A viewer that sends no header within this time is dropped.
+const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -306,13 +310,17 @@ impl Screen {
 
     /// A viewer opened a stream: send it frames until it leaves or sharing stops.
     pub async fn serve(self, from: String, mut send: quinn::SendStream, mut recv: quinn::RecvStream) -> Result<()> {
-        let n = recv.read_u32().await? as usize;
-        if n > MAX_HEADER {
-            bail!("header too large");
-        }
-        let mut h = vec![0u8; n];
-        recv.read_exact(&mut h).await?;
-        let h: Header = serde_json::from_slice(&h)?;
+        let h: Header = tokio::time::timeout(HEADER_TIMEOUT, async {
+            let n = recv.read_u32().await? as usize;
+            if n > MAX_HEADER {
+                bail!("header too large");
+            }
+            let mut h = vec![0u8; n];
+            recv.read_exact(&mut h).await?;
+            Ok(serde_json::from_slice(&h)?)
+        })
+        .await
+        .map_err(|_| anyhow!("viewer sent no header"))??;
         let found = {
             let o = self.0.outgoing.lock().unwrap();
             o.as_ref()
@@ -418,7 +426,11 @@ impl Screen {
         };
         let s = self.clone();
         let id2 = id.to_string();
+        // The task waits until its handle is stored, so it can't finish (and clear
+        // `watching`) before we set it — that would leave the share stuck on "watching".
+        let (go_tx, go_rx) = tokio::sync::oneshot::channel::<()>();
         let task = tokio::spawn(async move {
+            let _ = go_rx.await;
             let r = s.receive(&id2, &peer, latest).await;
             if let Err(e) = &r {
                 log::info!("watching {id2} stopped: {e:#}");
@@ -440,9 +452,18 @@ impl Screen {
                 }
             }
         });
-        if let Some(i) = self.0.incoming.lock().unwrap().get_mut(id) {
-            i.watching = Some(task.abort_handle());
+        {
+            let mut inc = self.0.incoming.lock().unwrap();
+            match inc.get_mut(id) {
+                Some(i) if i.watching.is_none() => i.watching = Some(task.abort_handle()),
+                // Stopped meanwhile, or another watch() won the race.
+                _ => {
+                    task.abort();
+                    return Ok(());
+                }
+            }
         }
+        let _ = go_tx.send(());
         if let Some(v) = self.incoming_view(id) {
             self.emit(v);
         }
@@ -465,9 +486,24 @@ impl Screen {
         send.write_all(&(h.len() as u32).to_be_bytes()).await?;
         send.write_all(&h).await?;
 
-        // Decode on a dedicated thread; ask for a keyframe if decoding fails.
-        let (pkt_tx, pkt_rx) = std::sync::mpsc::channel::<Vec<u8>>();
-        let (key_tx, mut key_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        // Keyframe requests go out on their own task. Reading and writing in one
+        // `select!` would cancel half-finished reads (quinn's `read_exact` is not
+        // cancel-safe) and desynchronize the frame stream.
+        let (key_tx, mut key_rx) = tokio::sync::mpsc::channel::<()>(1);
+        let writer = tokio::spawn(async move {
+            while key_rx.recv().await.is_some() {
+                if send.write_all(&[KEYFRAME_REQUEST]).await.is_err() {
+                    break;
+                }
+            }
+            let _ = send.finish();
+        });
+        let _writer = AbortOnDrop(writer);
+
+        // Decode on a dedicated thread with a small queue; ask for a keyframe if
+        // decoding fails or the decoder falls behind.
+        let (pkt_tx, pkt_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(DECODE_QUEUE);
+        let key2 = key_tx.clone();
         std::thread::Builder::new().name("heziboop-decoder".into()).spawn(move || {
             let mut dec = match VideoDecoder::new() {
                 Ok(d) => d,
@@ -483,23 +519,29 @@ impl Screen {
                     Ok(None) => {}
                     Err(e) => {
                         log::debug!("{e:#}");
-                        let _ = key_tx.send(());
+                        let _ = key2.try_send(());
                     }
                 }
             }
         })?;
 
+        // After dropping a frame, later frames refer to it; skip until a keyframe.
+        let mut need_key = false;
         loop {
-            tokio::select! {
-                head = read_head(&mut recv) => {
-                    let Some(len) = head? else { return Ok(()) };
-                    let mut data = vec![0u8; len];
-                    recv.read_exact(&mut data).await?;
-                    if pkt_tx.send(data).is_err() {
-                        bail!("decoder stopped");
-                    }
+            let Some((len, flags)) = read_head(&mut recv).await? else { return Ok(()) };
+            let mut data = vec![0u8; len];
+            recv.read_exact(&mut data).await?;
+            if need_key && flags & FLAG_KEY == 0 {
+                continue;
+            }
+            need_key = false;
+            match pkt_tx.try_send(data) {
+                Ok(()) => {}
+                Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                    need_key = true;
+                    let _ = key_tx.try_send(());
                 }
-                Some(()) = key_rx.recv() => send.write_all(&[KEYFRAME_REQUEST]).await?,
+                Err(std::sync::mpsc::TrySendError::Disconnected(_)) => bail!("decoder stopped"),
             }
         }
     }
@@ -513,8 +555,16 @@ impl Screen {
     }
 }
 
-/// Read a frame header; `None` at a clean end of stream.
-async fn read_head(recv: &mut quinn::RecvStream) -> Result<Option<usize>> {
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Read a frame header `(length, flags)`; `None` at a clean end of stream.
+async fn read_head(recv: &mut quinn::RecvStream) -> Result<Option<(usize, u8)>> {
     let mut head = [0u8; 9];
     match recv.read_exact(&mut head).await {
         Ok(()) => {}
@@ -525,5 +575,5 @@ async fn read_head(recv: &mut quinn::RecvStream) -> Result<Option<usize>> {
     if len > MAX_FRAME_BYTES {
         bail!("frame too large");
     }
-    Ok(Some(len))
+    Ok(Some((len, head[4])))
 }

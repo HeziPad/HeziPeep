@@ -22,6 +22,7 @@ cd src-tauri && cargo test node::tests::voice   # single test or module by name 
 cargo test real_devices -- --ignored --nocapture         # real mic/speakers
 cargo test real_screen_capture -- --ignored --nocapture  # real portal capture; user must pick in GNOME dialog
 cargo test bench_1080p -- --ignored --nocapture          # H.264 encode speed
+HEZIBOOP_SOAK_SECS=300 cargo test soak -- --ignored --nocapture  # memory soak (call+share+chat)
 ```
 
 Two independent copies on one machine: `HEZIBOOP_PROFILE=a …/heziboop & HEZIBOOP_PROFILE=b …/heziboop &`
@@ -54,6 +55,10 @@ HEZIBOOP_PROFILE=b timeout -s INT 15 gdb -q -batch -ex run -ex "thread 1" -ex "b
   literal) — temporaries live to the end of the statement, so it deadlocks. Copy out first.
 - **UI state merges must not move items backwards.** Events from Rust can arrive before the reply
   to the command that created the item; use `mergeMessage` / `mergeTransfer` in `src/lib/api.ts`.
+- **Never `select!` over a quinn `read_exact`/`read_head` together with other work** — those reads
+  aren't cancel-safe and the stream loses sync. Put writers in their own task (see `screen.rs`).
+- Every network wait needs a bound (dial/RPC/open-stream/header/idle timeouts exist); queues between
+  network and CPU work must be bounded (`screen.rs` decode queue skips to the next keyframe).
 - `node.rs` tests use fake media (`FakeAudio`, `capture::FakeSource`) and run inside tokio, so they
   cannot catch UI-thread or real-device problems.
 

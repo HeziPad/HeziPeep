@@ -291,7 +291,8 @@ impl Transport {
     /// Open a raw stream of the given kind to a peer.
     pub async fn open_stream(&self, peer_id: &str, kind: u8) -> Result<(quinn::SendStream, quinn::RecvStream)> {
         let conn = self.connect(peer_id).await?;
-        let (mut send, recv) = conn.open_bi().await?;
+        // Opening waits when the peer's stream limit is reached; don't wait forever.
+        let (mut send, recv) = timeout(RPC_TIMEOUT, conn.open_bi()).await.context("opening a stream timed out")??;
         send.write_all(&[kind]).await?;
         Ok((send, recv))
     }

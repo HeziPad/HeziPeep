@@ -25,6 +25,9 @@ const PROGRESS_EVERY: Duration = Duration::from_millis(250);
 const RETRY_EVERY: Duration = Duration::from_secs(3);
 const ACK_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_HEADER: usize = 4096;
+const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
+/// A download with no data for this long is treated as interrupted (it resumes later).
+const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 // Stream reset/stop codes.
 const CODE_CANCELED: u32 = 1;
@@ -47,6 +50,8 @@ struct Inner {
     download_dir: Mutex<PathBuf>,
     /// Transfers with a running stream → their cancel flag.
     active: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    /// Offers being delivered right now (so the retry loop doesn't send duplicates).
+    offering: Mutex<std::collections::HashSet<String>>,
 }
 
 #[derive(Clone)]
@@ -125,6 +130,7 @@ impl Files {
             on_transfer,
             download_dir: Mutex::new(download_dir),
             active: Mutex::default(),
+            offering: Mutex::default(),
         }))
     }
 
@@ -226,6 +232,15 @@ impl Files {
     }
 
     async fn offer(self, peer_id: String, id: String) {
+        if !self.0.offering.lock().unwrap().insert(id.clone()) {
+            return; // already being offered
+        }
+        self.offer_once(&peer_id, &id).await;
+        self.0.offering.lock().unwrap().remove(&id);
+    }
+
+    async fn offer_once(&self, peer_id: &str, id: &str) {
+        let (peer_id, id) = (peer_id.to_string(), id.to_string());
         let Ok(Some(t)) = self.0.store.transfer(&peer_id, &id) else { return };
         if t.status != "pending" {
             return;
@@ -246,15 +261,19 @@ impl Files {
 
     /// Serve a download stream opened by the receiver.
     pub async fn serve(self, from: String, mut send: quinn::SendStream, mut recv: quinn::RecvStream) -> Result<()> {
-        let mut len = [0u8; 4];
-        recv.read_exact(&mut len).await?;
-        let n = u32::from_be_bytes(len) as usize;
-        if n > MAX_HEADER {
-            bail!("header too large");
-        }
-        let mut h = vec![0u8; n];
-        recv.read_exact(&mut h).await?;
-        let h: Header = serde_json::from_slice(&h)?;
+        let h: Header = timeout(HEADER_TIMEOUT, async {
+            let mut len = [0u8; 4];
+            recv.read_exact(&mut len).await?;
+            let n = u32::from_be_bytes(len) as usize;
+            if n > MAX_HEADER {
+                bail!("header too large");
+            }
+            let mut h = vec![0u8; n];
+            recv.read_exact(&mut h).await?;
+            Ok(serde_json::from_slice(&h)?)
+        })
+        .await
+        .map_err(|_| anyhow!("receiver sent no header"))??;
 
         let t = match self.0.store.transfer(&from, &h.id)? {
             Some(t) if t.outgoing && (t.status == "offered" || t.status == "transferring") && h.offset <= t.size => t,
@@ -434,7 +453,16 @@ impl Files {
                 let _ = recv.stop(CODE_CANCELED.into());
                 return Err(Stop::Canceled);
             }
-            match recv.read_chunk(CHUNK, true).await {
+            let chunk = match timeout(IDLE_TIMEOUT, recv.read_chunk(CHUNK, true)).await {
+                Ok(r) => r,
+                Err(_) => {
+                    w.flush().await?;
+                    self.0.store.set_transfer_bytes(peer_id, id, bytes)?;
+                    let _ = recv.stop(0u32.into());
+                    return Err(Stop::Interrupted(anyhow!("no data for {} s", IDLE_TIMEOUT.as_secs())));
+                }
+            };
+            match chunk {
                 Ok(Some(chunk)) => {
                     bytes += chunk.bytes.len() as u64;
                     if bytes > t.size {

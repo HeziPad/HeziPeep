@@ -477,6 +477,175 @@ mod tests {
         assert!(b.node.screen.list().is_empty());
     }
 
+    /// Everything at once between two peers, under a hard time limit so any deadlock or
+    /// hang fails the test instead of stalling it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn stress_everything_at_once() {
+        tokio::time::timeout(Duration::from_secs(90), stress_body()).await.expect("stress test hung");
+    }
+
+    async fn stress_body() {
+        use crate::screen::Status as SS;
+        use crate::voice::Status as VS;
+        let (ia, ib) = (ident(15), ident(16));
+        let a = start(cfg(54454, 54460), &ia, "A").await;
+        let b = start(cfg(54454, 54460), &ib, "B").await;
+        until("discovery", || a.node.disc.is_online(&ib.id) && b.node.disc.is_online(&ia.id)).await;
+
+        // Call + screen share running for the whole test.
+        a.node.voice.call(&ib.id).unwrap();
+        until("ringing", || b.call_status(VS::Ringing)).await;
+        b.node.voice.accept().await.unwrap();
+        until("call active", || a.call_status(VS::Active) && b.call_status(VS::Active)).await;
+        let share = a.node.screen.start_share(&ib.id).await.unwrap();
+        until("offer", || b.last_share().is_some_and(|s| s.status == SS::Offered)).await;
+        b.node.screen.watch(&share.id).unwrap();
+
+        // Three files both ways, offered while 400 messages fly.
+        let (f1, d1) = test_file("stress-1.bin", 6 << 20);
+        let (f2, d2) = test_file("stress-2.bin", 3 << 20);
+        let (f3, d3) = test_file("stress-3.bin", 1 << 20);
+        let ab = a.node.files.send_paths(&ib.id, &[f1.clone(), f2.clone()]).unwrap();
+        let ba = b.node.files.send_paths(&ia.id, &[f3.clone()]).unwrap();
+        let (ca, cb) = (a.node.chat.clone(), b.node.chat.clone());
+        let (idb, ida) = (ib.id.clone(), ia.id.clone());
+        let senders = [
+            tokio::spawn(async move {
+                for i in 0..200 {
+                    ca.send(&idb, &format!("a{i}")).unwrap();
+                    if i % 20 == 0 {
+                        tokio::task::yield_now().await;
+                    }
+                }
+            }),
+            tokio::spawn(async move {
+                for i in 0..200 {
+                    cb.send(&ida, &format!("b{i}")).unwrap();
+                    if i % 20 == 0 {
+                        tokio::task::yield_now().await;
+                    }
+                }
+            }),
+        ];
+        for s in senders {
+            s.await.unwrap();
+        }
+        until("offers arrive", || {
+            ab.iter().all(|t| b.node.store.transfer(&ia.id, &t.id).ok().flatten().is_some())
+                && a.node.store.transfer(&ib.id, &ba[0].id).ok().flatten().is_some()
+        })
+        .await;
+        for t in &ab {
+            b.node.files.accept(&ia.id, &t.id).unwrap();
+        }
+        a.node.files.accept(&ib.id, &ba[0].id).unwrap();
+
+        let slow = |what: &'static str, f: Box<dyn Fn() -> bool + Send>| async move {
+            for _ in 0..600 {
+                if f() {
+                    return;
+                }
+                sleep(Duration::from_millis(100)).await;
+            }
+            panic!("timed out waiting for {what}");
+        };
+        let (sa, sb) = (a.node.store.clone(), b.node.store.clone());
+        let (ia2, ib2) = (ia.id.clone(), ib.id.clone());
+        slow("all messages delivered", Box::new(move || {
+            let got_b = sb.messages(&ia2, None, 1000).unwrap().iter().filter(|m| !m.outgoing).count();
+            let got_a = sa.messages(&ib2, None, 1000).unwrap().iter().filter(|m| !m.outgoing).count();
+            let pending = sa.pending(&ib2).unwrap().len() + sb.pending(&ia2).unwrap().len();
+            got_a == 200 && got_b == 200 && pending == 0
+        }))
+        .await;
+        let (sa, sb) = (a.node.store.clone(), b.node.store.clone());
+        let (ia2, ib2) = (ia.id.clone(), ib.id.clone());
+        let ids: Vec<String> = ab.iter().map(|t| t.id.clone()).collect();
+        let back = ba[0].id.clone();
+        slow("all files done", Box::new(move || {
+            ids.iter().all(|id| sb.transfer(&ia2, id).unwrap().unwrap().status == "done")
+                && sa.transfer(&ib2, &back).unwrap().unwrap().status == "done"
+        }))
+        .await;
+        for (t, data) in ab.iter().zip([&d1, &d2]) {
+            assert_eq!(&std::fs::read(b.node.files.path_of(&ia.id, &t.id).unwrap()).unwrap(), data, "{} intact", t.name);
+        }
+        assert_eq!(std::fs::read(a.node.files.path_of(&ib.id, &ba[0].id).unwrap()).unwrap(), d3);
+
+        // The call and the share survived all of that.
+        assert!(a.call_status(VS::Active) && b.call_status(VS::Active), "call still up");
+        let seq = b.node.screen.frame(&share.id, 0).map(|f| u32::from_le_bytes(f[0..4].try_into().unwrap())).unwrap_or(0);
+        until("share still updating", || b.node.screen.frame(&share.id, seq).is_some()).await;
+        {
+            let p = b.played.lock().unwrap();
+            let tail = &p[p.len().saturating_sub(24_000)..];
+            let rms = (tail.iter().map(|s| s * s).sum::<f32>() / tail.len().max(1) as f32).sqrt();
+            assert!(rms > 0.1, "B still hears A (rms {rms})");
+        }
+
+        a.node.voice.hang_up();
+        a.node.screen.stop_share();
+        until("all stopped", || b.node.voice.current().is_none() && b.node.screen.list().is_empty()).await;
+        cleanup(&[&a, &b], &[&f1, &f2, &f3]);
+    }
+
+    fn rss_mb() -> f64 {
+        std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|s| s.lines().find(|l| l.starts_with("VmRSS:")).map(|l| l.to_string()))
+            .and_then(|l| l.split_whitespace().nth(1).and_then(|kb| kb.parse::<f64>().ok()))
+            .map(|kb| kb / 1024.0)
+            .unwrap_or(0.0)
+    }
+
+    /// Long run with a call, a screen share and steady chat; memory must level off.
+    /// Run with: HEZIBOOP_SOAK_SECS=300 cargo test soak -- --ignored --nocapture
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore]
+    async fn soak_memory() {
+        use crate::voice::Status as VS;
+        let secs: u64 = std::env::var("HEZIBOOP_SOAK_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(90);
+        let (ia, ib) = (ident(17), ident(18));
+        let a = start(cfg(55454, 55460), &ia, "A").await;
+        let b = start(cfg(55454, 55460), &ib, "B").await;
+        until("discovery", || a.node.disc.is_online(&ib.id)).await;
+        a.node.voice.call(&ib.id).unwrap();
+        until("ringing", || b.call_status(VS::Ringing)).await;
+        b.node.voice.accept().await.unwrap();
+        let share = a.node.screen.start_share(&ib.id).await.unwrap();
+        until("offer", || b.node.screen.list().iter().any(|s| s.id == share.id)).await;
+        b.node.screen.watch(&share.id).unwrap();
+
+        let mut samples = Vec::new();
+        let t0 = std::time::Instant::now();
+        let mut i = 0u64;
+        while t0.elapsed() < Duration::from_secs(secs) {
+            a.node.chat.send(&ib.id, &format!("soak {i}")).unwrap();
+            i += 1;
+            sleep(Duration::from_millis(100)).await;
+            if i % 50 == 0 {
+                // The test's fake speaker keeps everything it "plays"; trim it.
+                for n in [&a, &b] {
+                    let mut p = n.played.lock().unwrap();
+                    let keep = p.len().saturating_sub(48_000);
+                    p.drain(..keep);
+                }
+                a.calls.lock().unwrap().clear();
+                b.calls.lock().unwrap().clear();
+                samples.push((t0.elapsed().as_secs(), rss_mb()));
+                println!("t={:>4}s rss={:.1} MB", t0.elapsed().as_secs(), rss_mb());
+            }
+        }
+        assert!(a.call_status(VS::Active) || a.node.voice.current().is_some_and(|c| c.status == VS::Active));
+        // Compare the second half with the first sample after warm-up.
+        let warm = samples[samples.len() / 4].1;
+        let end = samples.last().unwrap().1;
+        println!("messages sent: {i}; rss after warm-up {warm:.1} MB, at end {end:.1} MB");
+        assert!(end - warm < 30.0, "memory grew {:.1} MB", end - warm);
+        a.node.voice.hang_up();
+        a.node.screen.stop_share();
+    }
+
     fn cleanup(nodes: &[&TestNode], files: &[&std::path::Path]) {
         for n in nodes {
             let _ = std::fs::remove_dir_all(&n.downloads);
