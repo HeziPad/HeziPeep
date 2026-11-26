@@ -1,0 +1,115 @@
+//! User settings, stored as settings.json in the app config dir.
+
+use crate::{discovery, ranges};
+use anyhow::{bail, Result};
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+
+const FILE: &str = "settings.json";
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct Settings {
+    pub display_name: String,
+    /// Ranges on other subnets to probe, e.g. `10.0.2.0/24`.
+    pub scan_ranges: Vec<String>,
+    /// Computers to always try, as `ip`, `host` or `host:port`.
+    pub manual_peers: Vec<String>,
+    /// Hops multicast beacons may cross. 1 = this subnet only.
+    pub multicast_ttl: u32,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        let host = gethostname::gethostname().to_string_lossy().trim().to_string();
+        Self {
+            display_name: if host.is_empty() { "My computer".into() } else { host },
+            scan_ranges: vec![],
+            manual_peers: vec![],
+            multicast_ttl: 1,
+        }
+    }
+}
+
+impl Settings {
+    pub fn load(dir: &Path) -> Self {
+        let loaded = std::fs::read_to_string(dir.join(FILE))
+            .ok()
+            .and_then(|t| serde_json::from_str::<Settings>(&t).ok())
+            .unwrap_or_default();
+        // Drop anything invalid rather than refusing to start.
+        loaded.clone().normalized().unwrap_or_else(|e| {
+            log::warn!("ignoring invalid settings: {e}");
+            Settings::default()
+        })
+    }
+
+    pub fn save(&self, dir: &Path) -> Result<()> {
+        std::fs::write(dir.join(FILE), serde_json::to_string_pretty(self)?)?;
+        Ok(())
+    }
+
+    /// Trim, dedupe and validate. The error message is shown to the user.
+    pub fn normalized(mut self) -> Result<Self> {
+        self.display_name = self.display_name.trim().to_string();
+        if self.display_name.is_empty() {
+            bail!("Your name can't be empty.");
+        }
+        if self.display_name.chars().count() > 64 {
+            bail!("Your name can be at most 64 characters.");
+        }
+        self.scan_ranges = dedupe(self.scan_ranges);
+        for r in &self.scan_ranges {
+            if let Err(e) = ranges::expand(r) {
+                bail!("IP range “{r}”: {e}.");
+            }
+        }
+        self.manual_peers = dedupe(self.manual_peers);
+        for m in &self.manual_peers {
+            if let Err(e) = discovery::parse_manual(m) {
+                bail!("Computer “{m}”: {e}.");
+            }
+        }
+        self.multicast_ttl = self.multicast_ttl.clamp(1, 32);
+        Ok(self)
+    }
+}
+
+fn dedupe(v: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for s in v {
+        let s = s.trim().to_string();
+        if !s.is_empty() && !out.contains(&s) {
+            out.push(s);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes() {
+        let s = Settings {
+            display_name: "  Hezi ".into(),
+            scan_ranges: vec![" 10.0.2.0/24".into(), "".into(), "10.0.2.0/24".into()],
+            manual_peers: vec!["server.local".into(), "10.0.3.4:45455".into()],
+            multicast_ttl: 0,
+        }
+        .normalized()
+        .unwrap();
+        assert_eq!(s.display_name, "Hezi");
+        assert_eq!(s.scan_ranges, vec!["10.0.2.0/24"]);
+        assert_eq!(s.multicast_ttl, 1);
+    }
+
+    #[test]
+    fn rejects_bad_input() {
+        let base = Settings::default();
+        assert!(Settings { display_name: " ".into(), ..base.clone() }.normalized().is_err());
+        assert!(Settings { scan_ranges: vec!["10.0.0.0/8".into()], ..base.clone() }.normalized().is_err());
+        assert!(Settings { manual_peers: vec!["host:notaport".into()], ..base }.normalized().is_err());
+    }
+}
