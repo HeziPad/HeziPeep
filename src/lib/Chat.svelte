@@ -4,7 +4,7 @@
   import { getCurrentWebview } from "@tauri-apps/api/webview";
   import FileCard from "$lib/FileCard.svelte";
   import {
-    clock, day, getMessages, getTransfers, markRead, onMessage, onTransfer, osLabel, seen, sendFiles, sendMessage,
+    clock, day, getMessages, mergeMessage, mergeTransfer, getTransfers, markRead, onMessage, onTransfer, osLabel, seen, sendFiles, sendMessage,
     setVerified, startCall, startShare, viaLabel, type Message, type Peer, type SelfInfo, type Transfer,
   } from "$lib/api";
 
@@ -121,15 +121,11 @@
   }
 
   function upsert(m: Message) {
-    const i = messages.findIndex((x) => x.id === m.id && x.outgoing === m.outgoing);
-    if (i >= 0) messages[i] = m;
-    else messages = [...messages, m];
+    messages = mergeMessage(messages, m);
   }
 
   function upsertTransfer(t: Transfer) {
-    const i = transfers.findIndex((x) => x.id === t.id && x.outgoing === t.outgoing);
-    if (i >= 0) transfers[i] = t;
-    else transfers = [...transfers, t];
+    transfers = mergeTransfer(transfers, t);
   }
 
   async function send_paths(paths: string[]) {

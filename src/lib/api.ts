@@ -142,6 +142,32 @@ export const onShare = (cb: (s: ShareView) => void): Promise<UnlistenFn> => list
 export const onTransfer = (cb: (t: Transfer) => void): Promise<UnlistenFn> =>
   listen<Transfer>("transfer", (e) => cb(e.payload));
 
+// Status order, so a late, older update can't move an item backwards.
+// (The "delivered" event can arrive before the reply to the send call that created it.)
+const messageRank: Record<Message["status"], number> = { pending: 0, sent: 1, received: 1 };
+const transferRank: Record<TransferStatus, number> = {
+  pending: 0, offered: 1, transferring: 2, done: 3, declined: 3, canceled: 3, failed: 3,
+};
+
+/** Insert or update `item` in `list`, ignoring updates that are older than what we have. */
+export function mergeMessage(list: Message[], m: Message): Message[] {
+  const i = list.findIndex((x) => x.id === m.id && x.outgoing === m.outgoing);
+  if (i < 0) return [...list, m];
+  if (messageRank[m.status] < messageRank[list[i].status]) return list;
+  const out = list.slice();
+  out[i] = m;
+  return out;
+}
+
+export function mergeTransfer(list: Transfer[], t: Transfer): Transfer[] {
+  const i = list.findIndex((x) => x.id === t.id && x.outgoing === t.outgoing);
+  if (i < 0) return [...list, t];
+  if (transferRank[t.status] < transferRank[list[i].status]) return list;
+  const out = list.slice();
+  out[i] = t;
+  return out;
+}
+
 export function size(n: number): string {
   if (n < 1024) return `${n} B`;
   const units = ["KB", "MB", "GB", "TB"];
