@@ -1,5 +1,6 @@
 mod chat;
 mod discovery;
+mod files;
 mod identity;
 mod node;
 mod protocol;
@@ -9,16 +10,18 @@ mod store;
 mod tls;
 mod transport;
 
-use node::{Node, PeerView};
+use node::{Events, Node, PeerView};
 use serde::Serialize;
 use settings::Settings;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use store::{Message, Store};
-use tauri::{Emitter, Manager, State};
+use store::{Message, Store, Transfer};
+use tauri::{AppHandle, Emitter, Manager, State};
+use tauri_plugin_opener::OpenerExt;
 
 struct AppState {
     dir: PathBuf,
+    default_downloads: PathBuf,
     identity: identity::Identity,
     profile: Option<String>,
     settings: Mutex<Settings>,
@@ -35,6 +38,7 @@ struct SelfInfo {
     ips: Vec<String>,
     os: String,
     profile: Option<String>,
+    download_dir: String,
 }
 
 type CmdResult<T> = Result<T, String>;
@@ -54,6 +58,15 @@ fn get_self(state: State<AppState>) -> SelfInfo {
         ips: state.node.disc.local_ips(),
         os: std::env::consts::OS.into(),
         profile: state.profile.clone(),
+        download_dir: download_dir(&state.settings.lock().unwrap(), &state.default_downloads).to_string_lossy().to_string(),
+    }
+}
+
+fn download_dir(s: &Settings, default: &Path) -> PathBuf {
+    if s.download_dir.is_empty() {
+        default.to_path_buf()
+    } else {
+        PathBuf::from(&s.download_dir)
     }
 }
 
@@ -72,6 +85,7 @@ fn save_settings(state: State<AppState>, settings: Settings) -> CmdResult<Settin
     let s = settings.normalized().map_err(err)?;
     s.save(&state.dir).map_err(|e| format!("Couldn't save settings: {e}"))?;
     state.node.disc.update_settings(s.clone());
+    state.node.files.set_download_dir(download_dir(&s, &state.default_downloads));
     *state.settings.lock().unwrap() = s.clone();
     Ok(s)
 }
@@ -101,12 +115,48 @@ fn set_verified(state: State<AppState>, peer_id: String, verified: bool) -> CmdR
     state.node.store.set_verified(&peer_id, verified).map_err(err)
 }
 
+#[tauri::command]
+async fn send_files(state: State<'_, AppState>, peer_id: String, paths: Vec<String>) -> CmdResult<Vec<Transfer>> {
+    let paths: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
+    state.node.files.send_paths(&peer_id, &paths).map_err(err)
+}
+
+#[tauri::command]
+fn get_transfers(state: State<AppState>, peer_id: String) -> CmdResult<Vec<Transfer>> {
+    state.node.files.list(&peer_id).map_err(err)
+}
+
+#[tauri::command]
+async fn accept_transfer(state: State<'_, AppState>, peer_id: String, id: String) -> CmdResult<()> {
+    state.node.files.accept(&peer_id, &id).map_err(err)
+}
+
+#[tauri::command]
+async fn cancel_transfer(state: State<'_, AppState>, peer_id: String, id: String) -> CmdResult<()> {
+    state.node.files.cancel(&peer_id, &id).map_err(err)
+}
+
+#[tauri::command]
+fn open_transfer(app: AppHandle, state: State<AppState>, peer_id: String, id: String, reveal: bool) -> CmdResult<()> {
+    let path = state.node.files.path_of(&peer_id, &id).map_err(err)?;
+    if !path.exists() {
+        return Err("The file is no longer there.".into());
+    }
+    let r = if reveal {
+        app.opener().reveal_item_in_dir(&path)
+    } else {
+        app.opener().open_path(path.to_string_lossy(), None::<&str>)
+    };
+    r.map_err(|e| e.to_string())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn,heziboop_lib=info")).init();
 
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             // HEZIBOOP_PROFILE=b runs a second, independent copy (own identity, settings and history).
             let profile = std::env::var("HEZIBOOP_PROFILE")
@@ -121,24 +171,39 @@ pub fn run() {
             let identity = identity::Identity::load_or_create(&dir)?;
             let settings = Settings::load(&dir);
             let store = Arc::new(Store::open(&dir.join("heziboop.db"))?);
-            let (h1, h2) = (app.handle().clone(), app.handle().clone());
+            let default_downloads = app
+                .path()
+                .download_dir()
+                .unwrap_or_else(|_| dir.clone())
+                .join(match &profile {
+                    Some(p) => format!("HeziBoop ({p})"),
+                    None => "HeziBoop".into(),
+                });
+            let (h1, h2, h3) = (app.handle().clone(), app.handle().clone(), app.handle().clone());
+            let events = Events {
+                on_peers: Box::new(move |peers| {
+                    let _ = h1.emit("peers-changed", peers);
+                }),
+                on_message: Box::new(move |m| {
+                    let _ = h2.emit("chat-message", m);
+                }),
+                on_transfer: Box::new(move |t| {
+                    let _ = h3.emit("transfer", t);
+                }),
+            };
             let node = tauri::async_runtime::block_on(Node::start(
                 node::Config::default(),
                 &identity,
                 store,
                 settings.clone(),
-                move |peers| {
-                    let _ = h1.emit("peers-changed", peers);
-                },
-                move |m| {
-                    let _ = h2.emit("chat-message", m);
-                },
+                download_dir(&settings, &default_downloads),
+                events,
             ))?;
 
             if let (Some(p), Some(w)) = (&profile, app.get_webview_window("main")) {
                 let _ = w.set_title(&format!("HeziBoop ({p})"));
             }
-            app.manage(AppState { dir, identity, profile, settings: Mutex::new(settings), node });
+            app.manage(AppState { dir, default_downloads, identity, profile, settings: Mutex::new(settings), node });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -150,7 +215,12 @@ pub fn run() {
             get_messages,
             send_message,
             mark_read,
-            set_verified
+            set_verified,
+            send_files,
+            get_transfers,
+            accept_transfer,
+            cancel_transfer,
+            open_transfer
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

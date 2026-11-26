@@ -1,13 +1,18 @@
 <script lang="ts">
   import { onMount, tick } from "svelte";
+  import { open } from "@tauri-apps/plugin-dialog";
+  import { getCurrentWebview } from "@tauri-apps/api/webview";
+  import FileCard from "$lib/FileCard.svelte";
   import {
-    clock, day, getMessages, markRead, onMessage, osLabel, seen, sendMessage, setVerified, viaLabel,
-    type Message, type Peer, type SelfInfo,
+    clock, day, getMessages, getTransfers, markRead, onMessage, onTransfer, osLabel, seen, sendFiles, sendMessage,
+    setVerified, viaLabel, type Message, type Peer, type SelfInfo, type Transfer,
   } from "$lib/api";
 
   let { peer, me, onChange }: { peer: Peer; me: SelfInfo | null; onChange: () => void } = $props();
 
   let messages = $state<Message[]>([]);
+  let transfers = $state<Transfer[]>([]);
+  let dragging = $state(false);
   let hasMore = $state(false);
   let loading = $state(false);
   let text = $state("");
@@ -32,9 +37,10 @@
     loading = true;
     error = "";
     try {
-      const list = await getMessages(peerId);
+      const [list, files] = await Promise.all([getMessages(peerId), getTransfers(peerId)]);
       if (peerId !== peer.id) return;
       messages = list;
+      transfers = files;
       hasMore = list.length >= PAGE;
       await toBottom();
       if (peer.unread > 0) {
@@ -66,6 +72,7 @@
     if (id !== loadedFor) {
       loadedFor = id;
       messages = [];
+      transfers = [];
       text = "";
       showInfo = false;
       load(id);
@@ -94,6 +101,28 @@
     else messages = [...messages, m];
   }
 
+  function upsertTransfer(t: Transfer) {
+    const i = transfers.findIndex((x) => x.id === t.id && x.outgoing === t.outgoing);
+    if (i >= 0) transfers[i] = t;
+    else transfers = [...transfers, t];
+  }
+
+  async function send_paths(paths: string[]) {
+    if (!paths.length) return;
+    error = "";
+    try {
+      (await sendFiles(peer.id, paths)).forEach(upsertTransfer);
+      await toBottom();
+    } catch (e) {
+      error = String(e);
+    }
+  }
+
+  async function pickFiles() {
+    const picked = await open({ multiple: true, directory: false, title: `Send files to ${peer.name}` });
+    if (picked) await send_paths(Array.isArray(picked) ? picked : [picked]);
+  }
+
   function onKey(e: KeyboardEvent) {
     if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
       e.preventDefault();
@@ -117,7 +146,25 @@
   }
 
   onMount(() => {
-    let unlisten: (() => void) | undefined;
+    const unlisten: (() => void)[] = [];
+    onTransfer(async (t) => {
+      if (t.peer_id !== peer.id) return;
+      const isNew = !transfers.some((x) => x.id === t.id && x.outgoing === t.outgoing);
+      const stick = nearBottom();
+      upsertTransfer(t);
+      if (isNew && stick) await toBottom();
+    }).then((u) => unlisten.push(u));
+    getCurrentWebview()
+      .onDragDropEvent((e) => {
+        const p = e.payload;
+        if (p.type === "enter" || p.type === "over") dragging = true;
+        else if (p.type === "leave") dragging = false;
+        else if (p.type === "drop") {
+          dragging = false;
+          send_paths(p.paths);
+        }
+      })
+      .then((u) => unlisten.push(u));
     onMessage(async (m) => {
       if (m.peer_id !== peer.id) return;
       const stick = nearBottom();
@@ -127,12 +174,24 @@
         onChange();
       }
       if (stick) await toBottom();
-    }).then((u) => (unlisten = u));
-    return () => unlisten?.();
+    }).then((u) => unlisten.push(u));
+    return () => unlisten.forEach((u) => u());
   });
 
-  const showDay = (i: number) => i === 0 || day(messages[i - 1].ts) !== day(messages[i].ts);
-  const pendingCount = $derived(messages.filter((m) => m.status === "pending").length);
+  type Item = { kind: "m"; ts: number; key: string; m: Message } | { kind: "t"; ts: number; key: string; t: Transfer };
+  // Messages and files in one timeline. Only files inside the loaded message window are shown.
+  const items = $derived.by(() => {
+    const from = hasMore && messages.length ? messages[0].ts : -Infinity;
+    const list: Item[] = [
+      ...messages.map((m) => ({ kind: "m" as const, ts: m.ts, key: `m${m.outgoing}${m.id}`, m })),
+      ...transfers.filter((t) => t.ts >= from).map((t) => ({ kind: "t" as const, ts: t.ts, key: `t${t.outgoing}${t.id}`, t })),
+    ];
+    return list.sort((a, b) => a.ts - b.ts);
+  });
+  const showDay = (i: number) => i === 0 || day(items[i - 1].ts) !== day(items[i].ts);
+  const pendingCount = $derived(
+    messages.filter((m) => m.status === "pending").length + transfers.filter((t) => t.status === "pending").length,
+  );
 </script>
 
 <section class="chat">
@@ -175,13 +234,17 @@
     {#if hasMore}
       <button class="link older" onclick={loadOlder}>Load older messages</button>
     {/if}
-    {#if !loading && messages.length === 0}
+    {#if !loading && items.length === 0}
       <div class="empty muted">
-        No messages yet. Say hello to {peer.name}.
+        No messages yet. Say hello to {peer.name}, or drop a file here to send it.
       </div>
     {/if}
-    {#each messages as m, i (m.outgoing + m.id)}
-      {#if showDay(i)}<div class="day muted small">{day(m.ts)}</div>{/if}
+    {#each items as item, i (item.key)}
+      {#if showDay(i)}<div class="day muted small">{day(item.ts)}</div>{/if}
+      {#if item.kind === "t"}
+        <FileCard t={item.t} peerName={peer.name} onError={(e) => (error = e)} />
+      {:else}
+      {@const m = item.m}
       <div class="row" class:out={m.outgoing}>
         <div class="bubble" class:pending={m.status === "pending"}>
           <div class="text">{m.text}</div>
@@ -195,17 +258,27 @@
           </div>
         </div>
       </div>
+      {/if}
     {/each}
   </div>
 
+  {#if dragging}
+    <div class="drop" aria-hidden="true"><div>Drop to send to {peer.name}</div></div>
+  {/if}
+
   {#if pendingCount > 0 && !peer.online}
     <div class="queued small">
-      {pendingCount === 1 ? "1 message" : `${pendingCount} messages`} will be delivered when {peer.name} is back online.
+      {pendingCount === 1 ? "1 item" : `${pendingCount} items`} will be delivered when {peer.name} is back online.
     </div>
   {/if}
   {#if error}<div class="error small">{error}</div>{/if}
 
   <form class="composer" onsubmit={(e) => { e.preventDefault(); send(); }}>
+    <button type="button" class="attach" title="Send files" aria-label="Send files" onclick={pickFiles}>
+      <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2">
+        <path d="M21.4 11.1 12.2 20.3a6 6 0 0 1-8.5-8.5l9.2-9.2a4 4 0 0 1 5.7 5.7l-9.2 9.2a2 2 0 0 1-2.8-2.8l8.5-8.5" />
+      </svg>
+    </button>
     <textarea
       bind:this={input}
       bind:value={text}
@@ -219,7 +292,14 @@
 </section>
 
 <style>
-  .chat { display: flex; flex-direction: column; height: 100%; min-height: 0; }
+  .chat { display: flex; flex-direction: column; height: 100%; min-height: 0; position: relative; }
+  .drop {
+    position: absolute; inset: 8px; border: 2px dashed var(--accent); border-radius: 14px;
+    background: color-mix(in srgb, var(--accent) 10%, var(--bg)); display: grid; place-items: center;
+    font-weight: 600; color: var(--accent); pointer-events: none;
+  }
+  .attach { border: 0; background: none; color: var(--muted); padding: 8px; border-radius: 8px; display: grid; }
+  .attach:hover { background: var(--accent-soft); color: var(--accent); }
   header { display: flex; align-items: center; gap: 12px; padding: 12px 20px; border-bottom: 1px solid var(--line); background: var(--panel); }
   .who { flex: 1; min-width: 0; }
   .name { font-weight: 600; font-size: 15px; display: flex; align-items: center; gap: 8px; }

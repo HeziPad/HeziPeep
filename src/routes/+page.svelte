@@ -2,7 +2,7 @@
   import { onMount } from "svelte";
   import Chat from "$lib/Chat.svelte";
   import SettingsPanel from "$lib/SettingsPanel.svelte";
-  import { getPeers, getSelf, onMessage, onPeers, osLabel, rescan, type Peer, type SelfInfo } from "$lib/api";
+  import { getPeers, getSelf, onMessage, onPeers, onTransfer, osLabel, rescan, type Peer, type SelfInfo } from "$lib/api";
 
   let me = $state<SelfInfo | null>(null);
   let peers = $state<Peer[]>([]);
@@ -42,6 +42,8 @@
       unlisten.push(await onPeers((p) => (peers = p)));
       // New messages change unread counts.
       unlisten.push(await onMessage((m) => { if (!m.outgoing) refreshPeers(); }));
+      // File offers count as unread until answered.
+      unlisten.push(await onTransfer((t) => { if (!t.outgoing && t.rate === 0) refreshPeers(); }));
     })();
     // Local IPs can change (Wi-Fi, cable); refresh them now and then.
     const t = setInterval(async () => (me = await getSelf()), 15000);

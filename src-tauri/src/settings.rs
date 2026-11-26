@@ -17,6 +17,8 @@ pub struct Settings {
     pub manual_peers: Vec<String>,
     /// Hops multicast beacons may cross. 1 = this subnet only.
     pub multicast_ttl: u32,
+    /// Where received files go. Empty = Downloads/HeziBoop.
+    pub download_dir: String,
 }
 
 impl Default for Settings {
@@ -27,6 +29,7 @@ impl Default for Settings {
             scan_ranges: vec![],
             manual_peers: vec![],
             multicast_ttl: 1,
+            download_dir: String::new(),
         }
     }
 }
@@ -71,6 +74,10 @@ impl Settings {
             }
         }
         self.multicast_ttl = self.multicast_ttl.clamp(1, 32);
+        self.download_dir = self.download_dir.trim().to_string();
+        if !self.download_dir.is_empty() && !Path::new(&self.download_dir).is_absolute() {
+            bail!("The download folder must be a full path.");
+        }
         Ok(self)
     }
 }
@@ -97,6 +104,7 @@ mod tests {
             scan_ranges: vec![" 10.0.2.0/24".into(), "".into(), "10.0.2.0/24".into()],
             manual_peers: vec!["server.local".into(), "10.0.3.4:45455".into()],
             multicast_ttl: 0,
+            download_dir: String::new(),
         }
         .normalized()
         .unwrap();

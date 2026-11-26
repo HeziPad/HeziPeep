@@ -2,14 +2,16 @@
 
 use crate::chat::{Chat, OnMessage};
 use crate::discovery::{self, Discovery, Via};
+use crate::files::Files;
 use crate::identity::Identity;
 use crate::settings::Settings;
-use crate::store::{now_ms, Message, Store};
+use crate::store::{now_ms, Message, Store, Transfer};
 use crate::tls;
-use crate::transport::{self, Request, Transport};
+use crate::transport::{self, Request, StreamHandler, Transport};
 use anyhow::Result;
 use serde::Serialize;
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 #[derive(Clone, Debug)]
@@ -53,7 +55,15 @@ pub struct Node {
     pub disc: Discovery,
     pub transport: Transport,
     pub chat: Chat,
+    pub files: Files,
     pub store: Arc<Store>,
+}
+
+/// Callbacks into the UI.
+pub struct Events {
+    pub on_peers: Box<dyn Fn(Vec<PeerView>) + Send + Sync>,
+    pub on_message: Box<dyn Fn(&Message) + Send + Sync>,
+    pub on_transfer: Box<dyn Fn(&Transfer) + Send + Sync>,
 }
 
 pub fn peer_views(found: Vec<discovery::Peer>, store: &Store) -> Vec<PeerView> {
@@ -110,9 +120,10 @@ impl Node {
         identity: &Identity,
         store: Arc<Store>,
         settings: Settings,
-        on_peers: impl Fn(Vec<PeerView>) + Send + Sync + 'static,
-        on_message: impl Fn(&Message) + Send + Sync + 'static,
+        download_dir: PathBuf,
+        events: Events,
     ) -> Result<Self> {
+        let Events { on_peers, on_message, on_transfer } = events;
         let creds = tls::Credentials::new(&identity.key)?;
         let transport = Transport::bind(cfg.quic_base_port, cfg.quic_port_span, identity.id.clone(), creds, store.clone())?;
         let s = store.clone();
@@ -120,17 +131,24 @@ impl Node {
             on_peers(peer_views(peers, &s))
         })
         .await?;
-        let on_message: OnMessage = Arc::new(on_message);
+        let on_message: OnMessage = Arc::from(on_message);
         let chat = Chat::new(store.clone(), transport.clone(), disc.clone(), on_message);
-        let c = chat.clone();
+        let files = Files::new(store.clone(), transport.clone(), disc.clone(), download_dir, Arc::from(on_transfer));
+        let (c, f) = (chat.clone(), files.clone());
+        let f2 = files.clone();
+        let file_stream: StreamHandler = Arc::new(move |from, send, recv| Box::pin(f2.clone().serve(from, send, recv)));
         transport.start(
             disc.clone(),
             Arc::new(move |from, req| match req {
                 Request::Chat { id, ts, text } => c.receive(&from, id, ts, text),
+                Request::FileOffer { id, name, size } => f.receive_offer(&from, id, name, size),
+                Request::FileCancel { id, declined } => f.receive_cancel(&from, &id, declined),
             }),
+            HashMap::from([(transport::KIND_FILE, file_stream)]),
         );
         chat.start();
-        Ok(Self { disc, transport, chat, store })
+        files.start();
+        Ok(Self { disc, transport, chat, files, store })
     }
 
     pub fn peers(&self) -> Vec<PeerView> {
@@ -156,22 +174,123 @@ mod tests {
     fn ident(seed: u8) -> Identity {
         let dir = std::env::temp_dir().join(format!("heziboop-node-{}-{seed}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        Identity::load_or_create(&dir).unwrap()
+        let id = Identity::load_or_create(&dir).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        id
     }
 
     struct TestNode {
         node: Node,
         inbox: Arc<Mutex<Vec<Message>>>,
+        transfers: Arc<Mutex<Vec<Transfer>>>,
+        downloads: PathBuf,
+    }
+
+    impl TestNode {
+        fn last_transfer(&self) -> Option<Transfer> {
+            self.transfers.lock().unwrap().last().cloned()
+        }
     }
 
     async fn start(c: Config, id: &Identity, name: &str) -> TestNode {
         let inbox = Arc::new(Mutex::new(Vec::new()));
-        let i = inbox.clone();
+        let transfers = Arc::new(Mutex::new(Vec::new()));
+        let (i, t) = (inbox.clone(), transfers.clone());
         let settings = Settings { display_name: name.into(), ..Settings::default() };
-        let node = Node::start(c, id, Arc::new(Store::memory()), settings, |_| {}, move |m| i.lock().unwrap().push(m.clone()))
-            .await
-            .unwrap();
-        TestNode { node, inbox }
+        let downloads = std::env::temp_dir().join(format!("heziboop-dl-{}-{}", std::process::id(), id.id));
+        let _ = std::fs::remove_dir_all(&downloads);
+        let events = Events {
+            on_peers: Box::new(|_| {}),
+            on_message: Box::new(move |m| i.lock().unwrap().push(m.clone())),
+            on_transfer: Box::new(move |x| t.lock().unwrap().push(x.clone())),
+        };
+        let node = Node::start(c, id, Arc::new(Store::memory()), settings, downloads.clone(), events).await.unwrap();
+        TestNode { node, inbox, transfers, downloads }
+    }
+
+    fn test_file(name: &str, len: usize) -> (PathBuf, Vec<u8>) {
+        let dir = std::env::temp_dir().join(format!("heziboop-src-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let data: Vec<u8> = (0..len).map(|i| (i * 7 + i / 251) as u8).collect();
+        let p = dir.join(name);
+        std::fs::write(&p, &data).unwrap();
+        (p, data)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn file_transfer_accept_decline_and_resume() {
+        let (ia, ib) = (ident(6), ident(7));
+        let a = start(cfg(50454, 50460), &ia, "A").await;
+        let b = start(cfg(50454, 50460), &ib, "B").await;
+        until("discovery", || a.node.disc.is_online(&ib.id) && b.node.disc.is_online(&ia.id)).await;
+
+        // 1. Normal transfer of an 8 MB file.
+        let (src, data) = test_file("big video.mp4", 8 << 20);
+        let sent = a.node.files.send_paths(&ib.id, &[src.clone()]).unwrap().remove(0);
+        until("offer", || b.last_transfer().is_some_and(|t| t.id == sent.id && t.status == "offered")).await;
+        b.node.files.accept(&ia.id, &sent.id).unwrap();
+        until("received", || b.last_transfer().is_some_and(|t| t.id == sent.id && t.status == "done")).await;
+        until("sender done", || a.node.store.transfer(&ib.id, &sent.id).unwrap().unwrap().status == "done").await;
+        let saved = b.node.files.path_of(&ia.id, &sent.id).unwrap();
+        assert_eq!(saved, b.downloads.join("big video.mp4"));
+        assert_eq!(std::fs::read(&saved).unwrap(), data);
+
+        // 2. Same name again lands next to it; this time resume from a half-written part file.
+        let again = a.node.files.send_paths(&ib.id, &[src.clone()]).unwrap().remove(0);
+        until("offer 2", || b.last_transfer().is_some_and(|t| t.id == again.id)).await;
+        let part = crate::files::tests_part_path(&b.downloads, "big video.mp4", &again.id);
+        std::fs::write(&part, &data[..3 << 20]).unwrap();
+        b.node.files.accept(&ia.id, &again.id).unwrap();
+        until("received 2", || b.node.store.transfer(&ia.id, &again.id).unwrap().unwrap().status == "done").await;
+        let saved2 = b.node.files.path_of(&ia.id, &again.id).unwrap();
+        assert_eq!(saved2, b.downloads.join("big video (1).mp4"));
+        assert_eq!(std::fs::read(&saved2).unwrap(), data);
+        assert!(!part.exists());
+
+        // 3. Declined offers are reported back to the sender.
+        let (small, _) = test_file("note.txt", 100);
+        let no = a.node.files.send_paths(&ib.id, &[small.clone()]).unwrap().remove(0);
+        until("offer 3", || b.last_transfer().is_some_and(|t| t.id == no.id)).await;
+        b.node.files.cancel(&ia.id, &no.id).unwrap();
+        until("declined", || a.node.store.transfer(&ib.id, &no.id).unwrap().unwrap().status == "declined").await;
+
+        // 4. Folders are refused up front.
+        assert!(a.node.files.send_paths(&ib.id, &[std::env::temp_dir()]).is_err());
+        cleanup(&[&a, &b], &[&src, &small]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cancel_during_transfer_stops_both_sides() {
+        let (ia, ib) = (ident(8), ident(9));
+        let a = start(cfg(51454, 51460), &ia, "A").await;
+        let b = start(cfg(51454, 51460), &ib, "B").await;
+        until("discovery", || a.node.disc.is_online(&ib.id) && b.node.disc.is_online(&ia.id)).await;
+
+        let (src, _) = test_file("huge.bin", 512 << 20);
+        let t = a.node.files.send_paths(&ib.id, &[src.clone()]).unwrap().remove(0);
+        until("offer", || b.last_transfer().is_some_and(|x| x.id == t.id)).await;
+        b.node.files.accept(&ia.id, &t.id).unwrap();
+        until("progress", || b.last_transfer().is_some_and(|x| x.id == t.id && x.bytes > 0 && x.status == "transferring")).await;
+
+        a.node.files.cancel(&ib.id, &t.id).unwrap();
+        until("receiver canceled", || b.node.store.transfer(&ia.id, &t.id).unwrap().unwrap().status == "canceled").await;
+        assert_eq!(a.node.store.transfer(&ib.id, &t.id).unwrap().unwrap().status, "canceled");
+        let part = b.node.store.transfer(&ia.id, &t.id).unwrap().unwrap().path;
+        sleep(Duration::from_millis(300)).await;
+        assert!(!std::path::Path::new(&part).exists(), "partial file is removed");
+        assert!(!b.downloads.join("huge.bin").exists());
+        cleanup(&[&a, &b], &[&src]);
+    }
+
+    fn cleanup(nodes: &[&TestNode], files: &[&std::path::Path]) {
+        for n in nodes {
+            let _ = std::fs::remove_dir_all(&n.downloads);
+        }
+        for f in files {
+            if let Some(d) = f.parent() {
+                let _ = std::fs::remove_dir_all(d);
+            }
+        }
     }
 
     async fn until(what: &str, f: impl Fn() -> bool) {

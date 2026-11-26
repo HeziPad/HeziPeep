@@ -1,16 +1,23 @@
 <script lang="ts">
   import { onMount } from "svelte";
+  import { open } from "@tauri-apps/plugin-dialog";
   import { getSettings, saveSettings, type SelfInfo, type Settings } from "$lib/api";
 
   let { me, onSaved }: { me: SelfInfo | null; onSaved: () => void } = $props();
 
-  let form = $state({ name: "", ranges: "", manual: "", ttl: 1 });
+  let form = $state({ name: "", ranges: "", manual: "", ttl: 1, downloads: "" });
   let error = $state("");
   let saving = $state(false);
   let saved = $state(false);
 
   function fill(s: Settings) {
-    form = { name: s.display_name, ranges: s.scan_ranges.join("\n"), manual: s.manual_peers.join("\n"), ttl: s.multicast_ttl };
+    form = {
+      name: s.display_name,
+      ranges: s.scan_ranges.join("\n"),
+      manual: s.manual_peers.join("\n"),
+      ttl: s.multicast_ttl,
+      downloads: s.download_dir,
+    };
   }
 
   const lines = (t: string) => t.split("\n").map((l) => l.trim()).filter(Boolean);
@@ -26,6 +33,7 @@
         scan_ranges: lines(form.ranges),
         manual_peers: lines(form.manual),
         multicast_ttl: Number(form.ttl) || 1,
+        download_dir: form.downloads,
       }));
       onSaved();
       saved = true;
@@ -35,6 +43,11 @@
     } finally {
       saving = false;
     }
+  }
+
+  async function chooseFolder() {
+    const dir = await open({ directory: true, title: "Folder for received files", defaultPath: me?.download_dir });
+    if (typeof dir === "string") form.downloads = dir;
   }
 
   onMount(async () => fill(await getSettings()));
@@ -60,6 +73,15 @@
     <textarea rows="3" bind:value={form.manual} placeholder={"10.0.5.20\nreception-pc\n10.0.6.4:45455"}></textarea>
     <small class="muted">One per line: an IP address or computer name, optionally with a port. Checked every 10 seconds.</small>
   </label>
+
+  <div class="field">
+    <span>Received files</span>
+    <div class="folder">
+      <input bind:value={form.downloads} placeholder={me?.download_dir ?? ""} aria-label="Folder for received files" />
+      <button type="button" class="ghost" onclick={chooseFolder}>Choose…</button>
+    </div>
+    <small class="muted">Leave empty to use {me?.download_dir ?? "your Downloads folder"}.</small>
+  </div>
 
   <label class="narrow">
     <span>Multicast hops</span>
@@ -91,8 +113,10 @@
 
 <style>
   .settings { max-width: 560px; display: flex; flex-direction: column; gap: 18px; padding: 28px 32px; }
-  label { display: flex; flex-direction: column; gap: 6px; }
-  label > span { font-weight: 600; }
+  label, .field { display: flex; flex-direction: column; gap: 6px; }
+  label > span, .field > span { font-weight: 600; }
+  .folder { display: flex; gap: 8px; }
+  .folder input { flex: 1; min-width: 0; }
   label.narrow input { width: 90px; }
   textarea { resize: vertical; font-family: ui-monospace, "Cascadia Mono", "DejaVu Sans Mono", monospace; font-size: 13px; }
   .actions { display: flex; align-items: center; gap: 12px; }

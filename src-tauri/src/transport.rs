@@ -10,6 +10,8 @@ use quinn::{Connection, Endpoint};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::time::timeout;
@@ -18,6 +20,8 @@ pub const QUIC_BASE_PORT: u16 = 45460;
 pub const QUIC_PORT_SPAN: u16 = 4;
 
 const KIND_RPC: u8 = 1;
+/// A file download: the receiver opens it and asks for a file from an offset.
+pub const KIND_FILE: u8 = 2;
 const MAX_RPC: usize = 256 * 1024;
 const DIAL_TIMEOUT: Duration = Duration::from_secs(5);
 const RPC_TIMEOUT: Duration = Duration::from_secs(15);
@@ -26,6 +30,9 @@ const RPC_TIMEOUT: Duration = Duration::from_secs(15);
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum Request {
     Chat { id: String, ts: i64, text: String },
+    FileOffer { id: String, name: String, size: u64 },
+    /// Either side stops a transfer; `declined` when the receiver said no.
+    FileCancel { id: String, declined: bool },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -37,6 +44,11 @@ pub enum Response {
 
 /// Handles a request from the (verified) peer with the given id.
 pub type Handler = Arc<dyn Fn(String, Request) -> Response + Send + Sync>;
+
+/// Handles a raw stream of a given kind opened by the peer with the given id.
+pub type StreamHandler = Arc<
+    dyn Fn(String, quinn::SendStream, quinn::RecvStream) -> Pin<Box<dyn Future<Output = Result<()>> + Send>> + Send + Sync,
+>;
 
 struct Link {
     conn: Connection,
@@ -53,6 +65,7 @@ struct Inner {
     links: Mutex<HashMap<String, Link>>,
     dial_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     handler: OnceLock<Handler>,
+    stream_handlers: OnceLock<HashMap<u8, StreamHandler>>,
 }
 
 #[derive(Clone)]
@@ -62,6 +75,10 @@ fn transport_config() -> Arc<quinn::TransportConfig> {
     let mut t = quinn::TransportConfig::default();
     t.keep_alive_interval(Some(Duration::from_secs(4)));
     t.max_idle_timeout(Some(Duration::from_secs(15).try_into().expect("valid idle timeout")));
+    // Larger windows so file transfers can fill a gigabit LAN.
+    t.stream_receive_window((16u32 << 20).into());
+    t.receive_window((32u32 << 20).into());
+    t.send_window(32 << 20);
     Arc::new(t)
 }
 
@@ -85,6 +102,7 @@ impl Transport {
                         links: Mutex::default(),
                         dial_locks: Mutex::default(),
                         handler: OnceLock::new(),
+                        stream_handlers: OnceLock::new(),
                     })));
                 }
                 Err(e) => last_err = Some(e),
@@ -98,9 +116,10 @@ impl Transport {
     }
 
     /// Finish wiring and start accepting connections.
-    pub fn start(&self, disc: Discovery, handler: Handler) {
+    pub fn start(&self, disc: Discovery, handler: Handler, stream_handlers: HashMap<u8, StreamHandler>) {
         let _ = self.0.disc.set(disc);
         let _ = self.0.handler.set(handler);
+        let _ = self.0.stream_handlers.set(stream_handlers);
         let t = self.clone();
         tokio::spawn(async move {
             while let Some(incoming) = t.0.endpoint.accept().await {
@@ -221,8 +240,19 @@ impl Transport {
                 send.finish()?;
                 Ok(())
             }
-            other => bail!("unknown stream kind {other}"),
+            other => match self.0.stream_handlers.get().and_then(|h| h.get(&other)) {
+                Some(h) => h(peer_id, send, recv).await,
+                None => bail!("unknown stream kind {other}"),
+            },
         }
+    }
+
+    /// Open a raw stream of the given kind to a peer.
+    pub async fn open_stream(&self, peer_id: &str, kind: u8) -> Result<(quinn::SendStream, quinn::RecvStream)> {
+        let conn = self.connect(peer_id).await?;
+        let (mut send, recv) = conn.open_bi().await?;
+        send.write_all(&[kind]).await?;
+        Ok((send, recv))
     }
 
     pub async fn request(&self, peer_id: &str, req: &Request) -> Result<Response> {
