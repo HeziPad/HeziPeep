@@ -1,0 +1,116 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+HeziBoop is a 100% offline LAN messenger (Tauri 2 + Rust backend, SvelteKit/Svelte 5 UI): peer
+discovery across routed subnets, chat, file transfer, voice calls and screen sharing. All
+networking and media live in Rust; the web view only draws the UI.
+
+## Commands
+
+Toolchains on the dev machine are in the home dir and not on PATH in non-interactive shells:
+`export PATH="$HOME/.local/node/bin:$HOME/.cargo/bin:$PATH"`. The network is slow; for cargo
+downloads use `CARGO_NET_RETRY=10 CARGO_HTTP_TIMEOUT=120`.
+
+```sh
+npm run check                                   # svelte-check / TypeScript (no linter configured; no clippy installed)
+npm run build                                   # UI into build/ — required before `cargo test` (generate_context! embeds it)
+npm run tauri build -- --debug --no-bundle      # debug app -> src-tauri/target/debug/heziboop
+npm run tauri build -- --bundles deb            # release .deb (CI also builds appimage / nsis)
+cd src-tauri && cargo test                      # all Rust tests (~6 s)
+cd src-tauri && cargo test node::tests::voice   # single test or module by name filter
+cargo test real_devices -- --ignored --nocapture         # real mic/speakers
+cargo test real_screen_capture -- --ignored --nocapture  # real portal capture; user must pick in GNOME dialog
+cargo test bench_1080p -- --ignored --nocapture          # H.264 encode speed
+```
+
+Two independent copies on one machine: `HEZIBOOP_PROFILE=a …/heziboop & HEZIBOOP_PROFILE=b …/heziboop &`
+(separate identity/db/settings under `profiles/<name>`, downloads to `Downloads/HeziBoop (<name>)`).
+Calling between two local copies causes speaker→mic feedback; use headphones.
+
+Windows can't be built here (no MSVC/lld). Windows compile + tests run only in GitHub Actions
+(`.github/workflows/build.yml`, Linux + Windows matrix; tags `v*` publish a release):
+`gh run list`, `gh run watch <id> --exit-status`, `gh run view <id> --log-failed`.
+
+`nasm` must be installed or openh264 silently builds without SIMD (much slower encoding).
+
+## Verifying the running app
+
+Tests and logs are not enough: two bugs shipped that only showed in the real window. After
+building, launch under gdb (ptrace_scope=1, so gdb must start the process) and confirm the UI
+thread is idle in GTK's loop:
+
+```sh
+HEZIBOOP_PROFILE=b timeout -s INT 15 gdb -q -batch -ex run -ex "thread 1" -ex "bt 6" --args src-tauri/target/debug/heziboop
+# thread 1 should be in poll / g_main_context_iteration, not in heziboop_lib code
+```
+
+## Rules learned the hard way
+
+- **Every `#[tauri::command]` must be `async`.** Sync commands run on the GTK/UI thread, which has
+  no tokio runtime: `tokio::spawn` there panics and aborts the whole app, and any blocking freezes
+  the window. Backend code calls `tokio::spawn` freely and assumes it's on the runtime.
+- **Never lock the same `Mutex` twice in one statement** (e.g. two `x.lock().unwrap()` in one struct
+  literal) — temporaries live to the end of the statement, so it deadlocks. Copy out first.
+- **UI state merges must not move items backwards.** Events from Rust can arrive before the reply
+  to the command that created the item; use `mergeMessage` / `mergeTransfer` in `src/lib/api.ts`.
+- `node.rs` tests use fake media (`FakeAudio`, `capture::FakeSource`) and run inside tokio, so they
+  cannot catch UI-thread or real-device problems.
+
+## Architecture
+
+`src-tauri/src/node.rs` wires everything: `Node::start(Config, Identity, Store, Settings,
+download_dir, Media { audio, screen }, Events)`. `Media` injects platform backends (real:
+`devices::CpalBackend`, `capture::SystemSource`); `Events` are callbacks that `lib.rs` turns into
+Tauri events (`peers-changed`, `chat-message`, `transfer`, `call`, `screen`). `lib.rs` holds
+`AppState`, all commands, portable-mode detection and window creation (windows are created in code,
+not `tauri.conf.json`, so they can get a custom `data_directory`).
+
+**Layers**
+- `discovery.rs` (UDP, plain JSON with `HZB1` magic, `protocol.rs`): each copy binds the first free
+  port in 45454–45457 and beacons to all of them via multicast 239.255.42.99, subnet broadcast and
+  127.0.0.1. Also IP-range probes (`ranges.rs`), gossip (`PeersReq`/`Peers`), manual peers.
+  Discovery data is unauthenticated; identity is enforced later by TLS.
+- `transport.rs` + `tls.rs`: QUIC (quinn) on first free port 45460–45463, one connection per peer
+  (duplicate dials resolved: the connection dialed by the smaller device id wins). Mutual TLS with
+  self-signed Ed25519 certs; device id = first 8 bytes of SHA-256 of the public key; the full key is
+  pinned in SQLite on first contact (TOFU). Three channels on a connection:
+  - RPC: bi-stream, kind byte `1`, JSON `Request`/`Response` enums, dispatched synchronously in
+    `node.rs` (handlers must not block).
+  - Raw streams: kind byte then a custom protocol — `KIND_FILE = 2` (`files.rs`), `KIND_SCREEN = 3`
+    (`screen.rs`), registered as `StreamHandler`s in `node.rs`.
+  - Datagrams: voice only, `[1][call tag u32][seq u32][opus]`.
+  Adding a feature = new `Request` variants and/or a new stream kind + handler registration in `node.rs`.
+- `store.rs`: SQLite (`known_peers`, `messages`, `transfers`); state changes go through
+  conditional `transition(from → to)` so concurrent tasks can't overwrite final states.
+
+**Features**
+- `chat.rs`: store first, deliver over RPC, outbox retry loop; receiver dedupes by `(peer_id, id)`.
+- `files.rs`: sender offers via RPC; **receiver pulls** a `KIND_FILE` stream with `{id, offset}` from
+  its `.part` file size (that is how resume works); 1-byte ack after rename; cancel via RPC plus
+  QUIC stop/reset codes (1 canceled, 2 unavailable, 3 unknown).
+- Voice: `audio.rs` is a device-independent `Engine` (mono 48 kHz; sonora AEC/NS/AGC on 10 ms
+  frames → Opus 20 ms; adaptive jitter buffer with FEC/PLC). `devices.rs` adapts cpal devices on a
+  dedicated thread (cpal streams aren't `Send` everywhere). `voice.rs` is the call state machine
+  (CallInvite/Answer/End RPCs, 30 s ring timeout, 10 s audio-silence hang-up).
+- Screen: `capture.rs` → latest frame in a `tokio::sync::watch` (old frames dropped). Linux = own
+  xdg-desktop-portal (ashpd) + PipeWire implementation (`scap` was rejected: panics on cancel and
+  its pipewire version conflicts); Windows = `windows-capture` with the system picker, stopped by
+  posting `WM_QUIT` to the capture thread; macOS unsupported. `video.rs` does BGRx→I420 (BT.601
+  limited) + openh264. `screen.rs`: viewer opens `KIND_SCREEN`; sharer encodes a frame only after
+  the previous write finished (backpressure lowers fps instead of adding latency); viewers ping
+  every 4 s to drop shares whose sharer vanished. The viewer window (`src/routes/viewer`) polls
+  `screen_frame`, which returns raw bytes `[seq,w,h u32 LE][Y][U][V]`, rendered with WebGL2.
+
+**UI** (`src/`): one SvelteKit SPA (adapter-static, `ssr = false`). `src/routes/+page.svelte` is the
+main window; `src/lib/api.ts` wraps every command/event and holds shared types and helpers.
+
+## Data and packaging
+
+- Data dir: `~/.config/com.heziboop.app` (Linux) / `%APPDATA%\com.heziboop.app`, or **portable mode**
+  when a `data` folder exists next to the executable (or next to `$APPIMAGE`).
+- Cargo profiles: dev builds use `opt-level = 1` for this crate and 3 for dependencies so media
+  runs in real time in debug; `panic = "abort"` was removed on purpose.
+- Windows: static CRT via `src-tauri/.cargo/config.toml`; NSIS installer is per-machine, embeds the
+  WebView2 offline installer and adds a firewall rule (`src-tauri/windows/hooks.nsh`).
+- Firewall ports: UDP 45454–45457 and 45460–45463.
