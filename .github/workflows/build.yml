@@ -17,6 +17,11 @@ on:
 permissions:
   contents: write # for publishing releases on tags
 
+env:
+  # Releases are signed so computers accept them as updates over the LAN (update.rs).
+  # Without the secret, builds still work but the installer isn't signed.
+  HAS_SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+
 jobs:
   build:
     name: ${{ matrix.name }}
@@ -89,6 +94,18 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item src-tauri/target/release/bundle/nsis/*-setup.exe dist/
+
+      # The .sig file lets HeziPeep pass this installer between computers as an update.
+      - name: Sign installer for LAN updates
+        if: runner.os == 'Windows' && env.HAS_SIGNING_KEY == 'true'
+        shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
+        run: |
+          $f = Get-Item dist/*-setup.exe
+          npx tauri signer sign $f.FullName
+          if (-not (Test-Path ($f.FullName + ".sig"))) { throw "signing produced no .sig" }
 
       # Offline-full installer: also carries Microsoft's WebView2 (~280 MB) for PCs without it.
       # `tauri bundle` repackages the exe built above with the offline config, without

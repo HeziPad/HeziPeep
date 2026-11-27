@@ -24,6 +24,8 @@ const KIND_RPC: u8 = 1;
 pub const KIND_FILE: u8 = 2;
 /// A screen-share viewer: the viewer opens it and receives video frames.
 pub const KIND_SCREEN: u8 = 3;
+/// An update: another computer fetches the installer we hold (`update.rs`).
+pub const KIND_UPDATE: u8 = 4;
 const MAX_RPC: usize = 256 * 1024;
 const DIAL_TIMEOUT: Duration = Duration::from_secs(5);
 const RPC_TIMEOUT: Duration = Duration::from_secs(15);

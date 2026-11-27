@@ -87,6 +87,8 @@ pub struct Peer {
     pub online: bool,
     /// In invisible mode: the UI shows them offline.
     pub hidden: bool,
+    /// The newer installer they can pass on, if any.
+    pub update: Option<String>,
     pub via: Via,
     pub last_seen_secs: u64,
 }
@@ -149,6 +151,7 @@ impl Discovery {
             quic_port,
             version: env!("CARGO_PKG_VERSION").into(),
             hidden: settings.invisible,
+            update: None,
         };
         let inner = Arc::new(Inner {
             cfg,
@@ -204,6 +207,17 @@ impl Discovery {
 
     pub fn is_online(&self, id: &str) -> bool {
         self.0.is_online(id)
+    }
+
+    /// Announce the installer version we can pass on.
+    pub fn set_update(&self, version: Option<String>) {
+        let changed = {
+            let mut me = self.0.me.lock().unwrap();
+            std::mem::replace(&mut me.update, version.clone()) != version
+        };
+        if changed {
+            self.0.wake_beacon.notify_one();
+        }
     }
 
     pub fn update_settings(&self, new: Settings) {
@@ -395,6 +409,7 @@ impl Inner {
             quic_port: e.info.quic_port,
             online: e.online,
             hidden: e.info.hidden,
+            update: e.info.update.clone(),
             via: e.via,
             last_seen_secs: (now - e.last_seen).as_secs(),
         }

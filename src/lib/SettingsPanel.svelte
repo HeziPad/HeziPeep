@@ -2,7 +2,8 @@
   import { onMount } from "svelte";
   import { ask, open, save as saveDialog } from "@tauri-apps/plugin-dialog";
   import {
-    backupIdentity, getSettings, listAudioDevices, restoreIdentity, saveSettings, type AudioDevice, type SelfInfo, type Settings,
+    backupIdentity, getSettings, getUpdate, installUpdate, listAudioDevices, loadUpdateFile, onUpdate, restoreIdentity, saveSettings,
+    type AudioDevice, type SelfInfo, type Settings, type UpdateInfo,
   } from "$lib/api";
 
   let { me, onSaved }: { me: SelfInfo | null; onSaved: () => void } = $props();
@@ -59,6 +60,31 @@
     }
   }
 
+  let upd = $state<UpdateInfo | null>(null);
+  let updNote = $state("");
+  let updError = $state("");
+
+  async function loadUpdate() {
+    updNote = updError = "";
+    const path = await open({ title: "Choose the new HeziPeep installer (its .sig file must be next to it)", filters: [{ name: "Installer", extensions: ["exe"] }] });
+    if (typeof path !== "string") return;
+    try {
+      upd = await loadUpdateFile(path);
+      updNote = `Version ${upd.held} checked and ready. Other computers running HeziPeep get it from this one automatically.`;
+    } catch (e) {
+      updError = String(e);
+    }
+  }
+
+  async function install() {
+    updError = "";
+    try {
+      await installUpdate();
+    } catch (e) {
+      updError = String(e);
+    }
+  }
+
   let idNote = $state("");
   let idError = $state("");
 
@@ -101,11 +127,17 @@
     if (typeof dir === "string") form.downloads = dir;
   }
 
-  onMount(async () => {
-    fill(await getSettings());
-    const d = await listAudioDevices();
-    inputs = d.inputs.filter((x) => !x.default);
-    outputs = d.outputs.filter((x) => !x.default);
+  onMount(() => {
+    let off: (() => void) | undefined;
+    (async () => {
+      fill(await getSettings());
+      upd = await getUpdate();
+      off = await onUpdate((u) => (upd = u));
+      const d = await listAudioDevices();
+      inputs = d.inputs.filter((x) => !x.default);
+      outputs = d.outputs.filter((x) => !x.default);
+    })();
+    return () => off?.();
   });
 </script>
 
@@ -192,6 +224,22 @@
         <dt>Data folder</dt><dd>{me.data_dir}</dd>
         <dt>Ports</dt><dd>UDP {me.port} (discovery), UDP {me.quic_port} (connections)</dd>
       </dl>
+      <h3>Updates</h3>
+      <p class="muted small">
+        This is version {upd?.current ?? "…"}.
+        {#if upd?.held}This computer has version {upd.held} and passes it on to the others.{/if}
+        New versions spread between computers by themselves: load the new installer on one computer
+        (download <code>HeziPeep_x.y.z_x64-setup.exe</code> and its <code>.sig</code> file from the release
+        into the same folder), and the others get it within a minute. Only installers signed by the
+        HeziPeep release key are accepted.
+      </p>
+      <div class="idbuttons">
+        <button type="button" class="ghost" onclick={loadUpdate}>Load update file…</button>
+        {#if upd?.can_install}<button type="button" class="primary" onclick={install}>Install {upd.held} now</button>{/if}
+      </div>
+      {#if updNote}<p class="small ok">{updNote}</p>{/if}
+      {#if updError}<p class="small error">{updError}</p>{/if}
+
       <h3>Your identity</h3>
       <p class="muted small">
         Other computers know this one by its identity, not its name. Back it up so that after reinstalling

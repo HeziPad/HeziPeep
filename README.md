@@ -38,6 +38,21 @@ routed to it (add their IP range in Settings). A computer behind a hotspot or ho
 for example a laptop on a Windows Mobile Hotspot, can't be reached from the network outside it:
 put all computers on the same network, or all on the same hotspot.
 
+**Updating:** run the new installer over the old one; your chats, groups and identity are kept.
+Or let computers update each other: on one computer open Settings → Updates → *Load update
+file…* and pick `HeziPeep_x.y.z_x64-setup.exe` (with its `.sig` file from the release in the same
+folder). The others get it over the network and show *Install now*. Only installers signed by the
+HeziPeep release key are accepted.
+
+**Your identity:** other computers know yours by its identity, not its name. Back it up in
+Settings → Your identity, and restore it after a reinstall or on a new computer; groups then
+recognize you again and send you their recent messages. Keep the file safe: anyone with it can
+appear as your computer. Uninstalling with *Delete the application data* gives the computer a new
+identity.
+
+**Groups:** messages are passed on by any member, so they arrive even if the sender is offline by
+then. Any member can add or remove people; new members can get the last 30 days of chat.
+
 ## Building from source
 
 Requirements: [Rust](https://rustup.rs), [Node.js](https://nodejs.org) (LTS), CMake and

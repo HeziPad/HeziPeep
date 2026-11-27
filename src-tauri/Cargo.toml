@@ -44,6 +44,8 @@ opus = "0.4.0"
 sonora = "0.3.0"
 bytes = "1.12.2"
 openh264 = "0.9.10"
+minisign-verify = "0.3.0"
+base64 = "0.23.1"
 
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration

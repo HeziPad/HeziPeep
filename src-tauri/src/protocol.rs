@@ -19,6 +19,9 @@ pub struct PeerInfo {
     /// Invisible mode: reachable, but shown as offline.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hidden: bool,
+    /// The version of the (signed) Windows installer this computer can pass on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -91,6 +94,7 @@ mod tests {
             quic_port: 45460,
             version: "0.1.0".into(),
             hidden: false,
+            update: None,
         }
     }
 

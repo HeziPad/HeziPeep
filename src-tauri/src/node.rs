@@ -7,6 +7,7 @@ use crate::devices::AudioBackend;
 use crate::screen::{Screen, ShareView};
 use crate::files::Files;
 use crate::group::{GroupView, Groups};
+use crate::update::{UpdateView, Updates};
 use crate::voice::{CallEvents, CallView, CallsView, Devices, GroupCallView, Voice};
 use crate::identity::Identity;
 use crate::settings::Settings;
@@ -24,6 +25,11 @@ pub struct Config {
     pub discovery: discovery::Config,
     pub quic_base_port: u16,
     pub quic_port_span: u16,
+    /// Where update installers are kept.
+    pub update_dir: PathBuf,
+    /// The release signing key, and the version we are (tests use their own).
+    pub release_key: String,
+    pub version: String,
 }
 
 impl Default for Config {
@@ -32,6 +38,9 @@ impl Default for Config {
             discovery: discovery::Config::default(),
             quic_base_port: transport::QUIC_BASE_PORT,
             quic_port_span: transport::QUIC_PORT_SPAN,
+            update_dir: std::env::temp_dir().join("hezipeep-updates"),
+            release_key: crate::update::RELEASE_KEY.to_string(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
         }
     }
 }
@@ -64,6 +73,7 @@ pub struct Node {
     pub voice: Voice,
     pub screen: Screen,
     pub groups: Groups,
+    pub updates: Updates,
     pub store: Arc<Store>,
 }
 
@@ -83,6 +93,8 @@ pub struct Events {
     /// All my calls (active, held, waiting) after any change.
     pub on_calls: Box<dyn Fn(&CallsView) + Send + Sync>,
     pub on_call_log: Box<dyn Fn(&CallLogEntry) + Send + Sync>,
+    /// An update installer arrived (or was loaded).
+    pub on_update: Box<dyn Fn(&UpdateView) + Send + Sync>,
     pub on_group_calls: Box<dyn Fn(&[GroupCallView]) + Send + Sync>,
     pub on_share: Box<dyn Fn(&ShareView) + Send + Sync>,
     pub on_group: Box<dyn Fn(&GroupView) + Send + Sync>,
@@ -152,8 +164,19 @@ impl Node {
         media: Media,
         events: Events,
     ) -> Result<Self> {
-        let Events { on_peers, on_message, on_transfer, on_call, on_calls, on_call_log, on_group_calls, on_share, on_group, on_group_message } =
-            events;
+        let Events {
+            on_peers,
+            on_message,
+            on_transfer,
+            on_call,
+            on_calls,
+            on_call_log,
+            on_update,
+            on_group_calls,
+            on_share,
+            on_group,
+            on_group_message,
+        } = events;
         let Media { audio, screen: screen_source } = media;
         let devices = Devices {
             input: settings.input_device.clone(),
@@ -199,6 +222,9 @@ impl Node {
         let screen_stream: StreamHandler = Arc::new(move |from, send, recv| Box::pin(sc2.clone().serve(from, send, recv)));
         let v2 = voice.clone();
         let datagrams: DatagramHandler = Arc::new(move |from, d| v2.on_datagram(from, d));
+        let updates = Updates::new(cfg.update_dir.clone(), cfg.release_key.clone(), cfg.version.clone(), transport.clone(), disc.clone(), Arc::from(on_update));
+        let u2 = updates.clone();
+        let update_stream: StreamHandler = Arc::new(move |from, send, recv| Box::pin(u2.clone().serve(from, send, recv)));
         let f2 = files.clone();
         let file_stream: StreamHandler = Arc::new(move |from, send, recv| Box::pin(f2.clone().serve(from, send, recv)));
         transport.start(
@@ -222,7 +248,11 @@ impl Node {
                 Request::GroupMessages { group_id, msgs } => g.on_messages(&from, group_id, msgs),
                 Request::GroupHave { group_id, since, digest } => g.on_have(&from, group_id, since, digest),
             }),
-            HashMap::from([(transport::KIND_FILE, file_stream), (transport::KIND_SCREEN, screen_stream)]),
+            HashMap::from([
+                (transport::KIND_FILE, file_stream),
+                (transport::KIND_SCREEN, screen_stream),
+                (transport::KIND_UPDATE, update_stream),
+            ]),
             datagrams,
         );
         chat.start();
@@ -230,7 +260,8 @@ impl Node {
         voice.start();
         screen.start();
         groups.start();
-        Ok(Self { disc, transport, chat, files, voice, screen, groups, store })
+        updates.start();
+        Ok(Self { disc, transport, chat, files, voice, screen, groups, updates, store })
     }
 
     pub fn peers(&self) -> Vec<PeerView> {
@@ -259,6 +290,7 @@ mod tests {
             discovery: discovery::Config { base_port: disc_base, port_span: 4, beacons: true, gossip_every: Duration::from_secs(60) },
             quic_base_port: quic_base,
             quic_port_span: 4,
+            ..Config::default()
         }
     }
 
@@ -369,12 +401,17 @@ mod tests {
             on_call: Box::new(move |x| cl.lock().unwrap().push(x.clone())),
             on_calls: Box::new(|_| {}),
             on_call_log: Box::new(move |x| lg.lock().unwrap().push(x.clone())),
+            on_update: Box::new(|_| {}),
             on_group_calls: Box::new(|_| {}),
             on_share: Box::new(move |x| sh.lock().unwrap().push(x.clone())),
             on_group: Box::new(move |x| gr.lock().unwrap().push(x.clone())),
             on_group_message: Box::new(move |x| gm.lock().unwrap().push(x.clone())),
         };
         let media = Media { audio: Arc::new(FakeAudio { played: played.clone(), mic }), screen: Arc::new(crate::capture::FakeSource) };
+        let mut c = c;
+        c.update_dir = downloads.with_extension("updates");
+        let _ = std::fs::remove_dir_all(&c.update_dir);
+        c.release_key = crate::update::tests::TEST_KEY.to_string();
         let node = Node::start(c, id, Arc::new(Store::memory()), settings, downloads.clone(), media, events).await.unwrap();
         TestNode { node, inbox, transfers, calls, logs, shares, group_views, group_msgs, played, downloads }
     }
@@ -1228,6 +1265,7 @@ mod tests {
         // A removed member learns it and can't put themselves back.
         a.node.groups.remove_member(&g.id, &ic.id).unwrap();
         until("C learns", || !c.node.groups.list().unwrap()[0].joined).await;
+        until("B learns", || !b.node.groups.list().unwrap()[0].members.iter().any(|mm| mm.id == ic.id)).await;
         let mut forged = c.node.groups.get(&g.id).unwrap();
         for mm in forged.members.iter_mut().filter(|mm| mm.id == ic.id) {
             mm.joined = true;
@@ -1307,5 +1345,33 @@ mod tests {
             pk: hex::encode(m.pk.unwrap()),
             sig: hex::encode(m.sig.unwrap()),
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn update_spreads_over_the_lan() {
+        use crate::update::tests::{NEW, NEW_SIG};
+        let (ia, ib, ic) = (ident(65), ident(66), ident(67));
+        let a = start(cfg(25454, 25460), &ia, "A").await;
+        let b = start(cfg(25454, 25460), &ib, "B").await;
+        until("discovery", || all_online(&[(&a, &ia), (&b, &ib)])).await;
+
+        // Someone loads the released installer (with its .sig next to it) on A.
+        let dir = a.downloads.with_extension("seed");
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("HeziPeep_9.9.9_x64-setup.exe");
+        std::fs::write(&exe, NEW).unwrap();
+        assert!(a.node.updates.load_file(&exe).await.is_err(), "no .sig next to it");
+        std::fs::write(dir.join("HeziPeep_9.9.9_x64-setup.exe.sig"), NEW_SIG).unwrap();
+        let v = a.node.updates.load_file(&exe).await.unwrap();
+        assert_eq!(v.held.as_deref(), Some("9.9.9"));
+
+        // B fetches it from A, checks it and holds it; C, starting later, gets it too.
+        until("B has it", || b.node.updates.view().held.as_deref() == Some("9.9.9")).await;
+        assert_eq!(b.node.updates.view().from.as_deref(), Some(ia.id.as_str()));
+        let c = start(cfg(25454, 25460), &ic, "C").await;
+        until("C has it", || c.node.updates.view().held.as_deref() == Some("9.9.9")).await;
+        let kept = std::fs::read(b.downloads.with_extension("updates").join("HeziPeep_9.9.9_x64-setup.exe")).unwrap();
+        assert_eq!(kept, NEW);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

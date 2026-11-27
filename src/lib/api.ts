@@ -129,6 +129,24 @@ export const getPeers = () => invoke<Peer[]>("get_peers");
 export const getSettings = () => invoke<Settings>("get_settings");
 export const saveSettings = (settings: Settings) => invoke<Settings>("save_settings", { settings });
 export const rescan = () => invoke<void>("rescan");
+/** Updates passed between computers on the LAN (signed Windows installers). */
+export interface UpdateInfo {
+  /** The running version. */
+  current: string;
+  /** The newest installer this computer holds and passes on. */
+  held: string | null;
+  /** The computer it came from (null: loaded from a file). */
+  from: string | null;
+  /** Newer than the running version, and installable here (Windows). */
+  can_install: boolean;
+}
+export const getUpdate = () => invoke<UpdateInfo>("get_update");
+/** An installer file from a release; its .sig must be next to it. */
+export const loadUpdateFile = (path: string) => invoke<UpdateInfo>("load_update_file", { path });
+/** Run the newer installer; HeziPeep closes and restarts. */
+export const installUpdate = () => invoke<void>("install_update");
+export const onUpdate = (cb: (u: UpdateInfo) => void): Promise<UnlistenFn> => listen<UpdateInfo>("update", (e) => cb(e.payload));
+
 /** Save this computer's identity to a file (whoever has it can appear as this computer). */
 export const backupIdentity = (path: string) => invoke<void>("backup_identity", { path });
 /** Become the computer in a backup file; the app restarts. */

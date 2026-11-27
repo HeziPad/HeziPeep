@@ -93,6 +93,21 @@ not `tauri.conf.json`, and only after `AppState` is managed, because the page ca
 
 **Features**
 - `chat.rs`: store first, deliver over RPC, outbox retry loop; receiver dedupes by `(peer_id, id)`.
+- `group.rs`: member lists merge entry by entry (newest `ts` wins); any member adds or removes
+  people; someone out can't re-add themselves (`member_per_us`). Messages are Ed25519-signed by the
+  author (device id = hash of the key, so self-certifying) and relayed: per shared group, peers
+  compare a digest of signed ids in the window `max(now−30 d, member.history_from)` (`GroupHave` →
+  `Ok`/`Have{ids}`) and push what's missing (`GroupMessages`); relayed delivery clears the sender's
+  outbox. A peer answering "unknown group" gets the group resent (`reset_sent_rev`). Old peers get
+  plain `GroupChat`.
+- `identity.rs`: backup/restore of the identity (plain JSON, no password — user's choice). The
+  uninstaller asks before "Delete the application data" (it changes the identity).
+- `update.rs`: LAN updates. Only installers signed with the release key (`src-tauri/update.pub`;
+  private key in the GitHub secret `TAURI_SIGNING_PRIVATE_KEY`, signed in CI with
+  `tauri signer sign`) are kept/shared/installed; the version comes from the signed file name.
+  Beacons carry `update`; peers fetch newer ones over `KIND_UPDATE = 4`. Windows installs with
+  `setup.exe /P /R` (passive + restart) via `cmd /C start` so UAC appears. Test fixtures in
+  `src/update_fixtures/` are signed with a throwaway test key.
 - `files.rs`: sender offers via RPC; **receiver pulls** a `KIND_FILE` stream with `{id, offset}` from
   its `.part` file size (that is how resume works); 1-byte ack after rename; cancel via RPC plus
   QUIC stop/reset codes (1 canceled, 2 unavailable, 3 unknown).

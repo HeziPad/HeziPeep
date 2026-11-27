@@ -14,6 +14,7 @@ mod settings;
 mod store;
 mod tls;
 mod transport;
+mod update;
 mod video;
 mod voice;
 
@@ -122,6 +123,27 @@ async fn restore_identity(app: AppHandle, state: State<'_, AppState>, path: Stri
     }
     log::info!("identity restored ({restored}); restarting");
     app.restart();
+}
+
+#[tauri::command]
+async fn get_update(state: State<'_, AppState>) -> CmdResult<update::UpdateView> {
+    Ok(state.node.updates.view())
+}
+
+/// The user picked an installer (with its .sig next to it) to install and pass on.
+#[tauri::command]
+async fn load_update_file(state: State<'_, AppState>, path: String) -> CmdResult<update::UpdateView> {
+    state.node.updates.load_file(Path::new(&path)).await.map_err(err)
+}
+
+/// Start the newer installer; it closes and restarts HeziPeep.
+#[tauri::command]
+async fn install_update(app: AppHandle, state: State<'_, AppState>) -> CmdResult<()> {
+    state.node.updates.install().map_err(err)?;
+    // The installer closes the app anyway; quitting first avoids its "close HeziPeep?" step.
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    app.exit(0);
+    Ok(())
 }
 
 #[tauri::command]
@@ -437,6 +459,9 @@ pub fn run() {
             rescan,
             backup_identity,
             restore_identity,
+            get_update,
+            load_update_file,
+            install_update,
             get_messages,
             send_message,
             mark_read,
@@ -505,7 +530,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             None => "HeziPeep".into(),
         });
     let (h6, h7, h8) = (app.handle().clone(), app.handle().clone(), app.handle().clone());
-    let (h9, h10) = (app.handle().clone(), app.handle().clone());
+    let (h9, h10, h11) = (app.handle().clone(), app.handle().clone(), app.handle().clone());
     let (h1, h2, h3, h4, h5) = (
         app.handle().clone(),
         app.handle().clone(),
@@ -534,6 +559,9 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         on_call_log: Box::new(move |e| {
             let _ = h10.emit("call-log", e);
         }),
+        on_update: Box::new(move |u| {
+            let _ = h11.emit("update", u);
+        }),
         on_group_calls: Box::new(move |g| {
             let _ = h8.emit("group-calls", g);
         }),
@@ -554,7 +582,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         }),
     };
     let node = tauri::async_runtime::block_on(Node::start(
-        node::Config::default(),
+        node::Config { update_dir: dir.join("updates"), ..node::Config::default() },
         &identity,
         store,
         settings.clone(),

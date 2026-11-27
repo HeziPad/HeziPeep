@@ -8,6 +8,7 @@
   import GroupChat from "$lib/GroupChat.svelte";
   import GroupDialog from "$lib/GroupDialog.svelte";
   import { getCurrentWindow, UserAttentionType } from "@tauri-apps/api/window";
+  import UpdateBar from "$lib/UpdateBar.svelte";
   import {
     elapsed, getCalls, getGroupCalls, getGroups, onGroupCalls, type GroupCall, getPeers, getSelf, getShares, onCalls, onCallEnded, onCallLog,
     onGroup, onGroupMessage, onMessage, onPeers, onShare, getSettings, saveSettings,
@@ -284,6 +285,7 @@
     {#if call || calls.held}
       <CallBar {call} held={calls.held} titleOf={callTitle} {nameOf} {inviteable} onError={showToast} onInfo={showToast} />
     {/if}
+    <UpdateBar {nameOf} onError={showToast} />
     {#each shares as s (s.id)}
       <ShareBar share={s} peerName={nameOf(s.peer_id)} groupName={groupName(s.group_id)} onError={showToast} />
     {/each}
