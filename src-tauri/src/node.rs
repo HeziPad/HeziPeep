@@ -235,6 +235,7 @@ mod tests {
     use std::time::Duration;
     use tokio::time::sleep;
 
+    /// Test ports stay below 49152: Windows reserves random blocks of the dynamic range above it.
     fn cfg(disc_base: u16, quic_base: u16) -> Config {
         Config {
             discovery: discovery::Config { base_port: disc_base, port_span: 4, beacons: true, gossip_every: Duration::from_secs(60) },
@@ -372,8 +373,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn file_transfer_accept_decline_and_resume() {
         let (ia, ib) = (ident(6), ident(7));
-        let a = start(cfg(50454, 50460), &ia, "A").await;
-        let b = start(cfg(50454, 50460), &ib, "B").await;
+        let a = start(cfg(30454, 30460), &ia, "A").await;
+        let b = start(cfg(30454, 30460), &ib, "B").await;
         until("discovery", || a.node.disc.is_online(&ib.id) && b.node.disc.is_online(&ia.id)).await;
 
         // 1. Normal transfer of an 8 MB file.
@@ -414,8 +415,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn cancel_during_transfer_stops_both_sides() {
         let (ia, ib) = (ident(8), ident(9));
-        let a = start(cfg(51454, 51460), &ia, "A").await;
-        let b = start(cfg(51454, 51460), &ib, "B").await;
+        let a = start(cfg(31454, 31460), &ia, "A").await;
+        let b = start(cfg(31454, 31460), &ib, "B").await;
         until("discovery", || a.node.disc.is_online(&ib.id) && b.node.disc.is_online(&ia.id)).await;
 
         let (src, _) = test_file("huge.bin", 512 << 20);
@@ -438,9 +439,9 @@ mod tests {
     async fn voice_call_end_to_end() {
         use crate::voice::Status;
         let (ia, ib, ic) = (ident(10), ident(11), ident(12));
-        let a = start(cfg(52454, 52460), &ia, "A").await;
-        let b = start(cfg(52454, 52460), &ib, "B").await;
-        let c = start(cfg(52454, 52460), &ic, "C").await;
+        let a = start(cfg(32454, 32460), &ia, "A").await;
+        let b = start(cfg(32454, 32460), &ib, "B").await;
+        let c = start(cfg(32454, 32460), &ic, "C").await;
         until("discovery", || a.node.disc.is_online(&ib.id) && c.node.disc.is_online(&ib.id) && b.node.disc.is_online(&ia.id)).await;
 
         // Declined call.
@@ -492,8 +493,8 @@ mod tests {
     async fn screen_share_end_to_end() {
         use crate::screen::Status;
         let (ia, ib) = (ident(13), ident(14));
-        let a = start(cfg(53454, 53460), &ia, "A").await;
-        let b = start(cfg(53454, 53460), &ib, "B").await;
+        let a = start(cfg(33454, 33460), &ia, "A").await;
+        let b = start(cfg(33454, 33460), &ib, "B").await;
         until("discovery", || a.node.disc.is_online(&ib.id) && b.node.disc.is_online(&ia.id)).await;
 
         let share = a.node.screen.start_share(&ib.id).await.unwrap();
@@ -550,8 +551,8 @@ mod tests {
         use crate::screen::Status as SS;
         use crate::voice::Status as VS;
         let (ia, ib) = (ident(15), ident(16));
-        let a = start(cfg(54454, 54460), &ia, "A").await;
-        let b = start(cfg(54454, 54460), &ib, "B").await;
+        let a = start(cfg(34454, 34460), &ia, "A").await;
+        let b = start(cfg(34454, 34460), &ib, "B").await;
         until("discovery", || a.node.disc.is_online(&ib.id) && b.node.disc.is_online(&ia.id)).await;
 
         // Call + screen share running for the whole test.
@@ -668,8 +669,8 @@ mod tests {
         use crate::voice::Status as VS;
         let secs: u64 = std::env::var("HEZIPEEP_SOAK_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(90);
         let (ia, ib) = (ident(17), ident(18));
-        let a = start(cfg(55454, 55460), &ia, "A").await;
-        let b = start(cfg(55454, 55460), &ib, "B").await;
+        let a = start(cfg(35454, 35460), &ia, "A").await;
+        let b = start(cfg(35454, 35460), &ib, "B").await;
         until("discovery", || a.node.disc.is_online(&ib.id)).await;
         a.node.voice.call(&ib.id).unwrap();
         until("ringing", || b.call_status(VS::Ringing)).await;
@@ -732,13 +733,13 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn chat_end_to_end_with_offline_queue() {
         let (ia, ib) = (ident(1), ident(2));
-        let a = start(cfg(48454, 48460), &ia, "A").await;
+        let a = start(cfg(28454, 28460), &ia, "A").await;
 
         // B isn't running yet: the message waits in A's outbox.
         let sent = a.node.chat.send(&ib.id, "hello while you were away").unwrap();
         assert_eq!(sent.status, "pending");
 
-        let b = start(cfg(48454, 48460), &ib, "B").await;
+        let b = start(cfg(28454, 28460), &ib, "B").await;
         until("delivery", || b.inbox.lock().unwrap().iter().any(|m| m.text == "hello while you were away")).await;
         until("sent status", || a.inbox.lock().unwrap().iter().any(|m| m.id == sent.id && m.status == "sent")).await;
 
@@ -759,11 +760,11 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn impostor_is_rejected() {
         let (ia, ib) = (ident(3), ident(4));
-        let a = start(cfg(49454, 49460), &ia, "A").await;
+        let a = start(cfg(29454, 29460), &ia, "A").await;
         // The impostor announces B's id but holds a different key.
         let mut fake = ident(5);
         fake.id = ib.id.clone();
-        let evil = start(cfg(49454, 49460), &fake, "B (fake)").await;
+        let evil = start(cfg(29454, 29460), &fake, "B (fake)").await;
         until("impostor discovered", || a.node.disc.is_online(&ib.id)).await;
 
         a.node.chat.send(&ib.id, "secret").unwrap();
@@ -776,8 +777,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn group_chat_three_nodes_with_offline_member() {
         let (ia, ib, ic) = (ident(20), ident(21), ident(22));
-        let a = start(cfg(56454, 56460), &ia, "A").await;
-        let b = start(cfg(56454, 56460), &ib, "B").await;
+        let a = start(cfg(36454, 36460), &ia, "A").await;
+        let b = start(cfg(36454, 36460), &ib, "B").await;
         until("discovery", || a.node.disc.is_online(&ib.id) && b.node.disc.is_online(&ia.id)).await;
 
         // C isn't running yet.
@@ -794,7 +795,7 @@ mod tests {
         until("A gets B's message", || a.group_msgs.lock().unwrap().iter().any(|m| m.text == "hi from B" && !m.outgoing)).await;
 
         // C comes online and catches up on the group and both messages.
-        let c = start(cfg(56454, 56460), &ic, "C").await;
+        let c = start(cfg(36454, 36460), &ic, "C").await;
         until("C gets the group", || c.node.groups.list().unwrap().iter().any(|v| v.id == g.id && v.joined)).await;
         until("C gets both messages", || {
             let got = c.group_msgs.lock().unwrap();
@@ -823,9 +824,9 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn group_file_pulled_by_two_members() {
         let (ia, ib, ic) = (ident(23), ident(24), ident(25));
-        let a = start(cfg(57454, 57460), &ia, "A").await;
-        let b = start(cfg(57454, 57460), &ib, "B").await;
-        let c = start(cfg(57454, 57460), &ic, "C").await;
+        let a = start(cfg(37454, 37460), &ia, "A").await;
+        let b = start(cfg(37454, 37460), &ib, "B").await;
+        let c = start(cfg(37454, 37460), &ic, "C").await;
         until("discovery", || a.node.disc.is_online(&ib.id) && a.node.disc.is_online(&ic.id)).await;
         let members = vec![(ib.id.clone(), "B".to_string()), (ic.id.clone(), "C".to_string())];
         let g = a.node.groups.create("Team", "A", &members).unwrap();
@@ -873,9 +874,9 @@ mod tests {
     async fn group_call_three_way() {
         use crate::voice::Status;
         let (ia, ib, ic) = (ident(26), ident(27), ident(28));
-        let a = start(cfg(58454, 58460), &ia, "A").await;
-        let b = start(cfg(58454, 58460), &ib, "B").await;
-        let c = start(cfg(58454, 58460), &ic, "C").await;
+        let a = start(cfg(38454, 38460), &ia, "A").await;
+        let b = start(cfg(38454, 38460), &ib, "B").await;
+        let c = start(cfg(38454, 38460), &ic, "C").await;
         until("discovery", || {
             [(&a, &ib.id), (&a, &ic.id), (&b, &ia.id), (&b, &ic.id), (&c, &ia.id), (&c, &ib.id)].iter().all(|(n, p)| n.node.disc.is_online(p))
         })
@@ -924,8 +925,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn group_calls_started_together_merge() {
         let (ia, ib) = (ident(29), ident(30));
-        let a = start(cfg(59454, 59460), &ia, "A").await;
-        let b = start(cfg(59454, 59460), &ib, "B").await;
+        let a = start(cfg(39454, 39460), &ia, "A").await;
+        let b = start(cfg(39454, 39460), &ib, "B").await;
         until("discovery", || a.node.disc.is_online(&ib.id) && b.node.disc.is_online(&ia.id)).await;
         let g = a.node.groups.create("Pair", "A", &[(ib.id.clone(), "B".to_string())]).unwrap();
         until("group synced", || b.node.groups.list().unwrap().len() == 1).await;
@@ -953,9 +954,9 @@ mod tests {
     async fn group_screen_share_and_takeover() {
         use crate::screen::Status;
         let (ia, ib, ic) = (ident(31), ident(32), ident(33));
-        let a = start(cfg(60454, 60460), &ia, "A").await;
-        let b = start(cfg(60454, 60460), &ib, "B").await;
-        let c = start(cfg(60454, 60460), &ic, "C").await;
+        let a = start(cfg(40454, 40460), &ia, "A").await;
+        let b = start(cfg(40454, 40460), &ib, "B").await;
+        let c = start(cfg(40454, 40460), &ic, "C").await;
         until("discovery", || {
             [(&a, &ib.id), (&a, &ic.id), (&b, &ia.id), (&b, &ic.id), (&c, &ia.id), (&c, &ib.id)].iter().all(|(n, p)| n.node.disc.is_online(p))
         })
@@ -1001,9 +1002,9 @@ mod tests {
     async fn voice_call_without_microphone() {
         use crate::voice::{AcceptMode, Status};
         let (ia, ib, ic) = (ident(34), ident(35), ident(36));
-        let a = start(cfg(61454, 61460), &ia, "A").await;
-        let b = start_with(cfg(61454, 61460), &ib, "B", false, false).await; // no microphone
-        let c = start(cfg(61454, 61460), &ic, "C").await;
+        let a = start(cfg(41454, 41460), &ia, "A").await;
+        let b = start_with(cfg(41454, 41460), &ib, "B", false, false).await; // no microphone
+        let c = start(cfg(41454, 41460), &ic, "C").await;
         until("discovery", || all_online(&[(&a, &ia), (&b, &ib), (&c, &ic)])).await;
 
         // 1:1: B can't send audio but stays in the call well past the timeout, and hears A.
@@ -1046,9 +1047,9 @@ mod tests {
     async fn group_call_rings_once() {
         use crate::voice::{AcceptMode, Status};
         let (ia, ib, ic) = (ident(37), ident(38), ident(39));
-        let a = start(cfg(62454, 62460), &ia, "A").await;
-        let b = start(cfg(62454, 62460), &ib, "B").await;
-        let c = start(cfg(62454, 62460), &ic, "C").await;
+        let a = start(cfg(42454, 42460), &ia, "A").await;
+        let b = start(cfg(42454, 42460), &ib, "B").await;
+        let c = start(cfg(42454, 42460), &ic, "C").await;
         until("discovery", || all_online(&[(&a, &ia), (&b, &ib), (&c, &ic)])).await;
         let members = vec![(ib.id.clone(), "B".to_string()), (ic.id.clone(), "C".to_string())];
         let g = a.node.groups.create("Team", "A", &members).unwrap();
@@ -1088,10 +1089,10 @@ mod tests {
     async fn call_waiting_hold_swap_and_resume() {
         use crate::voice::{AcceptMode, Status};
         let (ia, ib, ic, id) = (ident(40), ident(41), ident(42), ident(43));
-        let a = start(cfg(63454, 63460), &ia, "A").await;
-        let b = start(cfg(63454, 63460), &ib, "B").await;
-        let c = start(cfg(63454, 63460), &ic, "C").await;
-        let d = start(cfg(63454, 63460), &id, "D").await;
+        let a = start(cfg(43454, 43460), &ia, "A").await;
+        let b = start(cfg(43454, 43460), &ib, "B").await;
+        let c = start(cfg(43454, 43460), &ic, "C").await;
+        let d = start(cfg(43454, 43460), &id, "D").await;
         until("discovery", || all_online(&[(&a, &ia), (&b, &ib), (&c, &ic), (&d, &id)])).await;
         let active_with = |n: &TestNode, peer: &str| {
             n.node.voice.current().is_some_and(|x| x.status == Status::Active && x.peer_id == peer)
@@ -1151,8 +1152,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn missed_call_is_logged_and_unread() {
         let (ia, ib) = (ident(44), ident(45));
-        let a = start(cfg(64454, 64460), &ia, "A").await;
-        let b = start(cfg(64454, 64460), &ib, "B").await;
+        let a = start(cfg(44454, 44460), &ia, "A").await;
+        let b = start(cfg(44454, 44460), &ib, "B").await;
         until("discovery", || all_online(&[(&a, &ia), (&b, &ib)])).await;
         a.node.voice.call(&ib.id).unwrap();
         until("ringing", || b.node.voice.state().waiting.is_some()).await;
@@ -1170,8 +1171,8 @@ mod tests {
     async fn invisible_peer_looks_offline_but_works() {
         use crate::voice::{AcceptMode, Status};
         let (ia, ib) = (ident(46), ident(47));
-        let a = start(cfg(41454, 41460), &ia, "A").await;
-        let b = start_with(cfg(41454, 41460), &ib, "B", true, true).await; // invisible
+        let a = start(cfg(21454, 21460), &ia, "A").await;
+        let b = start_with(cfg(21454, 21460), &ib, "B", true, true).await; // invisible
         until("discovery", || all_online(&[(&a, &ia), (&b, &ib)])).await;
         let shown = a.node.peers().into_iter().find(|p| p.id == ib.id).expect("B is listed");
         assert!(!shown.online, "B looks offline");
