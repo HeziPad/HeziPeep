@@ -3,6 +3,9 @@ name: Build
 # Tests and builds HeziBoop on Linux and Windows.
 # Every push produces downloadable installers (see the run's "Artifacts"); pushing a
 # tag like v0.2.0 also publishes them as a GitHub release.
+# Tag builds skip the tests: the same commit is tested by its push to master.
+# The Windows offline-full installer is made only for tags and manual runs, by
+# repackaging the already-compiled app (no second compile).
 
 on:
   push:
@@ -58,6 +61,7 @@ jobs:
         run: npm run build
 
       - name: Test
+        if: "!startsWith(github.ref, 'refs/tags/')"
         working-directory: src-tauri
         run: cargo test
 
@@ -87,12 +91,14 @@ jobs:
           Copy-Item src-tauri/target/release/bundle/nsis/*-setup.exe dist/
 
       # Offline-full installer: also carries Microsoft's WebView2 (~280 MB) for PCs without it.
+      # `tauri bundle` repackages the exe built above with the offline config, without
+      # recompiling.
       - name: Build offline-full installer
-        if: runner.os == 'Windows'
-        run: npm run tauri build -- --bundles nsis --config src-tauri/tauri.offline.conf.json
+        if: runner.os == 'Windows' && (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch')
+        run: npm run tauri bundle -- --bundles nsis --config src-tauri/tauri.offline.conf.json
 
       - name: Collect offline-full installer
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch')
         shell: pwsh
         run: |
           $f = Get-Item src-tauri/target/release/bundle/nsis/*-setup.exe
