@@ -106,6 +106,24 @@ async fn save_settings(state: State<'_, AppState>, settings: Settings) -> CmdRes
     Ok(s)
 }
 
+/// Save a backup of this computer's identity.
+#[tauri::command]
+async fn backup_identity(state: State<'_, AppState>, path: String) -> CmdResult<()> {
+    let name = state.settings.lock().unwrap().display_name.clone();
+    state.identity.export(Path::new(&path), &name).map_err(err)
+}
+
+/// Become the computer in a backup file, then restart.
+#[tauri::command]
+async fn restore_identity(app: AppHandle, state: State<'_, AppState>, path: String) -> CmdResult<()> {
+    let restored = identity::import(&state.dir, Path::new(&path)).map_err(err)?;
+    if restored == state.identity.id {
+        return Err("That's already this computer's identity.".into());
+    }
+    log::info!("identity restored ({restored}); restarting");
+    app.restart();
+}
+
 #[tauri::command]
 async fn rescan(state: State<'_, AppState>) -> CmdResult<()> {
     state.node.disc.rescan();
@@ -417,6 +435,8 @@ pub fn run() {
             get_settings,
             save_settings,
             rescan,
+            backup_identity,
+            restore_identity,
             get_messages,
             send_message,
             mark_read,

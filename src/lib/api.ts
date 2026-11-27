@@ -129,6 +129,10 @@ export const getPeers = () => invoke<Peer[]>("get_peers");
 export const getSettings = () => invoke<Settings>("get_settings");
 export const saveSettings = (settings: Settings) => invoke<Settings>("save_settings", { settings });
 export const rescan = () => invoke<void>("rescan");
+/** Save this computer's identity to a file (whoever has it can appear as this computer). */
+export const backupIdentity = (path: string) => invoke<void>("backup_identity", { path });
+/** Become the computer in a backup file; the app restarts. */
+export const restoreIdentity = (path: string) => invoke<void>("restore_identity", { path });
 export const getMessages = (peerId: string, beforeTs?: number) =>
   invoke<Message[]>("get_messages", { peerId, beforeTs: beforeTs ?? null });
 export const sendMessage = (peerId: string, text: string) => invoke<Message>("send_message", { peerId, text });

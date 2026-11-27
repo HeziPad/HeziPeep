@@ -1,7 +1,9 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { open } from "@tauri-apps/plugin-dialog";
-  import { getSettings, listAudioDevices, saveSettings, type AudioDevice, type SelfInfo, type Settings } from "$lib/api";
+  import { ask, open, save as saveDialog } from "@tauri-apps/plugin-dialog";
+  import {
+    backupIdentity, getSettings, listAudioDevices, restoreIdentity, saveSettings, type AudioDevice, type SelfInfo, type Settings,
+  } from "$lib/api";
 
   let { me, onSaved }: { me: SelfInfo | null; onSaved: () => void } = $props();
 
@@ -54,6 +56,43 @@
       error = String(err);
     } finally {
       saving = false;
+    }
+  }
+
+  let idNote = $state("");
+  let idError = $state("");
+
+  async function backUp() {
+    idNote = idError = "";
+    const path = await saveDialog({
+      title: "Back up this computer's identity",
+      defaultPath: `HeziPeep identity - ${form.name || "this computer"}.json`,
+      filters: [{ name: "HeziPeep identity", extensions: ["json"] }],
+    });
+    if (!path) return;
+    try {
+      await backupIdentity(path);
+      idNote = "Saved. Anyone with this file can appear as this computer, so keep it somewhere safe (not on a shared drive).";
+    } catch (e) {
+      idError = String(e);
+    }
+  }
+
+  async function restore() {
+    idNote = idError = "";
+    const path = await open({ title: "Restore an identity backup", filters: [{ name: "HeziPeep identity", extensions: ["json"] }] });
+    if (typeof path !== "string") return;
+    const ok = await ask(
+      "This computer will become the one in the backup: everyone will see it as that computer again. " +
+        "Its groups and their recent messages come back from the other members; 1:1 chat history doesn't. " +
+        "Don't run the same identity on two computers at once.\n\nHeziPeep restarts. Continue?",
+      { title: "Restore identity", kind: "warning" },
+    );
+    if (!ok) return;
+    try {
+      await restoreIdentity(path);
+    } catch (e) {
+      idError = String(e);
     }
   }
 
@@ -153,6 +192,18 @@
         <dt>Data folder</dt><dd>{me.data_dir}</dd>
         <dt>Ports</dt><dd>UDP {me.port} (discovery), UDP {me.quic_port} (connections)</dd>
       </dl>
+      <h3>Your identity</h3>
+      <p class="muted small">
+        Other computers know this one by its identity, not its name. Back it up so that after reinstalling
+        (especially with “Delete the application data”) or moving to a new computer you can restore it, and
+        everyone, including your groups, still recognizes you.
+      </p>
+      <div class="idbuttons">
+        <button type="button" class="ghost" onclick={backUp}>Back up…</button>
+        <button type="button" class="ghost" onclick={restore}>Restore from backup…</button>
+      </div>
+      {#if idNote}<p class="small ok">{idNote}</p>{/if}
+      {#if idError}<p class="small error">{idError}</p>{/if}
       <small class="muted">
         If other computers can't find or reach this one, allow UDP ports 45454–45457 and 45460–45463 through its firewall. On Windows, make sure the rule also covers Public networks: Windows treats offline networks and its Mobile Hotspot as Public.
       </small>
@@ -165,6 +216,7 @@
   label, .field { display: flex; flex-direction: column; gap: 6px; }
   label > span, .field > span { font-weight: 600; }
   .folder { display: flex; gap: 8px; }
+  .idbuttons { display: flex; gap: 8px; margin-bottom: 10px; }
   fieldset { border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px 14px; margin: 0; display: flex; flex-direction: column; gap: 12px; }
   legend { font-weight: 600; padding: 0 6px; }
   select { font: inherit; color: var(--text); background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; }

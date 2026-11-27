@@ -28,5 +28,14 @@
 !macroend
 
 !macro NSIS_HOOK_PREUNINSTALL
+  ; "Delete the application data" also deletes this computer's identity: afterwards it is a
+  ; new computer to everyone, and its old self stays in groups. Make sure that's meant.
+  ; (Variables of Tauri's installer template; an update never deletes data.)
+  ${If} $DeleteAppDataCheckboxState = 1
+  ${AndIf} $UpdateMode <> 1
+    MessageBox MB_YESNO|MB_ICONEXCLAMATION|MB_DEFBUTTON2 "Deleting the application data erases your chats and gives this computer a new identity: groups will no longer recognize it.$\n$\nTo keep it, choose No, open HeziPeep and use Settings > Your identity > Back up first.$\n$\nDelete the application data anyway?" /SD IDYES IDYES hzp_delete_ok
+    StrCpy $DeleteAppDataCheckboxState 0
+    hzp_delete_ok:
+  ${EndIf}
   !insertmacro HZP_DELETE_RULES
 !macroend
