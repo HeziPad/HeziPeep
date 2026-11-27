@@ -395,6 +395,17 @@ pub mod tests {
     const OLD: &[u8] = include_bytes!("update_fixtures/HeziPeep_0.0.1_x64-setup.exe");
     const OLD_SIG: &str = include_str!("update_fixtures/HeziPeep_0.0.1_x64-setup.exe.sig");
 
+    /// Check a downloaded release against the built-in release key:
+    /// HEZIPEEP_VERIFY=path/to/HeziPeep_x.y.z_x64-setup.exe cargo test verify_release -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn verify_release() {
+        let exe = std::env::var("HEZIPEEP_VERIFY").expect("set HEZIPEEP_VERIFY to the installer path");
+        let bytes = std::fs::read(&exe).unwrap();
+        let sig = std::fs::read_to_string(format!("{exe}.sig")).unwrap();
+        println!("verified as version {}", verify(RELEASE_KEY, &bytes, &sig).unwrap());
+    }
+
     #[test]
     fn versions() {
         assert!(newer("0.3.0", "0.2.9") && newer("1.0.0", "0.99.99") && !newer("0.3.0", "0.3.0"));
