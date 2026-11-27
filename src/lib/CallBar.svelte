@@ -2,7 +2,8 @@
   import { onMount } from "svelte";
   import { elapsed, hangUp, setMuted, type CallView } from "$lib/api";
 
-  let { call, peerName }: { call: CallView; peerName: string } = $props();
+  /** `peerName` is the title: the other person, or the group's name. */
+  let { call, peerName, nameOf }: { call: CallView; peerName: string; nameOf: (id: string) => string } = $props();
 
   let now = $state(Date.now());
   onMount(() => {
@@ -16,7 +17,11 @@
       case "calling": return "Calling…";
       case "ringing": return call.outgoing ? "Ringing…" : "Incoming call";
       case "connecting": return "Connecting…";
-      case "active": return call.started_ms ? elapsed(call.started_ms) : "";
+      case "active": {
+        const t = call.started_ms ? elapsed(call.started_ms) : "";
+        if (call.group_id && call.participants.length === 0) return `${t} · Waiting for others to join`;
+        return t;
+      }
       default: return "";
     }
   });
@@ -45,6 +50,17 @@
       </div>
     </div>
   </div>
+
+  {#if call.group_id && call.participants.length}
+    <ul class="people" aria-label="In the call">
+      {#each call.participants as p (p.id)}
+        <li class:speaking={p.level > 0.05} title={nameOf(p.id)}>
+          <span class="avatar sm">{nameOf(p.id).slice(0, 1).toUpperCase()}</span>
+          <span class="pname">{nameOf(p.id)}</span>
+        </li>
+      {/each}
+    </ul>
+  {/if}
 
   {#if call.status === "active"}
     <div class="meter" title="Your microphone" aria-hidden="true"><div style:width={`${level * 100}%`}></div></div>
@@ -87,6 +103,11 @@
   .meter { width: 90px; height: 6px; border-radius: 999px; background: var(--line); overflow: hidden; }
   .meter div { height: 100%; background: var(--ok); transition: width 0.15s linear; }
   .actions { display: flex; gap: 8px; }
+  .people { list-style: none; display: flex; gap: 10px; margin: 0; padding: 0; overflow-x: auto; max-width: 45%; }
+  .people li { display: flex; align-items: center; gap: 5px; font-size: 12.5px; }
+  .people .avatar.sm { width: 24px; height: 24px; font-size: 11px; box-shadow: 0 0 0 2px transparent; transition: box-shadow 0.15s; }
+  .people li.speaking .avatar.sm { box-shadow: 0 0 0 2px var(--ok); }
+  .pname { white-space: nowrap; max-width: 90px; overflow: hidden; text-overflow: ellipsis; }
   .round {
     width: 38px; height: 38px; border-radius: 50%; border: 1px solid var(--line); background: var(--panel);
     display: grid; place-items: center;

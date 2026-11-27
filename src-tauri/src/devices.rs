@@ -197,7 +197,7 @@ impl AudioBackend for CpalBackend {
         let (ready_tx, ready_rx) = mpsc::channel::<Result<()>>();
         let (stop_tx, stop_rx) = mpsc::channel::<()>();
         let (input, output) = (input.to_string(), output.to_string());
-        std::thread::Builder::new().name("heziboop-audio".into()).spawn(move || match open(engine, &input, &output) {
+        std::thread::Builder::new().name("hezipeep-audio".into()).spawn(move || match open(engine, &input, &output) {
             Ok(streams) => {
                 let _ = ready_tx.send(Ok(()));
                 let _ = stop_rx.recv(); // returns when the guard is dropped

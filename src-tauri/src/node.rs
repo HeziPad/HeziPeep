@@ -6,10 +6,11 @@ use crate::capture::ScreenSource;
 use crate::devices::AudioBackend;
 use crate::screen::{Screen, ShareView};
 use crate::files::Files;
-use crate::voice::{CallView, Devices, Voice};
+use crate::group::{GroupView, Groups};
+use crate::voice::{CallView, Devices, GroupCallView, Voice};
 use crate::identity::Identity;
 use crate::settings::Settings;
-use crate::store::{now_ms, Message, Store, Transfer};
+use crate::store::{now_ms, GroupMessage, Message, Store, Transfer};
 use crate::tls;
 use crate::transport::{self, DatagramHandler, Request, StreamHandler, Transport};
 use anyhow::Result;
@@ -62,6 +63,7 @@ pub struct Node {
     pub files: Files,
     pub voice: Voice,
     pub screen: Screen,
+    pub groups: Groups,
     pub store: Arc<Store>,
 }
 
@@ -77,7 +79,10 @@ pub struct Events {
     pub on_message: Box<dyn Fn(&Message) + Send + Sync>,
     pub on_transfer: Box<dyn Fn(&Transfer) + Send + Sync>,
     pub on_call: Box<dyn Fn(&CallView) + Send + Sync>,
+    pub on_group_calls: Box<dyn Fn(&[GroupCallView]) + Send + Sync>,
     pub on_share: Box<dyn Fn(&ShareView) + Send + Sync>,
+    pub on_group: Box<dyn Fn(&GroupView) + Send + Sync>,
+    pub on_group_message: Box<dyn Fn(&GroupMessage) + Send + Sync>,
 }
 
 pub fn peer_views(found: Vec<discovery::Peer>, store: &Store) -> Vec<PeerView> {
@@ -138,7 +143,7 @@ impl Node {
         media: Media,
         events: Events,
     ) -> Result<Self> {
-        let Events { on_peers, on_message, on_transfer, on_call, on_share } = events;
+        let Events { on_peers, on_message, on_transfer, on_call, on_group_calls, on_share, on_group, on_group_message } = events;
         let Media { audio, screen: screen_source } = media;
         let devices = Devices {
             input: settings.input_device.clone(),
@@ -154,10 +159,20 @@ impl Node {
         .await?;
         let on_message: OnMessage = Arc::from(on_message);
         let chat = Chat::new(store.clone(), transport.clone(), disc.clone(), on_message);
-        let files = Files::new(store.clone(), transport.clone(), disc.clone(), download_dir, Arc::from(on_transfer));
-        let voice = Voice::new(transport.clone(), audio, devices, Arc::from(on_call));
-        let screen = Screen::new(transport.clone(), screen_source, Arc::from(on_share));
-        let (c, f, v, sc) = (chat.clone(), files.clone(), voice.clone(), screen.clone());
+        let files = Files::new(store.clone(), transport.clone(), disc.clone(), identity.id.clone(), download_dir, Arc::from(on_transfer));
+        let voice = Voice::new(
+            transport.clone(),
+            store.clone(),
+            disc.clone(),
+            identity.id.clone(),
+            audio,
+            devices,
+            Arc::from(on_call),
+            Arc::from(on_group_calls),
+        );
+        let screen = Screen::new(transport.clone(), store.clone(), disc.clone(), identity.id.clone(), screen_source, Arc::from(on_share));
+        let groups = Groups::new(store.clone(), transport.clone(), disc.clone(), identity.id.clone(), Arc::from(on_group), Arc::from(on_group_message));
+        let (c, f, v, sc, g) = (chat.clone(), files.clone(), voice.clone(), screen.clone(), groups.clone());
         let sc2 = screen.clone();
         let screen_stream: StreamHandler = Arc::new(move |from, send, recv| Box::pin(sc2.clone().serve(from, send, recv)));
         let v2 = voice.clone();
@@ -168,14 +183,18 @@ impl Node {
             disc.clone(),
             Arc::new(move |from, req| match req {
                 Request::Chat { id, ts, text } => c.receive(&from, id, ts, text),
-                Request::FileOffer { id, name, size } => f.receive_offer(&from, id, name, size),
+                Request::FileOffer { id, name, size, group_id } => f.receive_offer(&from, id, name, size, group_id),
                 Request::FileCancel { id, declined } => f.receive_cancel(&from, &id, declined),
                 Request::CallInvite { id } => v.on_invite(&from, id),
                 Request::CallAnswer { id, accept } => v.on_answer(&from, id, accept),
                 Request::CallEnd { id } => v.on_end(&from, &id),
-                Request::ScreenOffer { id } => sc.on_offer(&from, id),
+                Request::CallJoin { id, group_id } => v.on_join(&from, id, group_id),
+                Request::CallLeave { id } => v.on_leave(&from, &id),
+                Request::ScreenOffer { id, group_id } => sc.on_offer(&from, id, group_id),
                 Request::ScreenStop { id } => sc.on_stop(&from, &id),
                 Request::ScreenPing { id } => sc.on_ping(&from, &id),
+                Request::GroupUpdate { group } => g.on_update(&from, group),
+                Request::GroupChat { group_id, id, ts, text } => g.on_chat(&from, group_id, id, ts, text),
             }),
             HashMap::from([(transport::KIND_FILE, file_stream), (transport::KIND_SCREEN, screen_stream)]),
             datagrams,
@@ -184,7 +203,8 @@ impl Node {
         files.start();
         voice.start();
         screen.start();
-        Ok(Self { disc, transport, chat, files, voice, screen, store })
+        groups.start();
+        Ok(Self { disc, transport, chat, files, voice, screen, groups, store })
     }
 
     pub fn peers(&self) -> Vec<PeerView> {
@@ -208,7 +228,7 @@ mod tests {
     }
 
     fn ident(seed: u8) -> Identity {
-        let dir = std::env::temp_dir().join(format!("heziboop-node-{}-{seed}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("hezipeep-node-{}-{seed}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let id = Identity::load_or_create(&dir).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
@@ -221,6 +241,8 @@ mod tests {
         transfers: Arc<Mutex<Vec<Transfer>>>,
         calls: Arc<Mutex<Vec<CallView>>>,
         shares: Arc<Mutex<Vec<ShareView>>>,
+        group_views: Arc<Mutex<Vec<GroupView>>>,
+        group_msgs: Arc<Mutex<Vec<GroupMessage>>>,
         played: Arc<Mutex<Vec<f32>>>,
         downloads: PathBuf,
     }
@@ -285,23 +307,29 @@ mod tests {
         let played = Arc::new(Mutex::new(Vec::new()));
         let shares = Arc::new(Mutex::new(Vec::new()));
         let (i, t, cl, sh) = (inbox.clone(), transfers.clone(), calls.clone(), shares.clone());
+        let group_views = Arc::new(Mutex::new(Vec::new()));
+        let group_msgs = Arc::new(Mutex::new(Vec::new()));
+        let (gr, gm) = (group_views.clone(), group_msgs.clone());
         let settings = Settings { display_name: name.into(), voice_processing: false, ..Settings::default() };
-        let downloads = std::env::temp_dir().join(format!("heziboop-dl-{}-{}", std::process::id(), id.id));
+        let downloads = std::env::temp_dir().join(format!("hezipeep-dl-{}-{}", std::process::id(), id.id));
         let _ = std::fs::remove_dir_all(&downloads);
         let events = Events {
             on_peers: Box::new(|_| {}),
             on_message: Box::new(move |m| i.lock().unwrap().push(m.clone())),
             on_transfer: Box::new(move |x| t.lock().unwrap().push(x.clone())),
             on_call: Box::new(move |x| cl.lock().unwrap().push(x.clone())),
+            on_group_calls: Box::new(|_| {}),
             on_share: Box::new(move |x| sh.lock().unwrap().push(x.clone())),
+            on_group: Box::new(move |x| gr.lock().unwrap().push(x.clone())),
+            on_group_message: Box::new(move |x| gm.lock().unwrap().push(x.clone())),
         };
         let media = Media { audio: Arc::new(FakeAudio { played: played.clone() }), screen: Arc::new(crate::capture::FakeSource) };
         let node = Node::start(c, id, Arc::new(Store::memory()), settings, downloads.clone(), media, events).await.unwrap();
-        TestNode { node, inbox, transfers, calls, shares, played, downloads }
+        TestNode { node, inbox, transfers, calls, shares, group_views, group_msgs, played, downloads }
     }
 
     fn test_file(name: &str, len: usize) -> (PathBuf, Vec<u8>) {
-        let dir = std::env::temp_dir().join(format!("heziboop-src-{}-{name}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("hezipeep-src-{}-{name}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let data: Vec<u8> = (0..len).map(|i| (i * 7 + i / 251) as u8).collect();
         let p = dir.join(name);
@@ -599,12 +627,12 @@ mod tests {
     }
 
     /// Long run with a call, a screen share and steady chat; memory must level off.
-    /// Run with: HEZIBOOP_SOAK_SECS=300 cargo test soak -- --ignored --nocapture
+    /// Run with: HEZIPEEP_SOAK_SECS=300 cargo test soak -- --ignored --nocapture
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[ignore]
     async fn soak_memory() {
         use crate::voice::Status as VS;
-        let secs: u64 = std::env::var("HEZIBOOP_SOAK_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(90);
+        let secs: u64 = std::env::var("HEZIPEEP_SOAK_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(90);
         let (ia, ib) = (ident(17), ident(18));
         let a = start(cfg(55454, 55460), &ia, "A").await;
         let b = start(cfg(55454, 55460), &ib, "B").await;
@@ -709,5 +737,225 @@ mod tests {
         assert!(evil.inbox.lock().unwrap().is_empty(), "impostor must not receive messages");
         assert_eq!(a.node.store.pending(&ib.id).unwrap().len(), 1, "message stays queued");
         assert!(!a.node.transport.is_connected(&ib.id));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn group_chat_three_nodes_with_offline_member() {
+        let (ia, ib, ic) = (ident(20), ident(21), ident(22));
+        let a = start(cfg(56454, 56460), &ia, "A").await;
+        let b = start(cfg(56454, 56460), &ib, "B").await;
+        until("discovery", || a.node.disc.is_online(&ib.id) && b.node.disc.is_online(&ia.id)).await;
+
+        // C isn't running yet.
+        let members = vec![(ib.id.clone(), "B".to_string()), (ic.id.clone(), "C".to_string())];
+        let g = a.node.groups.create("Team", "A", &members).unwrap();
+        assert_eq!(g.members.len(), 3);
+        until("B gets the group", || b.group_views.lock().unwrap().iter().any(|v| v.id == g.id && v.members.len() == 3)).await;
+
+        let m1 = a.node.groups.send(&g.id, "hello team").unwrap();
+        assert_eq!((m1.recipients, m1.pending), (2, 2));
+        until("B gets A's message", || b.group_msgs.lock().unwrap().iter().any(|m| m.text == "hello team" && m.sender == ia.id)).await;
+        until("delivered to B", || a.group_msgs.lock().unwrap().iter().any(|m| m.id == m1.id && m.pending == 1)).await;
+        b.node.groups.send(&g.id, "hi from B").unwrap();
+        until("A gets B's message", || a.group_msgs.lock().unwrap().iter().any(|m| m.text == "hi from B" && !m.outgoing)).await;
+
+        // C comes online and catches up on the group and both messages.
+        let c = start(cfg(56454, 56460), &ic, "C").await;
+        until("C gets the group", || c.node.groups.list().unwrap().iter().any(|v| v.id == g.id && v.joined)).await;
+        until("C gets both messages", || {
+            let got = c.group_msgs.lock().unwrap();
+            got.iter().any(|m| m.text == "hello team") && got.iter().any(|m| m.text == "hi from B")
+        })
+        .await;
+        until("delivered to all", || a.node.store.group_message(&g.id, &m1.id).unwrap().unwrap().pending == 0).await;
+        assert_eq!(c.node.groups.list().unwrap()[0].unread, 2);
+
+        // B renames, C leaves: everyone converges.
+        b.node.groups.rename(&g.id, "Team 2").unwrap();
+        c.node.groups.leave(&g.id).unwrap();
+        for n in [&a, &b] {
+            until("converged", || {
+                let v = n.node.groups.list().unwrap();
+                v[0].name == "Team 2" && v[0].members.len() == 2 && !v[0].members.iter().any(|m| m.id == ic.id)
+            })
+            .await;
+        }
+        assert!(!c.node.groups.list().unwrap()[0].joined);
+        // Messages after leaving don't go to C.
+        let m2 = a.node.groups.send(&g.id, "C is gone").unwrap();
+        assert_eq!(m2.recipients, 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn group_file_pulled_by_two_members() {
+        let (ia, ib, ic) = (ident(23), ident(24), ident(25));
+        let a = start(cfg(57454, 57460), &ia, "A").await;
+        let b = start(cfg(57454, 57460), &ib, "B").await;
+        let c = start(cfg(57454, 57460), &ic, "C").await;
+        until("discovery", || a.node.disc.is_online(&ib.id) && a.node.disc.is_online(&ic.id)).await;
+        let members = vec![(ib.id.clone(), "B".to_string()), (ic.id.clone(), "C".to_string())];
+        let g = a.node.groups.create("Team", "A", &members).unwrap();
+
+        // Sent right away: the offer may beat the group to the members, and must wait, not fail.
+        let (src, data) = test_file("group report.pdf", 3 << 20);
+        let sent = a.node.files.send_to_group(&g.id, &[src.clone()]).unwrap();
+        assert_eq!(sent.len(), 2);
+        assert!(sent.iter().all(|t| t.id == sent[0].id && t.group_id == g.id));
+        let id = sent[0].id.clone();
+        for (n, from) in [(&b, &ia.id), (&c, &ia.id)] {
+            until("offer", || n.last_transfer().is_some_and(|t| t.id == id && t.status == "offered" && t.group_id == g.id)).await;
+            n.node.files.accept(from, &id).unwrap();
+        }
+        // Both download at the same time from the same sender.
+        for n in [&b, &c] {
+            until("received", || n.node.store.transfer(&ia.id, &id).unwrap().is_some_and(|t| t.status == "done")).await;
+            assert_eq!(std::fs::read(n.node.files.path_of(&ia.id, &id).unwrap()).unwrap(), data);
+        }
+        for p in [&ib.id, &ic.id] {
+            until("sender done", || a.node.store.transfer(p, &id).unwrap().unwrap().status == "done").await;
+        }
+        // Group files live in the group, not in the 1:1 chats.
+        assert_eq!(a.node.store.group_transfers(&g.id).unwrap().len(), 2);
+        assert!(a.node.store.transfers(&ib.id).unwrap().is_empty());
+        assert_eq!(b.node.store.group_transfers(&g.id).unwrap().len(), 1);
+        cleanup(&[&a, &b, &c], &[&src]);
+    }
+
+    fn rms_tail(n: &TestNode) -> f32 {
+        let p = n.played.lock().unwrap();
+        let tail = &p[p.len().saturating_sub(24_000)..];
+        (tail.iter().map(|s| s * s).sum::<f32>() / tail.len().max(1) as f32).sqrt()
+    }
+
+    fn in_call_with(n: &TestNode, others: &[&str]) -> bool {
+        n.node.voice.current().is_some_and(|c| {
+            c.status == crate::voice::Status::Active
+                && c.participants.len() == others.len()
+                && others.iter().all(|o| c.participants.iter().any(|p| p.id == *o))
+        })
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn group_call_three_way() {
+        use crate::voice::Status;
+        let (ia, ib, ic) = (ident(26), ident(27), ident(28));
+        let a = start(cfg(58454, 58460), &ia, "A").await;
+        let b = start(cfg(58454, 58460), &ib, "B").await;
+        let c = start(cfg(58454, 58460), &ic, "C").await;
+        until("discovery", || {
+            [(&a, &ib.id), (&a, &ic.id), (&b, &ia.id), (&b, &ic.id), (&c, &ia.id), (&c, &ib.id)].iter().all(|(n, p)| n.node.disc.is_online(p))
+        })
+        .await;
+        let members = vec![(ib.id.clone(), "B".to_string()), (ic.id.clone(), "C".to_string())];
+        let g = a.node.groups.create("Team", "A", &members).unwrap();
+        until("group synced", || b.node.groups.list().unwrap().len() == 1 && c.node.groups.list().unwrap().len() == 1).await;
+
+        // A starts the call (alone at first); B and C ring.
+        let started = a.node.voice.join_group(&g.id).await.unwrap();
+        assert_eq!(started.status, Status::Active);
+        assert!(started.participants.is_empty(), "alone until someone joins");
+        until("B rings", || b.call_status(Status::Ringing)).await;
+        until("C rings", || c.call_status(Status::Ringing)).await;
+        assert_eq!(b.node.voice.current().unwrap().group_id.as_deref(), Some(g.id.as_str()));
+
+        b.node.voice.accept().await.unwrap();
+        c.node.voice.join_group(&g.id).await.unwrap(); // joining from the group also answers the ring
+        until("A with B and C", || in_call_with(&a, &[&ib.id, &ic.id])).await;
+        until("B with A and C", || in_call_with(&b, &[&ia.id, &ic.id])).await;
+        until("C with A and B", || in_call_with(&c, &[&ia.id, &ib.id])).await;
+        assert!(a.node.voice.current().iter().chain(&b.node.voice.current()).all(|x| x.id == started.id));
+
+        // Everyone hears the other two mixed together.
+        sleep(Duration::from_millis(1500)).await;
+        for (n, who) in [(&a, "A"), (&b, "B"), (&c, "C")] {
+            let rms = rms_tail(n);
+            assert!(rms > 0.1, "{who} hears audio (rms {rms})");
+            let view = n.last_call().unwrap();
+            assert!(view.participants.iter().all(|p| p.level > 0.0), "{who} hears both: {:?}", view.participants);
+        }
+
+        // C leaves: A and B carry on, and C sees the call is still going on.
+        c.node.voice.hang_up();
+        until("A and B only", || in_call_with(&a, &[&ib.id]) && in_call_with(&b, &[&ia.id])).await;
+        assert!(c.node.voice.current().is_none());
+        until("C sees the call", || c.node.voice.group_calls().iter().any(|x| x.group_id == g.id)).await;
+
+        // A leaves too: B stays, alone, until hanging up.
+        a.node.voice.hang_up();
+        until("B alone", || in_call_with(&b, &[])).await;
+        b.node.voice.hang_up();
+        until("no calls listed", || c.node.voice.group_calls().is_empty()).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn group_calls_started_together_merge() {
+        let (ia, ib) = (ident(29), ident(30));
+        let a = start(cfg(59454, 59460), &ia, "A").await;
+        let b = start(cfg(59454, 59460), &ib, "B").await;
+        until("discovery", || a.node.disc.is_online(&ib.id) && b.node.disc.is_online(&ia.id)).await;
+        let g = a.node.groups.create("Pair", "A", &[(ib.id.clone(), "B".to_string())]).unwrap();
+        until("group synced", || b.node.groups.list().unwrap().len() == 1).await;
+
+        // Both start a call before hearing of the other's.
+        let (x, y) = tokio::join!(a.node.voice.join_group(&g.id), b.node.voice.join_group(&g.id));
+        let (x, y) = (x.unwrap(), y.unwrap());
+        let lower = x.id.clone().min(y.id.clone());
+        until("merged", || {
+            in_call_with(&a, &[&ib.id])
+                && in_call_with(&b, &[&ia.id])
+                && a.node.voice.current().unwrap().id == lower
+                && b.node.voice.current().unwrap().id == lower
+        })
+        .await;
+        sleep(Duration::from_millis(1500)).await;
+        assert!(rms_tail(&a) > 0.1 && rms_tail(&b) > 0.1, "audio flows after merging");
+    }
+
+    fn frame_seq(n: &TestNode, id: &str) -> u32 {
+        n.node.screen.frame(id, u32::MAX).map_or(0, |f| u32::from_le_bytes(f[0..4].try_into().unwrap()))
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn group_screen_share_and_takeover() {
+        use crate::screen::Status;
+        let (ia, ib, ic) = (ident(31), ident(32), ident(33));
+        let a = start(cfg(60454, 60460), &ia, "A").await;
+        let b = start(cfg(60454, 60460), &ib, "B").await;
+        let c = start(cfg(60454, 60460), &ic, "C").await;
+        until("discovery", || {
+            [(&a, &ib.id), (&a, &ic.id), (&b, &ia.id), (&b, &ic.id), (&c, &ia.id), (&c, &ib.id)].iter().all(|(n, p)| n.node.disc.is_online(p))
+        })
+        .await;
+        let members = vec![(ib.id.clone(), "B".to_string()), (ic.id.clone(), "C".to_string())];
+        let g = a.node.groups.create("Team", "A", &members).unwrap();
+        until("group synced", || b.node.groups.list().unwrap().len() == 1 && c.node.groups.list().unwrap().len() == 1).await;
+
+        // A presents to the group; B and C both watch the same encoded stream.
+        let share = a.node.screen.start_group_share(&g.id).await.unwrap();
+        assert_eq!(share.group_id.as_deref(), Some(g.id.as_str()));
+        for n in [&b, &c] {
+            until("offered", || n.last_share().is_some_and(|s| s.id == share.id && s.status == Status::Offered && s.group_id.is_some())).await;
+            n.node.screen.watch(&share.id).unwrap();
+        }
+        until("two viewers", || a.last_share().is_some_and(|s| s.viewers == 2)).await;
+        until("frames at B and C", || frame_seq(&b, &share.id) > 10 && frame_seq(&c, &share.id) > 10).await;
+        let encoded = a.node.screen.frames_encoded();
+        let (fb, fc) = (frame_seq(&b, &share.id) as u64, frame_seq(&c, &share.id) as u64);
+        assert!(fb + fc > encoded, "one encoder feeds both viewers (encoded {encoded}, B got {fb}, C got {fc})");
+
+        // B takes over: A's share stops for everyone, B's is offered to A and C.
+        let share_b = b.node.screen.start_group_share(&g.id).await.unwrap();
+        until("A stopped", || {
+            a.shares.lock().unwrap().iter().any(|s| s.id == share.id && s.status == Status::Ended && s.reason.as_deref() == Some("Someone else started presenting."))
+        })
+        .await;
+        until("C sees A's end and B's offer", || {
+            let l = c.node.screen.list();
+            l.len() == 1 && l[0].id == share_b.id && l[0].peer_id == ib.id
+        })
+        .await;
+        until("A is offered B's share", || a.node.screen.list().iter().any(|s| s.id == share_b.id && !s.outgoing)).await;
+        b.node.screen.stop_share();
+        until("all clear", || [&a, &b, &c].iter().all(|n| n.node.screen.list().is_empty())).await;
     }
 }

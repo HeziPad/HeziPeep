@@ -17,7 +17,7 @@ pub struct Settings {
     pub manual_peers: Vec<String>,
     /// Hops multicast beacons may cross. 1 = this subnet only.
     pub multicast_ttl: u32,
-    /// Where received files go. Empty = Downloads/HeziBoop.
+    /// Where received files go. Empty = Downloads/HeziPeep.
     pub download_dir: String,
     /// Microphone/speaker device ids; empty = system default.
     pub input_device: String,

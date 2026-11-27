@@ -5,10 +5,12 @@
   import CallBar from "$lib/CallBar.svelte";
   import IncomingCall from "$lib/IncomingCall.svelte";
   import ShareBar from "$lib/ShareBar.svelte";
+  import GroupChat from "$lib/GroupChat.svelte";
+  import GroupDialog from "$lib/GroupDialog.svelte";
   import { getCurrentWindow, UserAttentionType } from "@tauri-apps/api/window";
   import {
-    elapsed, getCall, getPeers, getSelf, getShares, onCall, onMessage, onPeers, onShare, onTransfer, osLabel, rescan,
-    watchShare, type CallView, type Peer, type SelfInfo, type ShareView,
+    elapsed, getCall, getGroupCalls, getGroups, onGroupCalls, type GroupCall, getPeers, getSelf, getShares, onCall, onGroup, onGroupMessage, onMessage, onPeers, onShare,
+    onTransfer, osLabel, rescan, watchShare, type CallView, type Group, type Peer, type SelfInfo, type ShareView,
   } from "$lib/api";
 
   let me = $state<SelfInfo | null>(null);
@@ -19,20 +21,52 @@
   let scanning = $state(false);
   let call = $state<CallView | null>(null);
   let shares = $state<ShareView[]>([]);
+  let groups = $state<Group[]>([]);
+  /** Calls going on in my groups that I'm not in. */
+  let groupCalls = $state<GroupCall[]>([]);
+  let selectedGroupId = $state<string | null>(null);
+  /** "new" = create a group; a group = add people to it. */
+  let groupDialog = $state<"new" | Group | null>(null);
+
+  async function refreshGroups() {
+    groups = await getGroups();
+  }
+
+  function selectPeer(id: string) {
+    selectedId = id;
+    selectedGroupId = null;
+    showSettings = false;
+  }
+
+  function selectGroup(id: string) {
+    selectedGroupId = id;
+    selectedId = null;
+    showSettings = false;
+  }
 
   function handleShare(s: ShareView) {
     const isNewOffer = !s.outgoing && s.status === "offered" && !shares.some((x) => x.id === s.id);
     shares = s.status === "ended" ? shares.filter((x) => x.id !== s.id) : [...shares.filter((x) => x.id !== s.id), s];
     if (s.status === "ended" && s.reason && !s.outgoing) showToast(`${nameOf(s.peer_id)}: ${s.reason}`);
+    if (s.status === "ended" && s.outgoing && s.group_id && s.reason?.startsWith("Someone else")) showToast(`${groupName(s.group_id)}: ${s.reason}`);
     // During a call with them, open their screen right away (like a meeting app).
-    if (isNewOffer && call?.status === "active" && call.peer_id === s.peer_id) {
+    const inCallWith =
+      call?.status === "active" &&
+      (call.peer_id === s.peer_id || call.participants.some((p) => p.id === s.peer_id) || (s.group_id !== null && call.group_id === s.group_id));
+    if (isNewOffer && inCallWith) {
       watchShare(s.id).catch((e) => showToast(String(e)));
     }
   }
   let toast = $state("");
   let toastTimer: ReturnType<typeof setTimeout> | undefined;
 
-  const nameOf = (id: string) => peers.find((p) => p.id === id)?.name ?? "Unknown computer";
+  const nameOf = (id: string) =>
+    peers.find((p) => p.id === id)?.name ??
+    groups.flatMap((g) => g.members).find((m) => m.id === id)?.name ??
+    "Unknown computer";
+  const groupName = (id: string | null) => (id ? groups.find((g) => g.id === id)?.name ?? "Group" : null);
+  /** What the call bar and messages call this call. */
+  const callTitle = (c: CallView) => groupName(c.group_id) ?? nameOf(c.peer_id);
   const incoming = $derived(call && !call.outgoing && call.status === "ringing" ? call : null);
 
   function showToast(msg: string) {
@@ -45,7 +79,7 @@
     if (c.status === "ended") {
       call = null;
       const dur = c.started_ms ? ` · ${elapsed(c.started_ms)}` : "";
-      showToast(`${nameOf(c.peer_id)}: ${c.ended_reason ?? "Call ended."}${dur}`);
+      showToast(`${callTitle(c)}: ${c.ended_reason ?? "Call ended."}${dur}`);
       return;
     }
     const isNewIncoming = !c.outgoing && c.status === "ringing" && call?.id !== c.id;
@@ -56,8 +90,9 @@
   }
 
   const selected = $derived(peers.find((p) => p.id === selectedId) ?? null);
+  const selectedGroup = $derived(groups.find((g) => g.id === selectedGroupId) ?? null);
   const online = $derived(peers.filter((p) => p.online).length);
-  const totalUnread = $derived(peers.reduce((n, p) => n + p.unread, 0));
+  const totalUnread = $derived(peers.reduce((n, p) => n + p.unread, 0) + groups.reduce((n, g) => n + g.unread, 0));
   const shown = $derived(
     filter.trim()
       ? peers.filter((p) => (p.name + " " + p.ip).toLowerCase().includes(filter.trim().toLowerCase()))
@@ -65,7 +100,7 @@
   );
 
   $effect(() => {
-    document.title = totalUnread ? `(${totalUnread}) HeziBoop` : "HeziBoop";
+    document.title = totalUnread ? `(${totalUnread}) HeziPeep` : "HeziPeep";
   });
 
   async function refreshPeers() {
@@ -88,10 +123,19 @@
       shares = await getShares();
       unlisten.push(await onShare(handleShare));
       unlisten.push(await onPeers((p) => (peers = p)));
+      await refreshGroups();
+      groupCalls = await getGroupCalls();
+      unlisten.push(await onGroupCalls((c) => (groupCalls = c)));
+      unlisten.push(await onGroup(() => refreshGroups()));
+      unlisten.push(await onGroupMessage((m) => { if (!m.outgoing) refreshGroups(); }));
       // New messages change unread counts.
       unlisten.push(await onMessage((m) => { if (!m.outgoing) refreshPeers(); }));
       // File offers count as unread until answered.
-      unlisten.push(await onTransfer((t) => { if (!t.outgoing && t.rate === 0) refreshPeers(); }));
+      unlisten.push(await onTransfer((t) => {
+        if (t.outgoing || t.rate !== 0) return;
+        if (t.group_id) refreshGroups();
+        else refreshPeers();
+      }));
     })();
     // Local IPs can change (Wi-Fi, cable); refresh them now and then.
     const t = setInterval(async () => (me = await getSelf()), 15000);
@@ -122,6 +166,34 @@
     </header>
 
     <div class="list-head">
+      <span>Groups</span>
+      <button class="link" onclick={() => (groupDialog = "new")}>New group</button>
+    </div>
+    {#if groups.length}
+      <ul class="peers groups">
+        {#each groups as g (g.id)}
+          <li>
+            <button class="peer" class:sel={g.id === selectedGroupId && !showSettings} class:off={!g.joined}
+              onclick={() => selectGroup(g.id)}>
+              <div class="avatar group">{g.name.slice(0, 1).toUpperCase()}</div>
+              <div class="peer-text">
+                <div class="peer-name">
+                  {g.name}
+                  {#if call?.group_id === g.id && call.status === "active"}<span class="live" title="You're in this group's call">● in call</span>
+                  {:else if groupCalls.some((c) => c.group_id === g.id)}<span class="live" title="A call is going on">● call</span>{/if}
+                </div>
+                <div class="muted small">{g.joined ? `${g.members.length} people` : "You left"}</div>
+              </div>
+              {#if g.unread}<span class="unread" aria-label={`${g.unread} unread`}>{g.unread > 99 ? "99+" : g.unread}</span>{/if}
+            </button>
+          </li>
+        {/each}
+      </ul>
+    {:else}
+      <p class="muted small hint">Make a group to chat with several people at once.</p>
+    {/if}
+
+    <div class="list-head">
       <span>Computers <span class="muted">· {online} online</span></span>
       <button class="link" onclick={scanNow} disabled={scanning}>{scanning ? "Searching…" : "Search again"}</button>
     </div>
@@ -133,7 +205,7 @@
       {#each shown as p (p.id)}
         <li>
           <button class="peer" class:sel={p.id === selectedId && !showSettings} class:off={!p.online}
-            onclick={() => { selectedId = p.id; showSettings = false; }}>
+            onclick={() => selectPeer(p.id)}>
             <div class="avatar">{p.name.slice(0, 1).toUpperCase()}<span class="dot" class:on={p.online}></span></div>
             <div class="peer-text">
               <div class="peer-name">{p.name}</div>
@@ -150,7 +222,7 @@
         <div class="pulse"></div>
         <p><strong>Looking for other computers…</strong></p>
         <p class="muted small">
-          Start HeziBoop on another computer. Computers on this network show up by themselves.
+          Start HeziPeep on another computer. Computers on this network show up by themselves.
           For computers on other subnets, add their IP range in
           <button class="link inline" onclick={() => (showSettings = true)}>Settings</button>.
         </p>
@@ -160,26 +232,34 @@
 
   <main>
     {#if call && !incoming}
-      <CallBar {call} peerName={nameOf(call.peer_id)} />
+      <CallBar {call} peerName={callTitle(call)} {nameOf} />
     {/if}
     {#each shares as s (s.id)}
-      <ShareBar share={s} peerName={nameOf(s.peer_id)} onError={showToast} />
+      <ShareBar share={s} peerName={nameOf(s.peer_id)} groupName={groupName(s.group_id)} onError={showToast} />
     {/each}
     <div class="content">
       {#if showSettings}
         <SettingsPanel {me} onSaved={async () => (me = await getSelf())} />
+      {:else if selectedGroup}
+        <GroupChat group={selectedGroup} {peers} {me} {call} sharing={shares.some((s) => s.outgoing)} groupCall={groupCalls.find((c) => c.group_id === selectedGroup.id) ?? null}
+          onAddPeople={() => (groupDialog = selectedGroup)} onChange={refreshGroups} />
       {:else if selected}
         <Chat peer={selected} {me} inCall={call !== null} sharing={shares.some((s) => s.outgoing)} onChange={refreshPeers} />
       {:else}
         <div class="placeholder muted">
-          {peers.length ? "Pick a computer on the left to start chatting." : "Other computers running HeziBoop will appear on the left."}
+          {peers.length ? "Pick a computer on the left to start chatting." : "Other computers running HeziPeep will appear on the left."}
         </div>
       {/if}
     </div>
   </main>
 
+  {#if groupDialog}
+    <GroupDialog {peers} group={groupDialog === "new" ? null : groupDialog}
+      onClose={() => (groupDialog = null)}
+      onDone={async (g) => { groupDialog = null; await refreshGroups(); selectGroup(g.id); }} />
+  {/if}
   {#if incoming}
-    <IncomingCall peerName={nameOf(incoming.peer_id)} onError={showToast} />
+    <IncomingCall peerName={nameOf(incoming.peer_id)} groupName={groupName(incoming.group_id)} onError={showToast} />
   {/if}
   {#if toast}
     <div class="toast" role="status">{toast}</div>
@@ -274,6 +354,10 @@
   .filter { margin: 4px 14px 8px; }
 
   .peers { list-style: none; margin: 0; padding: 0 6px; overflow: auto; flex: 1; }
+  .peers.groups { flex: 0 1 auto; max-height: 40%; }
+  .avatar.group { border-radius: 10px; }
+  .live { color: var(--ok); font-size: 11px; font-weight: 600; margin-left: 4px; }
+  .hint { margin: 0; padding: 0 14px 6px; }
   .peer {
     width: 100%; display: flex; align-items: center; gap: 10px; padding: 8px; border: 0;
     border-radius: 8px; background: none; text-align: left;

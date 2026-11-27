@@ -78,7 +78,7 @@
   <label>
     <span>IP ranges on other subnets</span>
     <textarea rows="4" bind:value={form.ranges} placeholder={"10.0.2.0/24\n192.168.20.10-192.168.20.60"}></textarea>
-    <small class="muted">One per line. HeziBoop checks these addresses every 5 minutes. Ranges can be up to a /16 (65,536 addresses).</small>
+    <small class="muted">One per line. HeziPeep checks these addresses every 5 minutes. Ranges can be up to a /16 (65,536 addresses).</small>
   </label>
 
   <label>

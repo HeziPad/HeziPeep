@@ -1,9 +1,9 @@
-//! Discovery wire format: `HZB1` magic followed by a JSON message.
+//! Discovery wire format: `HZP1` magic followed by a JSON message.
 
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddrV4;
 
-pub const MAGIC: &[u8; 4] = b"HZB1";
+pub const MAGIC: &[u8; 4] = b"HZP1";
 pub const MAX_PACKET: usize = 2048;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -50,7 +50,7 @@ pub fn valid_id(id: &str) -> bool {
     id.len() == 16 && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-fn clean(s: &str, max: usize) -> String {
+pub fn clean(s: &str, max: usize) -> String {
     s.chars()
         .filter(|c| !c.is_control())
         .take(max)
@@ -117,7 +117,7 @@ mod tests {
     #[test]
     fn rejects_junk() {
         assert_eq!(decode(b"nope"), None);
-        assert_eq!(decode(b"HZB1{not json"), None);
+        assert_eq!(decode(b"HZP1{not json"), None);
         assert_eq!(decode(b"XXXX{\"t\":\"peers_req\",\"from\":\"a\"}"), None);
     }
 

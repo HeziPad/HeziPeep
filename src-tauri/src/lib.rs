@@ -4,6 +4,7 @@ mod chat;
 mod devices;
 mod discovery;
 mod files;
+mod group;
 mod identity;
 mod node;
 mod protocol;
@@ -21,7 +22,7 @@ use serde::Serialize;
 use settings::Settings;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use store::{Message, Store, Transfer};
+use store::{GroupMessage, Message, Store, Transfer};
 use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_opener::OpenerExt;
 
@@ -126,6 +127,58 @@ async fn mark_read(state: State<'_, AppState>, peer_id: String) -> CmdResult<()>
     state.node.store.mark_read(&peer_id).map_err(err)
 }
 
+/// (id, name) for each peer id, named as we currently know them.
+fn named(state: &AppState, ids: Vec<String>) -> Vec<(String, String)> {
+    let peers = state.node.peers();
+    ids.into_iter()
+        .map(|id| {
+            let name = peers.iter().find(|p| p.id == id).map(|p| p.name.clone()).unwrap_or_else(|| "Unknown".into());
+            (id, name)
+        })
+        .collect()
+}
+
+#[tauri::command]
+async fn get_groups(state: State<'_, AppState>) -> CmdResult<Vec<group::GroupView>> {
+    state.node.groups.list().map_err(err)
+}
+
+#[tauri::command]
+async fn create_group(state: State<'_, AppState>, name: String, members: Vec<String>) -> CmdResult<group::GroupView> {
+    let my_name = state.settings.lock().unwrap().display_name.clone();
+    state.node.groups.create(&name, &my_name, &named(&state, members)).map_err(err)
+}
+
+#[tauri::command]
+async fn add_group_members(state: State<'_, AppState>, group_id: String, members: Vec<String>) -> CmdResult<group::GroupView> {
+    state.node.groups.add_members(&group_id, &named(&state, members)).map_err(err)
+}
+
+#[tauri::command]
+async fn rename_group(state: State<'_, AppState>, group_id: String, name: String) -> CmdResult<group::GroupView> {
+    state.node.groups.rename(&group_id, &name).map_err(err)
+}
+
+#[tauri::command]
+async fn leave_group(state: State<'_, AppState>, group_id: String) -> CmdResult<group::GroupView> {
+    state.node.groups.leave(&group_id).map_err(err)
+}
+
+#[tauri::command]
+async fn get_group_messages(state: State<'_, AppState>, group_id: String, before_ts: Option<i64>) -> CmdResult<Vec<GroupMessage>> {
+    state.node.store.group_messages(&group_id, before_ts, 100).map_err(err)
+}
+
+#[tauri::command]
+async fn send_group_message(state: State<'_, AppState>, group_id: String, text: String) -> CmdResult<GroupMessage> {
+    state.node.groups.send(&group_id, &text).map_err(err)
+}
+
+#[tauri::command]
+async fn mark_group_read(state: State<'_, AppState>, group_id: String) -> CmdResult<()> {
+    state.node.store.mark_group_read(&group_id).map_err(err)
+}
+
 #[tauri::command]
 async fn set_verified(state: State<'_, AppState>, peer_id: String, verified: bool) -> CmdResult<()> {
     state.node.store.set_verified(&peer_id, verified).map_err(err)
@@ -135,6 +188,17 @@ async fn set_verified(state: State<'_, AppState>, peer_id: String, verified: boo
 async fn send_files(state: State<'_, AppState>, peer_id: String, paths: Vec<String>) -> CmdResult<Vec<Transfer>> {
     let paths: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
     state.node.files.send_paths(&peer_id, &paths).map_err(err)
+}
+
+#[tauri::command]
+async fn send_group_files(state: State<'_, AppState>, group_id: String, paths: Vec<String>) -> CmdResult<Vec<Transfer>> {
+    let paths: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
+    state.node.files.send_to_group(&group_id, &paths).map_err(err)
+}
+
+#[tauri::command]
+async fn get_group_transfers(state: State<'_, AppState>, group_id: String) -> CmdResult<Vec<Transfer>> {
+    state.node.store.group_transfers(&group_id).map_err(err)
 }
 
 #[tauri::command]
@@ -194,6 +258,16 @@ async fn set_muted(state: State<'_, AppState>, muted: bool) -> CmdResult<()> {
 }
 
 #[tauri::command]
+async fn join_group_call(state: State<'_, AppState>, group_id: String) -> CmdResult<voice::CallView> {
+    state.node.voice.join_group(&group_id).await.map_err(err)
+}
+
+#[tauri::command]
+async fn get_group_calls(state: State<'_, AppState>) -> CmdResult<Vec<voice::GroupCallView>> {
+    Ok(state.node.voice.group_calls())
+}
+
+#[tauri::command]
 async fn get_call(state: State<'_, AppState>) -> CmdResult<Option<voice::CallView>> {
     Ok(state.node.voice.current())
 }
@@ -210,6 +284,11 @@ fn viewer_label(share_id: &str) -> String {
 #[tauri::command]
 async fn start_share(state: State<'_, AppState>, peer_id: String) -> CmdResult<screen::ShareView> {
     state.node.screen.start_share(&peer_id).await.map_err(err)
+}
+
+#[tauri::command]
+async fn start_group_share(state: State<'_, AppState>, group_id: String) -> CmdResult<screen::ShareView> {
+    state.node.screen.start_group_share(&group_id).await.map_err(err)
 }
 
 #[tauri::command]
@@ -232,10 +311,16 @@ async fn watch_share(app: AppHandle, state: State<'_, AppState>, id: String) -> 
         let _ = w.set_focus();
         return Ok(());
     }
-    let peer = state.node.screen.list().into_iter().find(|s| s.id == id).map(|s| s.peer_id).unwrap_or_default();
+    let share = state.node.screen.list().into_iter().find(|s| s.id == id);
+    let peer = share.as_ref().map(|s| s.peer_id.clone()).unwrap_or_default();
     let name = state.node.peers().into_iter().find(|p| p.id == peer).map(|p| p.name).unwrap_or_else(|| "Shared screen".into());
+    let group = share.and_then(|s| s.group_id).and_then(|g| state.node.store.group(&g).ok().flatten()).map(|g| g.name);
+    let title = match group {
+        Some(g) => format!("{name} presenting — {g}"),
+        None => format!("{name} — screen"),
+    };
     WebviewWindowBuilder::new(&app, &label, WebviewUrl::App(format!("viewer?id={id}").into()))
-        .title(format!("{name} — screen"))
+        .title(title)
         .inner_size(1280.0, 760.0)
         .min_inner_size(480.0, 300.0)
         .build()
@@ -257,15 +342,15 @@ fn startup_error(app: &tauri::App, e: &dyn std::fmt::Display) {
     use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
     log::error!("startup failed: {e}");
     app.dialog()
-        .message(format!("HeziBoop couldn't start:\n\n{e}"))
+        .message(format!("HeziPeep couldn't start:\n\n{e}"))
         .kind(MessageDialogKind::Error)
-        .title("HeziBoop")
+        .title("HeziPeep")
         .blocking_show();
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn,heziboop_lib=info")).init();
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn,hezipeep_lib=info")).init();
 
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
@@ -313,15 +398,28 @@ pub fn run() {
             stop_share,
             get_shares,
             watch_share,
-            screen_frame
+            screen_frame,
+            get_groups,
+            create_group,
+            add_group_members,
+            rename_group,
+            leave_group,
+            get_group_messages,
+            send_group_message,
+            mark_group_read,
+            send_group_files,
+            get_group_transfers,
+            join_group_call,
+            get_group_calls,
+            start_group_share
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
 
 fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
-    // HEZIBOOP_PROFILE=b runs a second, independent copy (own identity, settings and history).
-    let profile = std::env::var("HEZIBOOP_PROFILE")
+    // HEZIPEEP_PROFILE=b runs a second, independent copy (own identity, settings and history).
+    let profile = std::env::var("HEZIPEEP_PROFILE")
         .ok()
         .filter(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
     let mut dir = app.path().app_config_dir()?;
@@ -332,15 +430,16 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
 
     let identity = identity::Identity::load_or_create(&dir)?;
     let settings = Settings::load(&dir);
-    let store = Arc::new(Store::open(&dir.join("heziboop.db"))?);
+    let store = Arc::new(Store::open(&dir.join("hezipeep.db"))?);
     let default_downloads = app
         .path()
         .download_dir()
         .unwrap_or_else(|_| dir.clone())
         .join(match &profile {
-            Some(p) => format!("HeziBoop ({p})"),
-            None => "HeziBoop".into(),
+            Some(p) => format!("HeziPeep ({p})"),
+            None => "HeziPeep".into(),
         });
+    let (h6, h7, h8) = (app.handle().clone(), app.handle().clone(), app.handle().clone());
     let (h1, h2, h3, h4, h5) = (
         app.handle().clone(),
         app.handle().clone(),
@@ -361,6 +460,9 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         on_call: Box::new(move |c| {
             let _ = h4.emit("call", c);
         }),
+        on_group_calls: Box::new(move |g| {
+            let _ = h8.emit("group-calls", g);
+        }),
         on_share: Box::new(move |s| {
             let _ = h5.emit("screen", s);
             // Close the viewer window when the share ends.
@@ -369,6 +471,12 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
                     let _ = w.close();
                 }
             }
+        }),
+        on_group: Box::new(move |g| {
+            let _ = h6.emit("group", g);
+        }),
+        on_group_message: Box::new(move |m| {
+            let _ = h7.emit("group-message", m);
         }),
     };
     let node = tauri::async_runtime::block_on(Node::start(
@@ -392,8 +500,8 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     // Create the window last: its page calls commands that need the state above.
     WebviewWindowBuilder::new(app, "main", WebviewUrl::default())
         .title(match &app.state::<AppState>().profile {
-            Some(p) => format!("HeziBoop ({p})"),
-            None => "HeziBoop".into(),
+            Some(p) => format!("HeziPeep ({p})"),
+            None => "HeziPeep".into(),
         })
         .inner_size(1100.0, 720.0)
         .min_inner_size(640.0, 420.0)

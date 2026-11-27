@@ -1,7 +1,10 @@
 <script lang="ts">
   import { acceptTransfer, cancelTransfer, clock, openTransfer, size, type Transfer } from "$lib/api";
 
-  let { t, peerName, onError }: { t: Transfer; peerName: string; onError: (e: string) => void } = $props();
+  /** `statusText` and `onCancel` replace the defaults (used for a file sent to a whole group). */
+  let { t, peerName, onError, statusText, onCancel }: {
+    t: Transfer; peerName: string; onError: (e: string) => void; statusText?: string; onCancel?: () => Promise<void>;
+  } = $props();
 
   const pct = $derived(t.size ? Math.min(100, Math.floor((t.bytes / t.size) * 100)) : 100);
   const eta = $derived(t.rate > 0 ? Math.max(0, Math.round((t.size - t.bytes) / t.rate)) : null);
@@ -54,14 +57,14 @@
         <div style:width={`${pct}%`}></div>
       </div>
     {/if}
-    <div class="small status" class:err={t.status === "failed"}>{status}</div>
+    <div class="small status" class:err={t.status === "failed"}>{statusText ?? status}</div>
 
     <div class="actions">
       {#if !t.outgoing && t.status === "offered"}
         <button class="primary small-btn" onclick={() => run(() => acceptTransfer(t.peer_id, t.id))}>Accept</button>
         <button class="ghost small-btn" onclick={() => run(() => cancelTransfer(t.peer_id, t.id))}>Decline</button>
       {:else if ["pending", "offered", "transferring"].includes(t.status)}
-        <button class="ghost small-btn" onclick={() => run(() => cancelTransfer(t.peer_id, t.id))}>Cancel</button>
+        <button class="ghost small-btn" onclick={() => run(onCancel ?? (() => cancelTransfer(t.peer_id, t.id)))}>Cancel</button>
       {:else if t.status === "done" && !t.outgoing}
         <button class="primary small-btn" onclick={() => run(() => openTransfer(t.peer_id, t.id, false))}>Open</button>
         <button class="ghost small-btn" onclick={() => run(() => openTransfer(t.peer_id, t.id, true))}>Show in folder</button>

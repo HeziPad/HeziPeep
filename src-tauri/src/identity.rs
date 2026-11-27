@@ -101,7 +101,7 @@ mod tests {
 
     #[test]
     fn identity_persists() {
-        let dir = std::env::temp_dir().join(format!("heziboop-id-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("hezipeep-id-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let a = Identity::load_or_create(&dir).unwrap();
         let b = Identity::load_or_create(&dir).unwrap();

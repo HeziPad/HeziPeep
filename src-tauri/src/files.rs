@@ -46,11 +46,12 @@ struct Inner {
     store: Arc<Store>,
     transport: Transport,
     disc: Discovery,
+    me: String,
     on_transfer: OnTransfer,
     download_dir: Mutex<PathBuf>,
-    /// Transfers with a running stream → their cancel flag.
+    /// Transfers with a running stream (by `key`) → their cancel flag.
     active: Mutex<HashMap<String, Arc<AtomicBool>>>,
-    /// Offers being delivered right now (so the retry loop doesn't send duplicates).
+    /// Offers being delivered right now (by `key`), so the retry loop doesn't send duplicates.
     offering: Mutex<std::collections::HashSet<String>>,
 }
 
@@ -69,6 +70,11 @@ impl<E: Into<anyhow::Error>> From<E> for Stop {
     fn from(e: E) -> Self {
         Stop::Interrupted(e.into())
     }
+}
+
+/// A file sent to a group has the same id for every member, so running work is keyed by both.
+fn key(peer_id: &str, id: &str) -> String {
+    format!("{peer_id}/{id}")
 }
 
 fn new_id() -> Result<String> {
@@ -122,11 +128,12 @@ fn part_path(dir: &Path, name: &str, id: &str) -> PathBuf {
 }
 
 impl Files {
-    pub fn new(store: Arc<Store>, transport: Transport, disc: Discovery, download_dir: PathBuf, on_transfer: OnTransfer) -> Self {
+    pub fn new(store: Arc<Store>, transport: Transport, disc: Discovery, me: String, download_dir: PathBuf, on_transfer: OnTransfer) -> Self {
         Self(Arc::new(Inner {
             store,
             transport,
             disc,
+            me,
             on_transfer,
             download_dir: Mutex::new(download_dir),
             active: Mutex::default(),
@@ -150,7 +157,7 @@ impl Files {
                     }
                 }
                 for t in f.0.store.transfers_with_status(false, "transferring").unwrap_or_default() {
-                    if f.0.disc.is_online(&t.peer_id) && !f.is_active(&t.id) {
+                    if f.0.disc.is_online(&t.peer_id) && !f.is_active(&t.peer_id, &t.id) {
                         tokio::spawn(f.clone().download(t.peer_id, t.id));
                     }
                 }
@@ -169,12 +176,13 @@ impl Files {
         }
     }
 
-    fn is_active(&self, id: &str) -> bool {
-        self.0.active.lock().unwrap().contains_key(id)
+    fn is_active(&self, peer_id: &str, id: &str) -> bool {
+        self.0.active.lock().unwrap().contains_key(&key(peer_id, id))
     }
 
     /// Register a running stream. With `replace`, an older stream for the same transfer is stopped.
-    fn activate(&self, id: &str, replace: bool) -> Option<Arc<AtomicBool>> {
+    fn activate(&self, peer_id: &str, id: &str, replace: bool) -> Option<Arc<AtomicBool>> {
+        let id = &key(peer_id, id);
         let mut a = self.0.active.lock().unwrap();
         if let Some(old) = a.get(id) {
             if !replace {
@@ -187,15 +195,16 @@ impl Files {
         Some(flag)
     }
 
-    fn deactivate(&self, id: &str, flag: &Arc<AtomicBool>) {
+    fn deactivate(&self, peer_id: &str, id: &str, flag: &Arc<AtomicBool>) {
+        let id = &key(peer_id, id);
         let mut a = self.0.active.lock().unwrap();
         if a.get(id).is_some_and(|f| Arc::ptr_eq(f, flag)) {
             a.remove(id);
         }
     }
 
-    fn cancel_active(&self, id: &str) {
-        if let Some(f) = self.0.active.lock().unwrap().get(id) {
+    fn cancel_active(&self, peer_id: &str, id: &str) {
+        if let Some(f) = self.0.active.lock().unwrap().get(&key(peer_id, id)) {
             f.store(true, Ordering::SeqCst);
         }
     }
@@ -203,40 +212,67 @@ impl Files {
     // ---- sending ----
 
     pub fn send_paths(&self, peer_id: &str, paths: &[PathBuf]) -> Result<Vec<Transfer>> {
-        let mut out = Vec::new();
+        self.send_to(&[peer_id.to_string()], "", paths)
+    }
+
+    /// Offer files to every member of a group. Each member downloads on its own.
+    pub fn send_to_group(&self, group_id: &str, paths: &[PathBuf]) -> Result<Vec<Transfer>> {
+        let g = self.0.store.group(group_id)?.ok_or_else(|| anyhow!("There's no such group."))?;
+        if !crate::group::is_joined(&g, &self.0.me) {
+            bail!("You're no longer in this group.");
+        }
+        let peers: Vec<String> = g.members.iter().filter(|m| m.joined && m.id != self.0.me).map(|m| m.id.clone()).collect();
+        if peers.is_empty() {
+            bail!("There's nobody else in this group.");
+        }
+        self.send_to(&peers, group_id, paths)
+    }
+
+    fn send_to(&self, peers: &[String], group_id: &str, paths: &[PathBuf]) -> Result<Vec<Transfer>> {
+        // Check every file first so a bad one doesn't leave half the batch sent.
+        let mut files = Vec::new();
         for p in paths {
             let meta = std::fs::metadata(p).map_err(|e| anyhow!("Can't read “{}”: {e}", p.display()))?;
             if meta.is_dir() {
                 bail!("“{}” is a folder. Only files can be sent for now.", p.display());
             }
             let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "file".into());
-            let t = Transfer {
-                id: new_id()?,
-                peer_id: peer_id.to_string(),
-                outgoing: true,
-                name,
-                size: meta.len(),
-                bytes: 0,
-                status: "pending".into(),
-                ts: now_ms(),
-                path: p.to_string_lossy().to_string(),
-                error: None,
-                rate: 0,
-            };
-            self.0.store.insert_transfer(&t)?;
-            (self.0.on_transfer)(&t);
-            tokio::spawn(self.clone().offer(t.peer_id.clone(), t.id.clone()));
-            out.push(t);
+            files.push((p, name, meta.len()));
+        }
+        let mut out = Vec::new();
+        for (p, name, size) in files {
+            let (id, ts) = (new_id()?, now_ms());
+            for peer_id in peers {
+                let t = Transfer {
+                    id: id.clone(),
+                    peer_id: peer_id.clone(),
+                    outgoing: true,
+                    name: name.clone(),
+                    size,
+                    bytes: 0,
+                    status: "pending".into(),
+                    ts,
+                    path: p.to_string_lossy().to_string(),
+                    error: None,
+                    rate: 0,
+                    group_id: group_id.to_string(),
+                };
+                self.0.store.insert_transfer(&t)?;
+                (self.0.on_transfer)(&t);
+                tokio::spawn(self.clone().offer(t.peer_id.clone(), t.id.clone()));
+                out.push(t);
+            }
         }
         Ok(out)
     }
 
     async fn offer(self, peer_id: String, id: String) {
-        if !self.0.offering.lock().unwrap().insert(id.clone()) {
+        let k = key(&peer_id, &id);
+        if !self.0.offering.lock().unwrap().insert(k.clone()) {
             return; // already being offered
         }
         self.offer_once(&peer_id, &id).await;
-        self.0.offering.lock().unwrap().remove(&id);
+        self.0.offering.lock().unwrap().remove(&k);
     }
 
     async fn offer_once(&self, peer_id: &str, id: &str) {
@@ -245,12 +281,15 @@ impl Files {
         if t.status != "pending" {
             return;
         }
-        let req = Request::FileOffer { id: id.clone(), name: t.name.clone(), size: t.size };
+        let group_id = (!t.group_id.is_empty()).then(|| t.group_id.clone());
+        let req = Request::FileOffer { id: id.clone(), name: t.name.clone(), size: t.size, group_id };
         match self.0.transport.request(&peer_id, &req).await {
             Ok(Response::Ok) => {
                 let _ = self.0.store.transition(&peer_id, &id, &["pending"], "offered", None);
                 self.emit(&peer_id, &id, 0);
             }
+            // The group hasn't reached them yet: stay queued and offer again later.
+            Ok(Response::Error { message }) if message == "unknown group" => log::debug!("{peer_id} doesn't know group {} yet", t.group_id),
             Ok(Response::Error { message }) => {
                 let _ = self.0.store.transition(&peer_id, &id, &["pending"], "failed", Some(&message));
                 self.emit(&peer_id, &id, 0);
@@ -282,9 +321,9 @@ impl Files {
                 return Ok(());
             }
         };
-        let flag = self.activate(&t.id, true).expect("replace always succeeds");
+        let flag = self.activate(&from, &t.id, true).expect("replace always succeeds");
         let r = self.send_file(&t, h.offset, &flag, &mut send, &mut recv).await;
-        self.deactivate(&t.id, &flag);
+        self.deactivate(&from, &t.id, &flag);
         match r {
             Ok(()) => {
                 self.0.store.set_transfer_bytes(&from, &t.id, t.size)?;
@@ -354,10 +393,22 @@ impl Files {
 
     // ---- receiving ----
 
-    pub fn receive_offer(&self, from: &str, id: String, name: String, size: u64) -> Response {
+    pub fn receive_offer(&self, from: &str, id: String, name: String, size: u64, group_id: Option<String>) -> Response {
         if id.is_empty() || id.len() > 64 || !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
             return Response::Error { message: "invalid transfer id".into() };
         }
+        let group_id = match group_id {
+            None => String::new(),
+            Some(gid) => match self.0.store.group(&gid) {
+                Ok(Some(g)) if crate::group::is_joined(&g, from) && crate::group::is_joined(&g, &self.0.me) => gid,
+                // We haven't heard of the group (or them in it) yet: the offer comes again later.
+                Ok(_) => return Response::Error { message: "unknown group".into() },
+                Err(e) => {
+                    log::warn!("can't read group: {e:#}");
+                    return Response::Error { message: "storage error".into() };
+                }
+            },
+        };
         let t = Transfer {
             id,
             peer_id: from.to_string(),
@@ -370,6 +421,7 @@ impl Files {
             path: String::new(),
             error: None,
             rate: 0,
+            group_id,
         };
         match self.0.store.insert_transfer(&t) {
             Ok(true) => {
@@ -400,9 +452,9 @@ impl Files {
     }
 
     async fn download(self, peer_id: String, id: String) {
-        let Some(flag) = self.activate(&id, false) else { return };
+        let Some(flag) = self.activate(&peer_id, &id, false) else { return };
         let r = self.download_inner(&peer_id, &id, &flag).await;
-        self.deactivate(&id, &flag);
+        self.deactivate(&peer_id, &id, &flag);
         let store = &self.0.store;
         match r {
             Ok(()) => {}
@@ -536,7 +588,7 @@ impl Files {
         if !self.0.store.transition(peer_id, id, &["pending", "offered", "transferring"], to, None)? {
             return Ok(()); // already finished
         }
-        self.cancel_active(id);
+        self.cancel_active(peer_id, id);
         self.remove_part(peer_id, id);
         self.emit(peer_id, id, 0);
         if t.status != "pending" {
@@ -552,7 +604,7 @@ impl Files {
     pub fn receive_cancel(&self, from: &str, id: &str, declined: bool) -> Response {
         let to = if declined { "declined" } else { "canceled" };
         if let Ok(true) = self.0.store.transition(from, id, &["pending", "offered", "transferring"], to, None) {
-            self.cancel_active(id);
+            self.cancel_active(from, id);
             self.remove_part(from, id);
             self.emit(from, id, 0);
         }
@@ -619,7 +671,7 @@ mod tests {
 
     #[test]
     fn unique_paths() {
-        let dir = std::env::temp_dir().join(format!("heziboop-uniq-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("hezipeep-uniq-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         assert_eq!(unique_path(&dir, "a.txt"), dir.join("a.txt"));

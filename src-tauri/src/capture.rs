@@ -132,7 +132,7 @@ mod linux {
         let (tx, frames) = watch::channel(None);
         let (closed_tx, closed) = watch::channel(false);
         let (quit, quit_rx) = pw::channel::channel::<()>();
-        std::thread::Builder::new().name("heziboop-pipewire".into()).spawn(move || {
+        std::thread::Builder::new().name("hezipeep-pipewire".into()).spawn(move || {
             if let Err(e) = run(node, fd, tx, quit_rx) {
                 log::warn!("screen capture stopped: {e}");
             }
@@ -159,7 +159,7 @@ mod linux {
 
         let stream = pw::stream::StreamRc::new(
             core,
-            "heziboop-screen",
+            "hezipeep-screen",
             properties! {
                 *pw::keys::MEDIA_TYPE => "Video",
                 *pw::keys::MEDIA_CATEGORY => "Capture",
@@ -368,7 +368,7 @@ mod windows_impl {
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<Result<()>>();
         let shared = Shared { tx, closed: closed_tx.clone(), thread: thread.clone(), stop: stop.clone() };
         // The picked item can't move between threads, so pick and capture on one thread.
-        std::thread::Builder::new().name("heziboop-capture".into()).spawn(move || {
+        std::thread::Builder::new().name("hezipeep-capture".into()).spawn(move || {
             let item = match GraphicsCapturePicker::pick_item() {
                 Ok(Some(item)) => item,
                 Ok(None) | Err(PickError::Canceled) => {

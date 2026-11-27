@@ -2,7 +2,8 @@
   import { onMount } from "svelte";
   import { acceptCall, declineCall } from "$lib/api";
 
-  let { peerName, onError }: { peerName: string; onError: (e: string) => void } = $props();
+  /** `groupName` set: someone started a call in that group. */
+  let { peerName, groupName = null, onError }: { peerName: string; groupName?: string | null; onError: (e: string) => void } = $props();
   let busy = $state(false);
 
   async function run(f: () => Promise<void>) {
@@ -51,12 +52,18 @@
 
 <div class="backdrop">
   <div class="dialog" role="alertdialog" aria-labelledby="incoming-title">
-    <div class="avatar big">{peerName.slice(0, 1).toUpperCase()}</div>
-    <h2 id="incoming-title">{peerName}</h2>
-    <p class="muted">is calling you</p>
+    {#if groupName}
+      <div class="avatar big group">{groupName.slice(0, 1).toUpperCase()}</div>
+      <h2 id="incoming-title">{groupName}</h2>
+      <p class="muted">{peerName} started a group call</p>
+    {:else}
+      <div class="avatar big">{peerName.slice(0, 1).toUpperCase()}</div>
+      <h2 id="incoming-title">{peerName}</h2>
+      <p class="muted">is calling you</p>
+    {/if}
     <div class="buttons">
-      <button class="decline" disabled={busy} onclick={() => run(declineCall)}>Decline</button>
-      <button class="accept" disabled={busy} onclick={() => run(acceptCall)}>Answer</button>
+      <button class="decline" disabled={busy} onclick={() => run(declineCall)}>{groupName ? "Not now" : "Decline"}</button>
+      <button class="accept" disabled={busy} onclick={() => run(acceptCall)}>{groupName ? "Join" : "Answer"}</button>
     </div>
   </div>
 </div>
@@ -72,6 +79,7 @@
     display: flex; flex-direction: column; align-items: center;
   }
   .avatar.big { width: 64px; height: 64px; font-size: 26px; margin-bottom: 12px; }
+  .avatar.group { border-radius: 18px; }
   h2 { margin: 0; }
   p { margin: 4px 0 20px; }
   .buttons { display: flex; gap: 12px; width: 100%; }

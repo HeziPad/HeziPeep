@@ -1,18 +1,28 @@
-//! 1:1 screen sharing.
+//! Screen sharing, with one person or a whole group.
 //!
-//! The sharer captures its screen and offers it (RPC `ScreenOffer`). The viewer opens a
-//! `KIND_SCREEN` stream with `{id}`; the sharer then sends H.264 frames as
-//! `[len u32][flags u8][width u16][height u16][data]`. The sharer encodes a new frame
-//! only after the previous one was written, so a slow link lowers the frame rate
-//! instead of adding delay. The viewer can send byte `1` to ask for a keyframe.
+//! The sharer captures its screen and offers it (RPC `ScreenOffer`): to one peer, or to
+//! every online member of a group (and to members who come online later). A viewer opens
+//! a `KIND_SCREEN` stream with `{id}`; the sharer then sends H.264 frames as
+//! `[len u32][flags u8][width u16][height u16][data]`. The viewer can send byte `1` to ask
+//! for a keyframe.
+//!
+//! Each share is encoded once, however many people watch. The encoder waits (briefly)
+//! until every viewer has sent the previous frame, so a slow link lowers the frame rate
+//! instead of adding delay; a viewer that falls further behind skips to the next keyframe.
+//!
+//! In a group, one person presents at a time: an offer from another member stops our own
+//! share in that group.
 
 use crate::capture::{Capture, RawFrame, ScreenSource};
+use crate::discovery::Discovery;
+use crate::group::is_joined;
+use crate::store::Store;
 use crate::transport::{Request, Response, Transport, KIND_SCREEN};
 use crate::video::{VideoDecoder, VideoEncoder, FPS};
 use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncReadExt;
@@ -22,7 +32,8 @@ const MAX_FRAME_BYTES: usize = 16 << 20;
 const MAX_HEADER: usize = 1024;
 const KEYFRAME_REQUEST: u8 = 1;
 const FLAG_KEY: u8 = 1;
-/// How often a viewer checks that a share it was offered still exists.
+/// How often a viewer checks that a share it was offered still exists (and a group
+/// sharer offers its share to members who came online).
 const PING_EVERY: Duration = Duration::from_secs(4);
 /// Unanswered checks before the share is considered gone (the sharer crashed or left).
 const MAX_MISSED_PINGS: u32 = 2;
@@ -30,6 +41,12 @@ const MAX_MISSED_PINGS: u32 = 2;
 const DECODE_QUEUE: usize = 4;
 /// A viewer that sends no header within this time is dropped.
 const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
+/// The encoder waits at most this long for slow viewers before encoding the next frame.
+const MAX_WAIT_FOR_VIEWERS: Duration = Duration::from_millis(250);
+/// Keyframes asked for by viewers are made at most this often (they are large).
+const MIN_KEY_GAP: Duration = Duration::from_secs(1);
+/// Two members who start presenting within this time: the larger share id stays.
+const TAKEOVER_GRACE: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -46,7 +63,9 @@ pub enum Status {
 #[derive(Clone, Debug, Serialize)]
 pub struct ShareView {
     pub id: String,
+    /// Incoming: who is sharing. Outgoing 1:1: who we share with. Outgoing group: empty.
     pub peer_id: String,
+    pub group_id: Option<String>,
     pub outgoing: bool,
     pub status: Status,
     pub reason: Option<String>,
@@ -61,17 +80,42 @@ struct Header {
     id: String,
 }
 
+/// One encoded frame, shared by every viewer.
+struct EncodedFrame {
+    seq: u64,
+    key: bool,
+    head: [u8; 9],
+    data: Vec<u8>,
+}
+
+/// State shared between a share's encoder and its viewers.
+struct Shared {
+    encoded: watch::Sender<Option<Arc<EncodedFrame>>>,
+    want_key: AtomicBool,
+    /// Viewers in the middle of sending a frame.
+    in_flight: AtomicUsize,
+    viewers: AtomicUsize,
+    /// Frames encoded so far.
+    frames: AtomicU64,
+}
+
 struct Outgoing {
     id: String,
+    /// 1:1: the one viewer. Group: empty.
     peer_id: String,
-    frames: watch::Receiver<Option<Arc<RawFrame>>>,
+    group_id: Option<String>,
+    started: Instant,
+    /// Members the share was offered to.
+    offered: HashSet<String>,
     stop: watch::Sender<bool>,
-    viewers: Arc<std::sync::atomic::AtomicUsize>,
+    shared: Arc<Shared>,
+    _encoder: AbortOnDrop,
     _capture: Capture,
 }
 
 struct Incoming {
     peer_id: String,
+    group_id: Option<String>,
     missed_pings: u32,
     watching: Option<tokio::task::AbortHandle>,
     latest: Arc<Mutex<Option<Arc<Vec<u8>>>>>,
@@ -79,6 +123,9 @@ struct Incoming {
 
 struct Inner {
     transport: Transport,
+    store: Arc<Store>,
+    disc: Discovery,
+    me: String,
     source: Arc<dyn ScreenSource>,
     on_share: OnShare,
     outgoing: Mutex<Option<Outgoing>>,
@@ -100,10 +147,85 @@ fn valid_id(id: &str) -> bool {
     id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// Counts a viewer as sending until dropped (also on errors).
+struct InFlight<'a>(&'a AtomicUsize);
+
+impl<'a> InFlight<'a> {
+    fn new(n: &'a AtomicUsize) -> Self {
+        n.fetch_add(1, Ordering::SeqCst);
+        Self(n)
+    }
+}
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Encode the newest captured frame whenever someone is watching.
+async fn encode_loop(shared: Arc<Shared>, mut frames: watch::Receiver<Option<Arc<RawFrame>>>, mut stop: watch::Receiver<bool>) {
+    let mut encoder: Option<VideoEncoder> = None;
+    let frame_time = Duration::from_secs_f32(1.0 / FPS);
+    let mut last = Instant::now() - frame_time;
+    let mut last_key: Option<Instant> = None;
+    let mut seq = 0u64;
+    frames.mark_changed(); // the current picture counts as new
+    loop {
+        tokio::select! {
+            r = frames.changed() => if r.is_err() { break },
+            _ = stop.changed() => break,
+        }
+        if shared.viewers.load(Ordering::SeqCst) == 0 {
+            shared.want_key.store(true, Ordering::SeqCst);
+            continue;
+        }
+        let wait = frame_time.saturating_sub(last.elapsed());
+        if !wait.is_zero() {
+            tokio::time::sleep(wait).await;
+        }
+        // Let viewers finish the previous frame: a slow link lowers the frame rate.
+        let deadline = Instant::now() + MAX_WAIT_FOR_VIEWERS;
+        while shared.in_flight.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        let Some(frame) = frames.borrow_and_update().clone() else { continue };
+        let key = shared.want_key.load(Ordering::SeqCst) && last_key.is_none_or(|t| t.elapsed() >= MIN_KEY_GAP);
+        if key {
+            shared.want_key.store(false, Ordering::SeqCst);
+        }
+        let e = match tokio::task::block_in_place(|| VideoEncoder::encode(&mut encoder, &frame, key)) {
+            Ok(Some(e)) => e,
+            Ok(None) => continue,
+            Err(e) => {
+                log::warn!("screen encoding failed: {e:#}");
+                encoder = None; // start over with a fresh encoder
+                shared.want_key.store(true, Ordering::SeqCst);
+                continue;
+            }
+        };
+        last = Instant::now();
+        if e.keyframe {
+            last_key = Some(last);
+        }
+        seq += 1;
+        shared.frames.fetch_add(1, Ordering::Relaxed);
+        let mut head = [0u8; 9];
+        head[0..4].copy_from_slice(&(e.data.len() as u32).to_be_bytes());
+        head[4] = if e.keyframe { FLAG_KEY } else { 0 };
+        head[5..7].copy_from_slice(&(e.width as u16).to_be_bytes());
+        head[7..9].copy_from_slice(&(e.height as u16).to_be_bytes());
+        shared.encoded.send_replace(Some(Arc::new(EncodedFrame { seq, key: e.keyframe, head, data: e.data })));
+    }
+}
+
 impl Screen {
-    pub fn new(transport: Transport, source: Arc<dyn ScreenSource>, on_share: OnShare) -> Self {
+    pub fn new(transport: Transport, store: Arc<Store>, disc: Discovery, me: String, source: Arc<dyn ScreenSource>, on_share: OnShare) -> Self {
         Self(Arc::new(Inner {
             transport,
+            store,
+            disc,
+            me,
             source,
             on_share,
             outgoing: Mutex::new(None),
@@ -112,12 +234,14 @@ impl Screen {
         }))
     }
 
-    /// Start the loop that drops offered shares whose sharer is gone without saying so.
+    /// Start the loop that drops offered shares whose sharer is gone without saying so,
+    /// and offers a group share to members who came online.
     pub fn start(&self) {
         let s = self.clone();
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(PING_EVERY).await;
+                s.offer_to_group();
                 let list: Vec<(String, String)> =
                     s.0.incoming.lock().unwrap().iter().map(|(id, i)| (id.clone(), i.peer_id.clone())).collect();
                 for (id, peer) in list {
@@ -166,6 +290,7 @@ impl Screen {
             self.emit(ShareView {
                 id: id.to_string(),
                 peer_id: peer.to_string(),
+                group_id: i.group_id,
                 outgoing: false,
                 status: Status::Ended,
                 reason: Some(reason.to_string()),
@@ -174,16 +299,36 @@ impl Screen {
         }
     }
 
+    /// Whether both `peer` and I are in this group.
+    fn both_in_group(&self, group_id: &str, peer: &str) -> bool {
+        matches!(self.0.store.group(group_id), Ok(Some(g)) if is_joined(&g, peer) && is_joined(&g, &self.0.me))
+    }
+
+    /// May `from` watch our current share with this id?
+    fn may_watch(&self, id: &str, from: &str) -> bool {
+        let target = self.0.outgoing.lock().unwrap().as_ref().filter(|o| o.id == id).map(|o| (o.peer_id.clone(), o.group_id.clone()));
+        match target {
+            Some((_, Some(g))) => self.both_in_group(&g, from),
+            Some((peer, None)) => peer == from,
+            None => false,
+        }
+    }
+
     /// Sharer side of `ScreenPing`.
     pub fn on_ping(&self, from: &str, id: &str) -> Response {
-        let ok = self.0.outgoing.lock().unwrap().as_ref().is_some_and(|o| o.id == id && o.peer_id == from);
-        if ok { Response::Ok } else { Response::Error { message: "not sharing".into() } }
+        if self.may_watch(id, from) { Response::Ok } else { Response::Error { message: "not sharing".into() } }
     }
 
     /// Test hook: forget the share without telling the viewer, as if this app had crashed.
     #[cfg(test)]
     pub fn forget_share_silently(&self) {
         self.0.outgoing.lock().unwrap().take();
+    }
+
+    /// Test hook: frames encoded for the current share (however many watch it).
+    #[cfg(test)]
+    pub fn frames_encoded(&self) -> u64 {
+        self.0.outgoing.lock().unwrap().as_ref().map_or(0, |o| o.shared.frames.load(Ordering::Relaxed))
     }
 
     fn emit(&self, v: ShareView) {
@@ -194,10 +339,11 @@ impl Screen {
         self.0.outgoing.lock().unwrap().as_ref().map(|o| ShareView {
             id: o.id.clone(),
             peer_id: o.peer_id.clone(),
+            group_id: o.group_id.clone(),
             outgoing: true,
             status: Status::Sharing,
             reason: None,
-            viewers: o.viewers.load(Ordering::SeqCst),
+            viewers: o.shared.viewers.load(Ordering::SeqCst),
         })
     }
 
@@ -205,6 +351,7 @@ impl Screen {
         self.0.incoming.lock().unwrap().get(id).map(|i| ShareView {
             id: id.to_string(),
             peer_id: i.peer_id.clone(),
+            group_id: i.group_id.clone(),
             outgoing: false,
             status: if i.watching.is_some() { Status::Watching } else { Status::Offered },
             reason: None,
@@ -224,6 +371,19 @@ impl Screen {
 
     /// Ask the system which screen or window to share, then offer it to the peer.
     pub async fn start_share(&self, peer_id: &str) -> Result<ShareView> {
+        self.start_sharing(peer_id, None).await
+    }
+
+    /// Ask the system which screen or window to share, then offer it to the whole group.
+    pub async fn start_group_share(&self, group_id: &str) -> Result<ShareView> {
+        match self.0.store.group(group_id)? {
+            Some(g) if is_joined(&g, &self.0.me) => {}
+            _ => bail!("You're not in this group."),
+        }
+        self.start_sharing("", Some(group_id.to_string())).await
+    }
+
+    async fn start_sharing(&self, peer_id: &str, group_id: Option<String>) -> Result<ShareView> {
         if self.0.outgoing.lock().unwrap().is_some() {
             bail!("You're already sharing your screen.");
         }
@@ -236,6 +396,14 @@ impl Screen {
         let id = new_id()?;
         let (stop, _) = watch::channel(false);
         let mut closed = capture.closed.clone();
+        let shared = Arc::new(Shared {
+            encoded: watch::channel(None).0,
+            want_key: AtomicBool::new(true),
+            in_flight: AtomicUsize::new(0),
+            viewers: AtomicUsize::new(0),
+            frames: AtomicU64::new(0),
+        });
+        let encoder = tokio::spawn(encode_loop(shared.clone(), capture.frames.clone(), stop.subscribe()));
         {
             let mut out = self.0.outgoing.lock().unwrap();
             if out.is_some() {
@@ -244,9 +412,12 @@ impl Screen {
             *out = Some(Outgoing {
                 id: id.clone(),
                 peer_id: peer_id.to_string(),
-                frames: capture.frames.clone(),
+                group_id: group_id.clone(),
+                started: Instant::now(),
+                offered: HashSet::new(),
                 stop,
-                viewers: Arc::default(),
+                shared,
+                _encoder: AbortOnDrop(encoder),
                 _capture: capture,
             });
         }
@@ -265,8 +436,17 @@ impl Screen {
             s.stop_share_id(&id2, "Sharing stopped.");
         });
 
-        match self.0.transport.request(peer_id, &Request::ScreenOffer { id: id.clone() }).await {
-            Ok(Response::Ok) => Ok(view),
+        if group_id.is_some() {
+            self.offer_to_group();
+            return Ok(view);
+        }
+        match self.0.transport.request(peer_id, &Request::ScreenOffer { id: id.clone(), group_id: None }).await {
+            Ok(Response::Ok) => {
+                if let Some(o) = self.0.outgoing.lock().unwrap().as_mut().filter(|o| o.id == id) {
+                    o.offered.insert(peer_id.to_string());
+                }
+                Ok(view)
+            }
             Ok(Response::Error { message }) => {
                 self.stop_share_id(&id, &format!("They couldn't watch: {message}"));
                 bail!("They couldn't watch: {message}")
@@ -276,6 +456,45 @@ impl Screen {
                 self.stop_share_id(&id, "Couldn't reach them.");
                 bail!("Couldn't reach them.")
             }
+        }
+    }
+
+    /// Offer our group share to online members who haven't had it yet.
+    fn offer_to_group(&self) {
+        let (id, gid, offered) = match self.0.outgoing.lock().unwrap().as_ref() {
+            Some(o) => match &o.group_id {
+                Some(g) => (o.id.clone(), g.clone(), o.offered.clone()),
+                None => return,
+            },
+            None => return,
+        };
+        let members: Vec<String> = match self.0.store.group(&gid) {
+            Ok(Some(g)) if is_joined(&g, &self.0.me) => g
+                .members
+                .iter()
+                .filter(|m| m.joined && m.id != self.0.me && !offered.contains(&m.id))
+                .filter(|m| self.0.disc.is_online(&m.id) || self.0.transport.is_connected(&m.id))
+                .map(|m| m.id.clone())
+                .collect(),
+            _ => return,
+        };
+        for p in members {
+            // Mark first so the next round doesn't send it twice; undone if it fails.
+            match self.0.outgoing.lock().unwrap().as_mut().filter(|o| o.id == id) {
+                Some(o) => o.offered.insert(p.clone()),
+                None => return,
+            };
+            let s = self.clone();
+            let req = Request::ScreenOffer { id: id.clone(), group_id: Some(gid.clone()) };
+            let id = id.clone();
+            tokio::spawn(async move {
+                let ok = matches!(s.0.transport.request(&p, &req).await, Ok(Response::Ok));
+                if !ok {
+                    if let Some(o) = s.0.outgoing.lock().unwrap().as_mut().filter(|o| o.id == id) {
+                        o.offered.remove(&p);
+                    }
+                }
+            });
         }
     }
 
@@ -296,15 +515,26 @@ impl Screen {
         self.emit(ShareView {
             id: out.id.clone(),
             peer_id: out.peer_id.clone(),
+            group_id: out.group_id.clone(),
             outgoing: true,
             status: Status::Ended,
             reason: Some(reason.to_string()),
             viewers: 0,
         });
+        let mut tell = out.offered.clone();
+        if !out.peer_id.is_empty() {
+            tell.insert(out.peer_id.clone());
+        }
         let t = self.0.transport.clone();
         tokio::spawn(async move {
-            let _ = t.request(&out.peer_id, &Request::ScreenStop { id: out.id.clone() }).await;
-            drop(out); // stops the capture
+            let id = out.id.clone();
+            drop(out); // stops the capture and the encoder
+            for p in tell {
+                let (t, id) = (t.clone(), id.clone());
+                tokio::spawn(async move {
+                    let _ = t.request(&p, &Request::ScreenStop { id }).await;
+                });
+            }
         });
     }
 
@@ -321,68 +551,64 @@ impl Screen {
         })
         .await
         .map_err(|_| anyhow!("viewer sent no header"))??;
-        let found = {
+        let found = if self.may_watch(&h.id, &from) {
             let o = self.0.outgoing.lock().unwrap();
-            o.as_ref()
-                .filter(|o| o.id == h.id && o.peer_id == from)
-                .map(|o| (o.frames.clone(), o.stop.subscribe(), o.viewers.clone()))
+            o.as_ref().filter(|o| o.id == h.id).map(|o| (o.shared.clone(), o.stop.subscribe()))
+        } else {
+            None
         };
-        let Some((mut frames, mut stop, viewers)) = found else {
+        let Some((shared, mut stop)) = found else {
             let _ = send.reset(1u32.into());
             return Ok(());
         };
-        viewers.fetch_add(1, Ordering::SeqCst);
+        let mut encoded = shared.encoded.subscribe();
+        shared.want_key.store(true, Ordering::SeqCst);
+        shared.viewers.fetch_add(1, Ordering::SeqCst);
         if let Some(v) = self.outgoing_view() {
             self.emit(v);
         }
 
         // Keyframe requests from the viewer; EOF means it left.
-        let want_key = Arc::new(AtomicBool::new(true));
         let (gone_tx, mut gone) = watch::channel(false);
-        let wk = want_key.clone();
+        let sh = shared.clone();
         tokio::spawn(async move {
             let mut b = [0u8; 1];
             while recv.read_exact(&mut b).await.is_ok() {
                 if b[0] == KEYFRAME_REQUEST {
-                    wk.store(true, Ordering::SeqCst);
+                    sh.want_key.store(true, Ordering::SeqCst);
                 }
             }
             let _ = gone_tx.send(true);
         });
 
-        let mut encoder: Option<VideoEncoder> = None;
-        let frame_time = Duration::from_secs_f32(1.0 / FPS);
-        let mut last = Instant::now() - frame_time;
-        frames.mark_changed(); // send the current picture right away
+        let mut last_seq = 0u64;
+        let mut need_key = true;
+        encoded.mark_changed();
         let result: Result<()> = async {
             loop {
                 tokio::select! {
-                    r = frames.changed() => r?,
+                    r = encoded.changed() => r?,
                     _ = stop.changed() => break,
                     _ = gone.changed() => break,
                 }
-                let wait = frame_time.saturating_sub(last.elapsed());
-                if !wait.is_zero() {
-                    tokio::time::sleep(wait).await;
+                let Some(f) = encoded.borrow_and_update().clone() else { continue };
+                // A missed frame breaks the ones after it: wait for a keyframe.
+                if (need_key || f.seq != last_seq + 1) && !f.key {
+                    need_key = true;
+                    shared.want_key.store(true, Ordering::SeqCst);
+                    continue;
                 }
-                let Some(frame) = frames.borrow_and_update().clone() else { continue };
-                let key = want_key.swap(false, Ordering::SeqCst);
-                let enc = tokio::task::block_in_place(|| VideoEncoder::encode(&mut encoder, &frame, key))?;
-                let Some(e) = enc else { continue };
-                last = Instant::now();
-                let mut head = Vec::with_capacity(9);
-                head.extend_from_slice(&(e.data.len() as u32).to_be_bytes());
-                head.push(if e.keyframe { FLAG_KEY } else { 0 });
-                head.extend_from_slice(&(e.width as u16).to_be_bytes());
-                head.extend_from_slice(&(e.height as u16).to_be_bytes());
-                send.write_all(&head).await?;
-                send.write_all(&e.data).await?;
+                need_key = false;
+                last_seq = f.seq;
+                let _sending = InFlight::new(&shared.in_flight);
+                send.write_all(&f.head).await?;
+                send.write_all(&f.data).await?;
             }
             Ok(())
         }
         .await;
         let _ = send.finish();
-        viewers.fetch_sub(1, Ordering::SeqCst);
+        shared.viewers.fetch_sub(1, Ordering::SeqCst);
         if let Some(v) = self.outgoing_view() {
             self.emit(v);
         }
@@ -394,12 +620,30 @@ impl Screen {
 
     // ---- watching ----
 
-    pub fn on_offer(&self, from: &str, id: String) -> Response {
+    pub fn on_offer(&self, from: &str, id: String, group_id: Option<String>) -> Response {
         if !valid_id(&id) {
             return Response::Error { message: "invalid share".into() };
         }
+        if let Some(g) = &group_id {
+            if !self.both_in_group(g, from) {
+                return Response::Error { message: "unknown group".into() };
+            }
+            // One presenter per group: they take over from us. If we both just started,
+            // the larger share id stays (both sides decide the same way).
+            let ours = self.0.outgoing.lock().unwrap().as_ref().and_then(|o| {
+                (o.group_id.as_ref() == Some(g) && o.id != id).then(|| (o.id.clone(), o.started.elapsed()))
+            });
+            if let Some((our_id, age)) = ours {
+                if age >= TAKEOVER_GRACE || our_id < id {
+                    self.stop_share_id(&our_id, "Someone else started presenting.");
+                } else {
+                    return Response::Error { message: "someone else is presenting".into() };
+                }
+            }
+        }
         self.0.incoming.lock().unwrap().entry(id.clone()).or_insert_with(|| Incoming {
             peer_id: from.to_string(),
+            group_id: group_id.clone(),
             missed_pings: 0,
             watching: None,
             latest: Arc::default(),
@@ -504,7 +748,7 @@ impl Screen {
         // decoding fails or the decoder falls behind.
         let (pkt_tx, pkt_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(DECODE_QUEUE);
         let key2 = key_tx.clone();
-        std::thread::Builder::new().name("heziboop-decoder".into()).spawn(move || {
+        std::thread::Builder::new().name("hezipeep-decoder".into()).spawn(move || {
             let mut dec = match VideoDecoder::new() {
                 Ok(d) => d,
                 Err(e) => return log::warn!("{e:#}"),

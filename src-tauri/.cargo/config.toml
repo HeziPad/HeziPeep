@@ -1,4 +1,4 @@
-# Link the C runtime statically on Windows, so HeziBoop.exe runs on PCs without the
+# Link the C runtime statically on Windows, so HeziPeep.exe runs on PCs without the
 # Visual C++ Redistributable (needed for the portable build).
 [target.x86_64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static"]

@@ -1,6 +1,6 @@
 name: Build
 
-# Tests and builds HeziBoop on Linux and Windows.
+# Tests and builds HeziPeep on Linux and Windows.
 # Every push produces downloadable installers (see the run's "Artifacts"); pushing a
 # tag like v0.2.0 also publishes them as a GitHub release.
 # Tag builds skip the tests: the same commit is tested by its push to master.
@@ -106,7 +106,7 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: HeziBoop-${{ matrix.name }}
+          name: HeziPeep-${{ matrix.name }}
           path: dist/*
           if-no-files-found: error
 

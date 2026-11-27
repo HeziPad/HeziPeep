@@ -1,4 +1,4 @@
-# HeziBoop
+# HeziPeep
 
 An offline messenger for local networks: find the other computers, chat, send files,
 make voice calls and share your screen — with no internet and no server.
@@ -21,12 +21,12 @@ Artifacts**. Tagged versions (`v0.2.0`, …) are also published under **Releases
 
 | | File | Notes |
 |---|---|---|
-| Windows | `HeziBoop_x.y.z_x64-setup.exe` (~7 MB) | Use this one. Needs Microsoft WebView2, which Windows 11 and updated Windows 10 already have. |
-| Windows | `HeziBoop_x.y.z_x64-setup-offline-full.exe` (~290 MB) | Same app, plus WebView2 for PCs that lack it and have no internet. |
-| Linux | `HeziBoop_x.y.z_amd64.deb` | `sudo apt install ./HeziBoop_*.deb` (Ubuntu/Debian) |
-| Linux | `HeziBoop_x.y.z_amd64.AppImage` | Other distributions: `chmod +x` and run. |
+| Windows | `HeziPeep_x.y.z_x64-setup.exe` (~7 MB) | Use this one. Needs Microsoft WebView2, which Windows 11 and updated Windows 10 already have. |
+| Windows | `HeziPeep_x.y.z_x64-setup-offline-full.exe` (~290 MB) | Same app, plus WebView2 for PCs that lack it and have no internet. |
+| Linux | `HeziPeep_x.y.z_amd64.deb` | `sudo apt install ./HeziPeep_*.deb` (Ubuntu/Debian) |
+| Linux | `HeziPeep_x.y.z_amd64.AppImage` | Other distributions: `chmod +x` and run. |
 
-**Firewall:** HeziBoop uses UDP ports **45454–45457** (finding computers) and
+**Firewall:** HeziPeep uses UDP ports **45454–45457** (finding computers) and
 **45460–45463** (connections). The Windows installers allow them on private networks.
 
 ## Building from source
@@ -51,8 +51,8 @@ cd src-tauri && cargo test             # tests
 To try two copies on one machine, give each its own profile:
 
 ```sh
-HEZIBOOP_PROFILE=a src-tauri/target/debug/heziboop &
-HEZIBOOP_PROFILE=b src-tauri/target/debug/heziboop &
+HEZIPEEP_PROFILE=a src-tauri/target/debug/hezipeep &
+HEZIPEEP_PROFILE=b src-tauri/target/debug/hezipeep &
 ```
 
 Manual checks with real hardware (skipped by default):

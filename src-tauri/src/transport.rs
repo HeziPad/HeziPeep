@@ -32,16 +32,35 @@ const RPC_TIMEOUT: Duration = Duration::from_secs(15);
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum Request {
     Chat { id: String, ts: i64, text: String },
-    FileOffer { id: String, name: String, size: u64 },
+    FileOffer {
+        id: String,
+        name: String,
+        size: u64,
+        /// Offered to everyone in this group (older versions ignore it).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        group_id: Option<String>,
+    },
     /// Either side stops a transfer; `declined` when the receiver said no.
     FileCancel { id: String, declined: bool },
     CallInvite { id: String },
     CallAnswer { id: String, accept: bool },
     CallEnd { id: String },
-    ScreenOffer { id: String },
+    /// "I'm in group call `id`." Sent to every member when joining, and again now and then.
+    CallJoin { id: String, group_id: String },
+    /// "I left group call `id`."
+    CallLeave { id: String },
+    ScreenOffer {
+        id: String,
+        /// Offered to a whole group (older versions ignore it).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        group_id: Option<String>,
+    },
     ScreenStop { id: String },
     /// Viewer → sharer: "is this share still running?"
     ScreenPing { id: String },
+    /// The sender's whole copy of a group; the receiver merges it.
+    GroupUpdate { group: crate::store::GroupInfo },
+    GroupChat { group_id: String, id: String, ts: i64, text: String },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -178,7 +197,7 @@ impl Transport {
         let disc = self.0.disc.get().ok_or_else(|| anyhow!("not started"))?;
         let peer = disc.peer(peer_id).filter(|p| p.online).ok_or_else(|| anyhow!("{peer_id} is not online"))?;
         if peer.quic_port == 0 {
-            bail!("{} runs an older HeziBoop without connections", peer.name);
+            bail!("{} runs an older HeziPeep without connections", peer.name);
         }
         let addr = SocketAddr::new(peer.ip.parse()?, peer.quic_port);
         let mut cfg = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls::client_config(&self.0.creds, peer_id)?)?));

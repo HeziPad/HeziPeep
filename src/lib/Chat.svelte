@@ -169,7 +169,7 @@
   onMount(() => {
     const unlisten: (() => void)[] = [];
     onTransfer(async (t) => {
-      if (t.peer_id !== peer.id) return;
+      if (t.peer_id !== peer.id || t.group_id) return;
       const isNew = !transfers.some((x) => x.id === t.id && x.outgoing === t.outgoing);
       const stick = nearBottom();
       upsertTransfer(t);

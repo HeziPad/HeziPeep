@@ -9,7 +9,7 @@ use anyhow::{anyhow, Result};
 use opus::{Application, Bitrate, Channels, Decoder, Encoder};
 use sonora::config::{EchoCanceller, GainController2, NoiseSuppression};
 use sonora::{AudioProcessing, Config, StreamConfig};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Mutex;
 
@@ -178,10 +178,60 @@ struct CaptureState {
     out: Vec<u8>,
 }
 
-struct PlayState {
+/// Playback of one remote speaker.
+struct Source {
     jitter: JitterBuffer,
     decoder: Decoder,
     pcm: VecDeque<f32>,
+    /// Peak of the last decoded frame, 0..=1.
+    level: f32,
+}
+
+impl Source {
+    fn new() -> Result<Self> {
+        Ok(Self {
+            jitter: JitterBuffer::default(),
+            decoder: Decoder::new(RATE, Channels::Mono).map_err(|e| anyhow!("opus: {e}"))?,
+            pcm: VecDeque::with_capacity(4096),
+            level: 0.0,
+        })
+    }
+
+    /// Decode until at least `n` samples are buffered.
+    fn fill(&mut self, n: usize) {
+        while self.pcm.len() < n {
+            let mut frame = [0f32; FRAME];
+            let decoded = match self.jitter.pop() {
+                Slot::Silence => Ok(FRAME),
+                Slot::Packet(p) => self.decoder.decode_float(&p, &mut frame, false),
+                Slot::Fec(next) => self.decoder.decode_float(&next, &mut frame, true),
+                Slot::Lost => self.decoder.decode_float(&[], &mut frame, false),
+            };
+            if decoded.is_err() {
+                frame.fill(0.0);
+            }
+            self.level = frame.iter().fold(0f32, |m, s| m.max(s.abs())).min(1.0);
+            self.pcm.extend(frame);
+        }
+    }
+}
+
+struct PlayState {
+    /// Remote speaker id → its playback.
+    sources: HashMap<String, Source>,
+    /// Mixed audio not yet given to the echo canceller (it takes 10 ms at a time).
+    render: Vec<f32>,
+}
+
+/// Keep loud mixes from clipping harshly: linear up to 0.8, then a soft knee towards 1.
+fn soft_clip(x: f32) -> f32 {
+    const KNEE: f32 = 0.8;
+    let a = x.abs();
+    if a <= KNEE {
+        x
+    } else {
+        x.signum() * (KNEE + (1.0 - KNEE) * ((a - KNEE) / (1.0 - KNEE)).tanh())
+    }
 }
 
 pub struct Engine {
@@ -209,7 +259,6 @@ impl Engine {
         encoder.set_bitrate(Bitrate::Bits(32_000)).map_err(|e| anyhow!("opus: {e}"))?;
         encoder.set_inband_fec(true).map_err(|e| anyhow!("opus: {e}"))?;
         encoder.set_packet_loss_perc(10).map_err(|e| anyhow!("opus: {e}"))?;
-        let decoder = Decoder::new(RATE, Channels::Mono).map_err(|e| anyhow!("opus: {e}"))?;
         let apm = processing.then(|| {
             let config = Config {
                 echo_canceller: Some(EchoCanceller::default()),
@@ -227,7 +276,7 @@ impl Engine {
         });
         Ok(Self {
             capture: Mutex::new(CaptureState { pending: Vec::with_capacity(4096), frame: Vec::with_capacity(FRAME), encoder, seq: 0, out: vec![0; MAX_PACKET] }),
-            play: Mutex::new(PlayState { jitter: JitterBuffer::default(), decoder, pcm: VecDeque::with_capacity(4096) }),
+            play: Mutex::new(PlayState { sources: HashMap::new(), render: Vec::with_capacity(4096) }),
             apm,
             send,
             muted: AtomicBool::new(false),
@@ -268,49 +317,72 @@ impl Engine {
         }
     }
 
-    /// A packet arrived from the network.
-    pub fn receive(&self, seq: u32, packet: &[u8]) {
-        self.play.lock().unwrap().jitter.insert(seq, packet.to_vec());
-    }
-
-    /// Fill `out` with audio to play (mono, 48 kHz).
-    pub fn playout(&self, out: &mut [f32]) {
+    /// A packet arrived from the network from speaker `source`.
+    pub fn receive(&self, source: &str, seq: u32, packet: &[u8]) {
         let mut st = self.play.lock().unwrap();
-        while st.pcm.len() < out.len() {
-            let mut frame = [0f32; FRAME];
-            let PlayState { jitter, decoder, .. } = &mut *st;
-            let decoded = match jitter.pop() {
-                Slot::Silence => Ok(FRAME),
-                Slot::Packet(p) => decoder.decode_float(&p, &mut frame, false),
-                Slot::Fec(next) => decoder.decode_float(&next, &mut frame, true),
-                Slot::Lost => decoder.decode_float(&[], &mut frame, false),
-            };
-            if decoded.is_err() {
-                frame.fill(0.0);
-            }
-            if let Some(apm) = &self.apm {
-                let mut apm = apm.lock().unwrap();
-                let mut sink = [0f32; FRAME_10MS];
-                for half in frame.chunks(FRAME_10MS) {
-                    let _ = apm.process_render_f32(&[half], &mut [&mut sink]);
+        if !st.sources.contains_key(source) {
+            match Source::new() {
+                Ok(s) => {
+                    st.sources.insert(source.to_string(), s);
+                }
+                Err(e) => {
+                    log::warn!("can't add speaker: {e:#}");
+                    return;
                 }
             }
-            st.pcm.extend(frame);
         }
-        for s in out.iter_mut() {
-            *s = st.pcm.pop_front().unwrap_or(0.0);
+        if let Some(s) = st.sources.get_mut(source) {
+            s.jitter.insert(seq, packet.to_vec());
         }
     }
 
+    /// Stop playing a speaker who left.
+    pub fn remove_source(&self, source: &str) {
+        self.play.lock().unwrap().sources.remove(source);
+    }
+
+    /// Fill `out` with the mix of all speakers (mono, 48 kHz).
+    pub fn playout(&self, out: &mut [f32]) {
+        let mut st = self.play.lock().unwrap();
+        out.fill(0.0);
+        let n = out.len();
+        for src in st.sources.values_mut() {
+            src.fill(n);
+            for (o, s) in out.iter_mut().zip(src.pcm.drain(..n)) {
+                *o += s;
+            }
+        }
+        if st.sources.len() > 1 {
+            out.iter_mut().for_each(|s| *s = soft_clip(*s));
+        }
+        // The echo canceller must hear exactly what the speakers play.
+        if let Some(apm) = &self.apm {
+            st.render.extend_from_slice(out);
+            let mut apm = apm.lock().unwrap();
+            let mut sink = [0f32; FRAME_10MS];
+            let whole = st.render.len() / FRAME_10MS * FRAME_10MS;
+            for chunk in st.render[..whole].chunks(FRAME_10MS) {
+                let _ = apm.process_render_f32(&[chunk], &mut [&mut sink]);
+            }
+            st.render.drain(..whole);
+        }
+    }
+
+    /// Combined stats over all speakers.
     pub fn stats(&self) -> Stats {
         let st = self.play.lock().unwrap();
-        let j = &st.jitter;
+        let (lost, played) = st.sources.values().fold((0, 0), |(l, p), s| (l + s.jitter.lost, p + s.jitter.played));
         Stats {
-            loss_pct: if j.played > 0 { j.lost as f32 * 100.0 / j.played as f32 } else { 0.0 },
-            buffer_ms: j.delay_ms(),
-            target_ms: j.target_ms(),
+            loss_pct: if played > 0 { lost as f32 * 100.0 / played as f32 } else { 0.0 },
+            buffer_ms: st.sources.values().map(|s| s.jitter.delay_ms()).max().unwrap_or(0),
+            target_ms: st.sources.values().map(|s| s.jitter.target_ms()).max().unwrap_or(0),
             mic_level: self.mic_level.load(Ordering::Relaxed) as f32 / 1000.0,
         }
+    }
+
+    /// Speaker id → how loud they are right now (0..=1).
+    pub fn levels(&self) -> HashMap<String, f32> {
+        self.play.lock().unwrap().sources.iter().map(|(k, s)| (k.clone(), s.level)).collect()
     }
 }
 
@@ -395,7 +467,7 @@ mod tests {
                 return;
             }
             if let Some(e) = r2.lock().unwrap().as_ref() {
-                e.receive(seq, pkt);
+                e.receive("tx", seq, pkt);
             }
         }))
         .unwrap();
@@ -444,5 +516,43 @@ mod tests {
         }
         assert_eq!(sent.lock().unwrap().len(), 10, "keeps sending packets");
         assert_eq!(e.stats().mic_level, 0.0);
+    }
+
+    #[test]
+    fn mixes_several_speakers() {
+        // Two senders with different tones; one receiver plays both at once.
+        let receiver = Arc::new(Engine::new(false, Box::new(|_, _| {})).unwrap());
+        let senders: Vec<Engine> = ["a", "b"]
+            .into_iter()
+            .map(|name| {
+                let r = receiver.clone();
+                Engine::new(false, Box::new(move |seq, pkt| r.receive(name, seq, pkt))).unwrap()
+            })
+            .collect();
+        let mut played = Vec::new();
+        let mut buf = vec![0f32; FRAME_10MS];
+        for i in 0..300 {
+            senders[0].capture(&tone(FRAME_10MS, i * FRAME_10MS));
+            senders[1].capture(&tone(FRAME_10MS, i * FRAME_10MS + 7919));
+            receiver.playout(&mut buf);
+            played.extend_from_slice(&buf);
+        }
+        let tail = &played[played.len() - RATE as usize..];
+        assert!(rms(tail) > 0.12, "both voices are heard: rms {}", rms(tail));
+        assert!(tail.iter().all(|s| s.abs() <= 1.0), "no clipping beyond full scale");
+        let levels = receiver.levels();
+        assert_eq!(levels.len(), 2);
+        assert!(levels.values().all(|l| *l > 0.0));
+
+        receiver.remove_source("a");
+        assert_eq!(receiver.levels().len(), 1);
+    }
+
+    #[test]
+    fn soft_clip_is_gentle() {
+        assert_eq!(soft_clip(0.5), 0.5);
+        assert!(soft_clip(3.0) <= 1.0 && soft_clip(3.0) > 0.95);
+        assert!(soft_clip(0.9) < 0.9 && soft_clip(0.9) > 0.8, "compressed above the knee");
+        assert_eq!(soft_clip(-3.0), -soft_clip(3.0));
     }
 }

@@ -2,7 +2,7 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
-HeziBoop is a 100% offline LAN messenger (Tauri 2 + Rust backend, SvelteKit/Svelte 5 UI): peer
+HeziPeep (formerly HeziBoop) is a 100% offline LAN messenger (Tauri 2 + Rust backend, SvelteKit/Svelte 5 UI): peer
 discovery across routed subnets, chat, file transfer, voice calls and screen sharing. All
 networking and media live in Rust; the web view only draws the UI.
 
@@ -15,18 +15,18 @@ downloads use `CARGO_NET_RETRY=10 CARGO_HTTP_TIMEOUT=120`.
 ```sh
 npm run check                                   # svelte-check / TypeScript (no linter configured; no clippy installed)
 npm run build                                   # UI into build/ — required before `cargo test` (generate_context! embeds it)
-npm run tauri build -- --debug --no-bundle      # debug app -> src-tauri/target/debug/heziboop
+npm run tauri build -- --debug --no-bundle      # debug app -> src-tauri/target/debug/hezipeep
 npm run tauri build -- --bundles deb            # release .deb (CI also builds appimage / nsis)
 cd src-tauri && cargo test                      # all Rust tests (~6 s)
 cd src-tauri && cargo test node::tests::voice   # single test or module by name filter
 cargo test real_devices -- --ignored --nocapture         # real mic/speakers
 cargo test real_screen_capture -- --ignored --nocapture  # real portal capture; user must pick in GNOME dialog
 cargo test bench_1080p -- --ignored --nocapture          # H.264 encode speed
-HEZIBOOP_SOAK_SECS=300 cargo test soak -- --ignored --nocapture  # memory soak (call+share+chat)
+HEZIPEEP_SOAK_SECS=300 cargo test soak -- --ignored --nocapture  # memory soak (call+share+chat)
 ```
 
-Two independent copies on one machine: `HEZIBOOP_PROFILE=a …/heziboop & HEZIBOOP_PROFILE=b …/heziboop &`
-(separate identity/db/settings under `profiles/<name>`, downloads to `Downloads/HeziBoop (<name>)`).
+Two independent copies on one machine: `HEZIPEEP_PROFILE=a …/hezipeep & HEZIPEEP_PROFILE=b …/hezipeep &`
+(separate identity/db/settings under `profiles/<name>`, downloads to `Downloads/HeziPeep (<name>)`).
 Calling between two local copies causes speaker→mic feedback; use headphones.
 
 Windows can't be built here (no MSVC/lld). Windows compile + tests run only in GitHub Actions
@@ -42,8 +42,8 @@ building, launch under gdb (ptrace_scope=1, so gdb must start the process) and c
 thread is idle in GTK's loop:
 
 ```sh
-HEZIBOOP_PROFILE=b timeout -s INT 15 gdb -q -batch -ex run -ex "thread 1" -ex "bt 6" --args src-tauri/target/debug/heziboop
-# thread 1 should be in poll / g_main_context_iteration, not in heziboop_lib code
+HEZIPEEP_PROFILE=b timeout -s INT 15 gdb -q -batch -ex run -ex "thread 1" -ex "bt 6" --args src-tauri/target/debug/hezipeep
+# thread 1 should be in poll / g_main_context_iteration, not in hezipeep_lib code
 ```
 
 ## Rules learned the hard way
@@ -112,7 +112,9 @@ main window; `src/lib/api.ts` wraps every command/event and holds shared types a
 
 ## Data and packaging
 
-- Data dir: `~/.config/com.heziboop.app` (Linux) / `%APPDATA%\com.heziboop.app`. (A portable mode
+- Data dir: `~/.config/com.hezipeep.app` (Linux) / `%APPDATA%\com.hezipeep.app`. Renamed from HeziBoop
+  (`com.heziboop.app`) on 2026-11-27 with no data migration; the new installer only removes the old
+  "HeziBoop" firewall rule. (A portable mode
   existed briefly and was removed at the user's request — don't reintroduce it.)
 - Cargo profiles: dev builds use `opt-level = 1` for this crate and 3 for dependencies so media
   runs in real time in debug; `panic = "abort"` was removed on purpose.

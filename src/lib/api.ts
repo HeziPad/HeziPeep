@@ -46,7 +46,11 @@ export type CallStatus = "calling" | "ringing" | "connecting" | "active" | "ende
 
 export interface CallView {
   id: string;
+  /** 1:1: the other person. Group: who rang you (may be empty). */
   peer_id: string;
+  group_id: string | null;
+  /** Everyone else in the call, with how loud they are right now (0..1). */
+  participants: { id: string; level: number }[];
   outgoing: boolean;
   status: CallStatus;
   muted: boolean;
@@ -85,6 +89,8 @@ export interface Transfer {
   path: string;
   error: string | null;
   rate: number;
+  /** Sent within a group ("" for 1:1). A file you sent to a group has one entry per member, same id. */
+  group_id: string;
 }
 
 export const getSelf = () => invoke<SelfInfo>("get_self");
@@ -112,6 +118,17 @@ export const hangUp = () => invoke<void>("hang_up");
 export const setMuted = (muted: boolean) => invoke<void>("set_muted", { muted });
 export const getCall = () => invoke<CallView | null>("get_call");
 export const listAudioDevices = () => invoke<{ inputs: AudioDevice[]; outputs: AudioDevice[] }>("list_audio_devices");
+/** A call going on in one of your groups that you're not in. */
+export interface GroupCall {
+  group_id: string;
+  id: string;
+  participants: string[];
+}
+
+export const joinGroupCall = (groupId: string) => invoke<CallView>("join_group_call", { groupId });
+export const getGroupCalls = () => invoke<GroupCall[]>("get_group_calls");
+export const onGroupCalls = (cb: (c: GroupCall[]) => void): Promise<UnlistenFn> =>
+  listen<GroupCall[]>("group-calls", (e) => cb(e.payload));
 export const onCall = (cb: (c: CallView) => void): Promise<UnlistenFn> => listen<CallView>("call", (e) => cb(e.payload));
 
 export function elapsed(fromMs: number): string {
@@ -126,7 +143,9 @@ export type ShareStatus = "sharing" | "offered" | "watching" | "ended";
 
 export interface ShareView {
   id: string;
+  /** Incoming: who is sharing. Outgoing 1:1: who you share with. Outgoing group: "". */
   peer_id: string;
+  group_id: string | null;
   outgoing: boolean;
   status: ShareStatus;
   reason: string | null;
@@ -134,6 +153,7 @@ export interface ShareView {
 }
 
 export const startShare = (peerId: string) => invoke<ShareView>("start_share", { peerId });
+export const startGroupShare = (groupId: string) => invoke<ShareView>("start_group_share", { groupId });
 export const stopShare = () => invoke<void>("stop_share");
 export const getShares = () => invoke<ShareView[]>("get_shares");
 export const watchShare = (id: string) => invoke<void>("watch_share", { id });
@@ -161,7 +181,7 @@ export function mergeMessage(list: Message[], m: Message): Message[] {
 }
 
 export function mergeTransfer(list: Transfer[], t: Transfer): Transfer[] {
-  const i = list.findIndex((x) => x.id === t.id && x.outgoing === t.outgoing);
+  const i = list.findIndex((x) => x.id === t.id && x.outgoing === t.outgoing && x.peer_id === t.peer_id);
   if (i < 0) return [...list, t];
   if (transferRank[t.status] < transferRank[list[i].status]) return list;
   const out = list.slice();
@@ -217,4 +237,64 @@ export function day(ts: number): string {
   if (d.toDateString() === today.toDateString()) return "Today";
   if (d.toDateString() === yesterday.toDateString()) return "Yesterday";
   return d.toLocaleDateString([], { weekday: "long", day: "numeric", month: "long", year: "numeric" });
+}
+
+// ---- groups ----
+
+export interface GroupMember {
+  id: string;
+  name: string;
+  joined: boolean;
+}
+
+export interface Group {
+  id: string;
+  name: string;
+  /** Everyone currently in the group, including you. */
+  members: GroupMember[];
+  /** Whether you are still in it. */
+  joined: boolean;
+  unread: number;
+  last_ts: number;
+}
+
+export interface GroupMessage {
+  group_id: string;
+  id: string;
+  sender: string;
+  outgoing: boolean;
+  text: string;
+  ts: number;
+  read: boolean;
+  /** Outgoing: members it was sent to, and how many still haven't got it. */
+  recipients: number;
+  pending: number;
+}
+
+export const getGroups = () => invoke<Group[]>("get_groups");
+export const createGroup = (name: string, members: string[]) => invoke<Group>("create_group", { name, members });
+export const addGroupMembers = (groupId: string, members: string[]) =>
+  invoke<Group>("add_group_members", { groupId, members });
+export const renameGroup = (groupId: string, name: string) => invoke<Group>("rename_group", { groupId, name });
+export const leaveGroup = (groupId: string) => invoke<Group>("leave_group", { groupId });
+export const getGroupMessages = (groupId: string, beforeTs?: number) =>
+  invoke<GroupMessage[]>("get_group_messages", { groupId, beforeTs: beforeTs ?? null });
+export const sendGroupMessage = (groupId: string, text: string) =>
+  invoke<GroupMessage>("send_group_message", { groupId, text });
+export const sendGroupFiles = (groupId: string, paths: string[]) =>
+  invoke<Transfer[]>("send_group_files", { groupId, paths });
+export const getGroupTransfers = (groupId: string) => invoke<Transfer[]>("get_group_transfers", { groupId });
+export const markGroupRead = (groupId: string) => invoke<void>("mark_group_read", { groupId });
+export const onGroup = (cb: (g: Group) => void): Promise<UnlistenFn> => listen<Group>("group", (e) => cb(e.payload));
+export const onGroupMessage = (cb: (m: GroupMessage) => void): Promise<UnlistenFn> =>
+  listen<GroupMessage>("group-message", (e) => cb(e.payload));
+
+/** Insert or update a group message; delivery only moves forward (pending never goes back up). */
+export function mergeGroupMessage(list: GroupMessage[], m: GroupMessage): GroupMessage[] {
+  const i = list.findIndex((x) => x.id === m.id);
+  if (i < 0) return [...list, m];
+  if (m.pending > list[i].pending) return list;
+  const out = list.slice();
+  out[i] = m;
+  return out;
 }
