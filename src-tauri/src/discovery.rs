@@ -83,7 +83,10 @@ pub struct Peer {
     pub ip: String,
     pub addr: String,
     pub quic_port: u16,
+    /// Reachable right now (even if invisible).
     pub online: bool,
+    /// In invisible mode: the UI shows them offline.
+    pub hidden: bool,
     pub via: Via,
     pub last_seen_secs: u64,
 }
@@ -145,6 +148,7 @@ impl Discovery {
             disc_port: port,
             quic_port,
             version: env!("CARGO_PKG_VERSION").into(),
+            hidden: settings.invisible,
         };
         let inner = Arc::new(Inner {
             cfg,
@@ -205,7 +209,11 @@ impl Discovery {
     pub fn update_settings(&self, new: Settings) {
         let i = &self.0;
         let old = std::mem::replace(&mut *i.settings.lock().unwrap(), new.clone());
-        i.me.lock().unwrap().name = new.display_name.clone();
+        {
+            let mut me = i.me.lock().unwrap();
+            me.name = new.display_name.clone();
+            me.hidden = new.invisible;
+        }
         if old.multicast_ttl != new.multicast_ttl {
             if let Err(e) = i.sock.set_multicast_ttl_v4(new.multicast_ttl) {
                 log::warn!("setting multicast TTL failed: {e}");
@@ -386,6 +394,7 @@ impl Inner {
             addr: e.addr.to_string(),
             quic_port: e.info.quic_port,
             online: e.online,
+            hidden: e.info.hidden,
             via: e.via,
             last_seen_secs: (now - e.last_seen).as_secs(),
         }

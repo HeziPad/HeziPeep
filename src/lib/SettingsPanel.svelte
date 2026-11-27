@@ -5,7 +5,7 @@
 
   let { me, onSaved }: { me: SelfInfo | null; onSaved: () => void } = $props();
 
-  let form = $state({ name: "", ranges: "", manual: "", ttl: 1, downloads: "", input: "", output: "", processing: true });
+  let form = $state({ name: "", ranges: "", manual: "", ttl: 1, downloads: "", input: "", output: "", processing: true, dnd: false, invisible: false });
   let inputs = $state<AudioDevice[]>([]);
   let outputs = $state<AudioDevice[]>([]);
   let error = $state("");
@@ -22,6 +22,8 @@
       input: s.input_device,
       output: s.output_device,
       processing: s.voice_processing,
+      dnd: s.do_not_disturb,
+      invisible: s.invisible,
     };
   }
 
@@ -42,6 +44,8 @@
         input_device: form.input,
         output_device: form.output,
         voice_processing: form.processing,
+        do_not_disturb: form.dnd,
+        invisible: form.invisible,
       }));
       onSaved();
       saved = true;
@@ -116,6 +120,14 @@
     <label class="check">
       <input type="checkbox" bind:checked={form.processing} />
       <span>Echo cancellation and noise suppression</span>
+    </label>
+    <label class="check">
+      <input type="checkbox" bind:checked={form.dnd} />
+      <span>Do not disturb: incoming calls show without ringing (unanswered ones are kept as missed calls)</span>
+    </label>
+    <label class="check">
+      <input type="checkbox" bind:checked={form.invisible} />
+      <span>Invisible: others see you as offline, but you still get messages and calls</span>
     </label>
   </fieldset>
 

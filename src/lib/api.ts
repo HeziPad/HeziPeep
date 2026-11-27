@@ -40,6 +40,10 @@ export interface Settings {
   input_device: string;
   output_device: string;
   voice_processing: boolean;
+  /** Incoming calls show without ring sound or flashing. */
+  do_not_disturb: boolean;
+  /** Appear offline to others (messages and calls still work). */
+  invisible: boolean;
 }
 
 export type CallStatus = "calling" | "ringing" | "connecting" | "active" | "ended";
@@ -49,14 +53,41 @@ export interface CallView {
   /** 1:1: the other person. Group: who rang you (may be empty). */
   peer_id: string;
   group_id: string | null;
-  /** Everyone else in the call, with how loud they are right now (0..1). */
-  participants: { id: string; level: number }[];
+  /** Everyone else in the call, how loud they are right now (0..1), and whether they put it on hold. */
+  participants: { id: string; level: number; held: boolean }[];
   outgoing: boolean;
   status: CallStatus;
   muted: boolean;
   started_ms: number | null;
   ended_reason: string | null;
-  stats: { loss_pct: number; buffer_ms: number; target_ms: number; mic_level: number; rtt_ms: number } | null;
+  stats: {
+    loss_pct: number; buffer_ms: number; target_ms: number; mic_level: number; rtt_ms: number;
+    /** False: no microphone (or it delivers nothing), so you can only listen. */
+    mic_ok: boolean;
+  } | null;
+}
+
+/** All your calls: the one you're talking in, one on hold, and one ringing. */
+export interface Calls {
+  active: CallView | null;
+  held: CallView | null;
+  waiting: CallView | null;
+}
+
+export type CallOutcome = "answered" | "missed" | "declined" | "no_answer" | "busy" | "canceled" | "failed";
+
+/** A call that ended, shown in the chat with that person or group. */
+export interface CallLogEntry {
+  id: string;
+  /** 1:1: the other person. Group: who rang you ("" if you started or joined it yourself). */
+  peer_id: string;
+  /** "" for 1:1. */
+  group_id: string;
+  outgoing: boolean;
+  outcome: CallOutcome;
+  ts: number;
+  duration_ms: number;
+  read: boolean;
 }
 
 export interface AudioDevice {
@@ -112,11 +143,36 @@ export const openTransfer = (peerId: string, id: string, reveal: boolean) =>
   invoke<void>("open_transfer", { peerId, id, reveal });
 
 export const startCall = (peerId: string) => invoke<CallView>("start_call", { peerId });
-export const acceptCall = () => invoke<void>("accept_call");
+/** `mode`: what happens to the call you're in, if any. */
+export const acceptCall = (mode: "hold" | "end" = "hold") => invoke<void>("accept_call", { mode });
 export const declineCall = () => invoke<void>("decline_call");
 export const hangUp = () => invoke<void>("hang_up");
 export const setMuted = (muted: boolean) => invoke<void>("set_muted", { muted });
-export const getCall = () => invoke<CallView | null>("get_call");
+export const getCalls = () => invoke<Calls>("get_calls");
+/** Switch between the call you're in and the one on hold. */
+export const swapCalls = () => invoke<void>("swap_calls");
+export const endHeldCall = () => invoke<void>("end_held_call");
+/** Ring a group member into your group call. */
+export const ringGroupMember = (peerId: string) => invoke<void>("ring_group_member", { peerId });
+export const getCallLog = (target: { peerId?: string; groupId?: string }) =>
+  invoke<CallLogEntry[]>("get_call_log", { peerId: target.peerId ?? null, groupId: target.groupId ?? null });
+export const onCallLog = (cb: (e: CallLogEntry) => void): Promise<UnlistenFn> =>
+  listen<CallLogEntry>("call-log", (e) => cb(e.payload));
+
+/** How a call-log line reads, from your side. */
+export function callLogText(e: CallLogEntry, group: boolean): string {
+  const kind = group ? "group call" : "call";
+  const dur = e.duration_ms > 0 ? ` · ${duration(e.duration_ms)}` : "";
+  switch (e.outcome) {
+    case "answered": return `${e.outgoing ? "Outgoing" : "Incoming"} ${kind}${dur}`;
+    case "missed": return `Missed ${kind}`;
+    case "declined": return e.outgoing ? "They declined the call" : `You declined the ${kind}`;
+    case "no_answer": return "No answer";
+    case "busy": return "They were on another call";
+    case "canceled": return "Call canceled";
+    default: return "Call failed";
+  }
+}
 export const listAudioDevices = () => invoke<{ inputs: AudioDevice[]; outputs: AudioDevice[] }>("list_audio_devices");
 /** A call going on in one of your groups that you're not in. */
 export interface GroupCall {
@@ -129,10 +185,18 @@ export const joinGroupCall = (groupId: string) => invoke<CallView>("join_group_c
 export const getGroupCalls = () => invoke<GroupCall[]>("get_group_calls");
 export const onGroupCalls = (cb: (c: GroupCall[]) => void): Promise<UnlistenFn> =>
   listen<GroupCall[]>("group-calls", (e) => cb(e.payload));
-export const onCall = (cb: (c: CallView) => void): Promise<UnlistenFn> => listen<CallView>("call", (e) => cb(e.payload));
+export const onCalls = (cb: (c: Calls) => void): Promise<UnlistenFn> => listen<Calls>("calls", (e) => cb(e.payload));
+/** A call ended (with `ended_reason`). */
+export const onCallEnded = (cb: (c: CallView) => void): Promise<UnlistenFn> =>
+  listen<CallView>("call-ended", (e) => cb(e.payload));
 
 export function elapsed(fromMs: number): string {
-  const s = Math.max(0, Math.floor((Date.now() - fromMs) / 1000));
+  return duration(Date.now() - fromMs);
+}
+
+/** A length of time as m:ss or h:mm:ss. */
+export function duration(ms: number): string {
+  const s = Math.max(0, Math.floor(ms / 1000));
   const m = Math.floor(s / 60);
   const h = Math.floor(m / 60);
   const pad = (n: number) => String(n).padStart(2, "0");

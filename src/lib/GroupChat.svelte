@@ -3,20 +3,24 @@
   import { ask, open } from "@tauri-apps/plugin-dialog";
   import { getCurrentWebview } from "@tauri-apps/api/webview";
   import FileCard from "$lib/FileCard.svelte";
+  import CallLogLine from "$lib/CallLogLine.svelte";
   import {
-    cancelTransfer, joinGroupCall, startGroupShare, type CallView, type GroupCall, clock, day, getGroupMessages, getGroupTransfers, leaveGroup, markGroupRead, mergeGroupMessage,
+    getCallLog, onCallLog, type CallLogEntry, cancelTransfer, joinGroupCall, startGroupShare, type CallView, type GroupCall, clock, day, getGroupMessages, getGroupTransfers, leaveGroup, markGroupRead, mergeGroupMessage,
     mergeTransfer, onGroupMessage, onTransfer, renameGroup, sendGroupFiles, sendGroupMessage, size, type Group,
     type GroupMessage, type Peer, type SelfInfo, type Transfer,
   } from "$lib/api";
 
-  let { group, peers, me, call, groupCall, sharing, onAddPeople, onChange }: {
+  let { group, peers, me, call, held, groupCall, sharing, onAddPeople, onChange }: {
     group: Group; peers: Peer[]; me: SelfInfo | null; sharing: boolean;
-    /** My current call (any), and the call going on in this group that I'm not in. */
-    call: CallView | null; groupCall: GroupCall | null;
+    /** The call I'm talking in and the one on hold (any), and the call going on in this group that I'm not in. */
+    call: CallView | null; held: CallView | null; groupCall: GroupCall | null;
     onAddPeople: () => void; onChange: () => void;
   } = $props();
   let joining = $state(false);
-  const inThisCall = $derived(call?.group_id === group.id && call.status !== "ringing");
+  const inThisCall = $derived(call?.group_id === group.id);
+  const heldHere = $derived(held?.group_id === group.id);
+  /** Joining puts my current call on hold, which needs a free hold slot. */
+  const blocked = $derived(call !== null && held !== null && !heldHere);
 
   let choosing = $state(false);
 
@@ -47,6 +51,7 @@
 
   let messages = $state<GroupMessage[]>([]);
   let transfers = $state<Transfer[]>([]);
+  let callLog = $state<CallLogEntry[]>([]);
   let dragging = $state(false);
   let hasMore = $state(false);
   let loading = $state(false);
@@ -80,10 +85,11 @@
     loading = true;
     error = "";
     try {
-      const [list, files] = await Promise.all([getGroupMessages(groupId), getGroupTransfers(groupId)]);
+      const [list, files, calls] = await Promise.all([getGroupMessages(groupId), getGroupTransfers(groupId), getCallLog({ groupId })]);
       if (groupId !== group.id) return;
       messages = list;
       transfers = files;
+      callLog = calls;
       hasMore = list.length >= PAGE;
       await toBottom();
       if (group.unread > 0) {
@@ -115,6 +121,7 @@
       loadedFor = id;
       messages = [];
       transfers = [];
+      callLog = [];
       text = "";
       showInfo = false;
       load(id);
@@ -199,6 +206,16 @@
       }
       if (stick) await toBottom();
     }).then((u) => unlisten.push(u));
+    onCallLog(async (e) => {
+      if (e.group_id !== group.id) return;
+      const stick = nearBottom();
+      callLog = [...callLog, e];
+      if (!e.read && document.hasFocus()) {
+        await markGroupRead(group.id);
+        onChange();
+      }
+      if (stick) await toBottom();
+    }).then((u) => unlisten.push(u));
     onTransfer(async (t) => {
       if (t.group_id !== group.id) return;
       const isNew = !transfers.some((x) => x.id === t.id && x.outgoing === t.outgoing);
@@ -248,7 +265,8 @@
   type Item =
     | { kind: "m"; ts: number; key: string; m: GroupMessage }
     | { kind: "in"; ts: number; key: string; t: Transfer }
-    | { kind: "out"; ts: number; key: string; s: Sent };
+    | { kind: "out"; ts: number; key: string; s: Sent }
+    | { kind: "c"; ts: number; key: string; c: CallLogEntry };
   // Messages and files in one timeline. Only files inside the loaded message window are shown.
   const items = $derived.by(() => {
     const from = hasMore && messages.length ? messages[0].ts : -Infinity;
@@ -259,6 +277,7 @@
       ...messages.map((m) => ({ kind: "m" as const, ts: m.ts, key: `m${m.id}`, m })),
       ...shown.filter((t) => !t.outgoing).map((t) => ({ kind: "in" as const, ts: t.ts, key: `i${t.peer_id}${t.id}`, t })),
       ...[...sent.values()].map((rows) => ({ kind: "out" as const, ts: rows[0].ts, key: `o${rows[0].id}`, s: summarize(rows) })),
+      ...callLog.filter((c) => c.ts >= from).map((c, i) => ({ kind: "c" as const, ts: c.ts, key: `c${c.id}${i}`, c })),
     ];
     return list.sort((a, b) => a.ts - b.ts);
   });
@@ -293,10 +312,11 @@
       </div>
     </div>
     {#if group.joined}
-      <button class="ghost call" disabled={joining || inThisCall || (call !== null && call.group_id !== group.id)} onclick={joinCall}
-        title={inThisCall ? "You're in this call" : call && call.group_id !== group.id ? "You're already in a call" : groupCall ? "Join the call" : "Start a call with the group"}>
+      <button class="ghost call" disabled={joining || inThisCall || blocked} onclick={joinCall}
+        title={inThisCall ? "You're in this call" : heldHere ? "Take this call off hold" : blocked ? "End or resume your call on hold first"
+          : call ? "Put your current call on hold and join" : groupCall ? "Join the call" : "Start a call with the group"}>
         <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 16.9v3a2 2 0 0 1-2.2 2 19.8 19.8 0 0 1-8.6-3.1 19.5 19.5 0 0 1-6-6A19.8 19.8 0 0 1 2.1 4.2 2 2 0 0 1 4.1 2h3a2 2 0 0 1 2 1.7c.1.9.4 1.8.7 2.7a2 2 0 0 1-.5 2.1L8 9.8a16 16 0 0 0 6 6l1.3-1.3a2 2 0 0 1 2.1-.4c.9.3 1.8.6 2.7.7a2 2 0 0 1 1.7 2z" /></svg>
-        {joining ? "Joining…" : groupCall ? "Join call" : "Call"}
+        {joining ? "Joining…" : heldHere ? "Resume call" : groupCall ? "Join call" : "Call"}
       </button>
       <button class="ghost call" disabled={sharing || choosing} onclick={present}
         title={sharing ? "You're already sharing" : "Share your screen with everyone in the group (takes over from whoever is presenting)"}>
@@ -308,11 +328,11 @@
     <button class="ghost" class:active={showInfo} onclick={() => { showInfo = !showInfo; newName = group.name; }}>Details</button>
   </header>
 
-  {#if groupCall && group.joined && !inThisCall}
+  {#if groupCall && group.joined && !inThisCall && !heldHere}
     <div class="callnote small">
       <span class="dot-live"></span>
       Call in progress with {groupCall.participants.map(nameOf).join(", ")}
-      <button class="link" disabled={joining || (call !== null && call.group_id !== group.id)} onclick={joinCall}>Join</button>
+      <button class="link" disabled={joining || blocked} onclick={joinCall}>Join</button>
     </div>
   {/if}
 
@@ -348,7 +368,11 @@
     {/if}
     {#each items as item, i (item.key)}
       {#if showDay(i)}<div class="day muted small">{day(item.ts)}</div>{/if}
-      {#if item.kind === "in"}
+      {#if item.kind === "c"}
+        {@const c = item.c}
+        <CallLogLine e={c} group action={c.outcome === "missed" && group.joined && !inThisCall && !blocked ? (groupCall ? "Join" : "Call") : null}
+          onAction={joinCall} />
+      {:else if item.kind === "in"}
         <div class="file-from small muted">{nameOf(item.t.peer_id)}</div>
         <FileCard t={item.t} peerName={nameOf(item.t.peer_id)} onError={(e) => (error = e)} />
       {:else if item.kind === "out"}

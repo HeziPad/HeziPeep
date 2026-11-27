@@ -235,9 +235,31 @@ async fn start_call(state: State<'_, AppState>, peer_id: String) -> CmdResult<vo
     state.node.voice.call(&peer_id).map_err(err)
 }
 
+/// `mode`: what happens to a call I'm already in ("hold" or "end").
 #[tauri::command]
-async fn accept_call(state: State<'_, AppState>) -> CmdResult<()> {
-    state.node.voice.accept().await.map_err(err)
+async fn accept_call(state: State<'_, AppState>, mode: Option<voice::AcceptMode>) -> CmdResult<()> {
+    state.node.voice.accept(mode.unwrap_or(voice::AcceptMode::Hold)).await.map_err(err)
+}
+
+#[tauri::command]
+async fn swap_calls(state: State<'_, AppState>) -> CmdResult<()> {
+    state.node.voice.swap().await.map_err(err)
+}
+
+#[tauri::command]
+async fn end_held_call(state: State<'_, AppState>) -> CmdResult<()> {
+    state.node.voice.end_held();
+    Ok(())
+}
+
+#[tauri::command]
+async fn ring_group_member(state: State<'_, AppState>, peer_id: String) -> CmdResult<()> {
+    state.node.voice.ring(&peer_id).await.map_err(err)
+}
+
+#[tauri::command]
+async fn get_call_log(state: State<'_, AppState>, peer_id: Option<String>, group_id: Option<String>) -> CmdResult<Vec<store::CallLogEntry>> {
+    state.node.store.call_log(peer_id.as_deref(), group_id.as_deref()).map_err(err)
 }
 
 #[tauri::command]
@@ -268,8 +290,8 @@ async fn get_group_calls(state: State<'_, AppState>) -> CmdResult<Vec<voice::Gro
 }
 
 #[tauri::command]
-async fn get_call(state: State<'_, AppState>) -> CmdResult<Option<voice::CallView>> {
-    Ok(state.node.voice.current())
+async fn get_calls(state: State<'_, AppState>) -> CmdResult<voice::CallsView> {
+    Ok(state.node.voice.state())
 }
 
 #[tauri::command]
@@ -392,7 +414,11 @@ pub fn run() {
             decline_call,
             hang_up,
             set_muted,
-            get_call,
+            get_calls,
+            swap_calls,
+            end_held_call,
+            ring_group_member,
+            get_call_log,
             list_audio_devices,
             start_share,
             stop_share,
@@ -440,6 +466,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             None => "HeziPeep".into(),
         });
     let (h6, h7, h8) = (app.handle().clone(), app.handle().clone(), app.handle().clone());
+    let (h9, h10) = (app.handle().clone(), app.handle().clone());
     let (h1, h2, h3, h4, h5) = (
         app.handle().clone(),
         app.handle().clone(),
@@ -458,7 +485,15 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             let _ = h3.emit("transfer", t);
         }),
         on_call: Box::new(move |c| {
-            let _ = h4.emit("call", c);
+            if c.status == voice::Status::Ended {
+                let _ = h4.emit("call-ended", c);
+            }
+        }),
+        on_calls: Box::new(move |c| {
+            let _ = h9.emit("calls", c);
+        }),
+        on_call_log: Box::new(move |e| {
+            let _ = h10.emit("call-log", e);
         }),
         on_group_calls: Box::new(move |g| {
             let _ = h8.emit("group-calls", g);

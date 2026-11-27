@@ -9,8 +9,9 @@
   import GroupDialog from "$lib/GroupDialog.svelte";
   import { getCurrentWindow, UserAttentionType } from "@tauri-apps/api/window";
   import {
-    elapsed, getCall, getGroupCalls, getGroups, onGroupCalls, type GroupCall, getPeers, getSelf, getShares, onCall, onGroup, onGroupMessage, onMessage, onPeers, onShare,
-    onTransfer, osLabel, rescan, watchShare, type CallView, type Group, type Peer, type SelfInfo, type ShareView,
+    elapsed, getCalls, getGroupCalls, getGroups, onGroupCalls, type GroupCall, getPeers, getSelf, getShares, onCalls, onCallEnded, onCallLog,
+    onGroup, onGroupMessage, onMessage, onPeers, onShare, getSettings, saveSettings,
+    onTransfer, osLabel, rescan, watchShare, type Calls, type CallView, type Group, type Peer, type SelfInfo, type Settings, type ShareView,
   } from "$lib/api";
 
   let me = $state<SelfInfo | null>(null);
@@ -19,7 +20,10 @@
   let showSettings = $state(false);
   let filter = $state("");
   let scanning = $state(false);
-  let call = $state<CallView | null>(null);
+  let calls = $state<Calls>({ active: null, held: null, waiting: null });
+  /** The call I'm talking in. */
+  const call = $derived(calls.active);
+  let settings = $state<Settings | null>(null);
   let shares = $state<ShareView[]>([]);
   let groups = $state<Group[]>([]);
   /** Calls going on in my groups that I'm not in. */
@@ -67,7 +71,27 @@
   const groupName = (id: string | null) => (id ? groups.find((g) => g.id === id)?.name ?? "Group" : null);
   /** What the call bar and messages call this call. */
   const callTitle = (c: CallView) => groupName(c.group_id) ?? nameOf(c.peer_id);
-  const incoming = $derived(call && !call.outgoing && call.status === "ringing" ? call : null);
+  const incoming = $derived(calls.waiting && calls.waiting.status === "ringing" ? calls.waiting : null);
+  const quiet = $derived(settings?.do_not_disturb ?? false);
+  /** Group members I can ring into my group call: online, and not in it already. */
+  const inviteable = $derived.by(() => {
+    const g = call?.group_id ? groups.find((x) => x.id === call.group_id) : null;
+    if (!g || !call) return [];
+    return g.members
+      .filter((m) => m.joined && m.id !== me?.id && !call.participants.some((p) => p.id === m.id))
+      .filter((m) => peers.find((p) => p.id === m.id)?.online)
+      .map((m) => ({ id: m.id, name: nameOf(m.id) }));
+  });
+
+  /** Flip do-not-disturb or invisible (re-reading settings first so nothing else is undone). */
+  async function toggle(key: "do_not_disturb" | "invisible") {
+    try {
+      const cur = await getSettings();
+      settings = await saveSettings({ ...cur, [key]: !cur[key] });
+    } catch (e) {
+      showToast(String(e));
+    }
+  }
 
   function showToast(msg: string) {
     toast = msg;
@@ -75,18 +99,17 @@
     toastTimer = setTimeout(() => (toast = ""), 5000);
   }
 
-  function handleCall(c: CallView) {
-    if (c.status === "ended") {
-      call = null;
-      const dur = c.started_ms ? ` · ${elapsed(c.started_ms)}` : "";
-      showToast(`${callTitle(c)}: ${c.ended_reason ?? "Call ended."}${dur}`);
-      return;
-    }
-    const isNewIncoming = !c.outgoing && c.status === "ringing" && call?.id !== c.id;
-    call = c;
-    if (isNewIncoming) {
+  function handleCalls(c: Calls) {
+    const isNewIncoming = c.waiting !== null && c.waiting.status === "ringing" && calls.waiting?.id !== c.waiting.id;
+    calls = c;
+    if (isNewIncoming && !quiet) {
       getCurrentWindow().requestUserAttention(UserAttentionType.Critical).catch(() => {});
     }
+  }
+
+  function handleCallEnded(c: CallView) {
+    const dur = c.started_ms ? ` · ${elapsed(c.started_ms)}` : "";
+    showToast(`${callTitle(c)}: ${c.ended_reason ?? "Call ended."}${dur}`);
   }
 
   const selected = $derived(peers.find((p) => p.id === selectedId) ?? null);
@@ -118,8 +141,16 @@
     (async () => {
       me = await getSelf();
       await refreshPeers();
-      call = await getCall();
-      unlisten.push(await onCall(handleCall));
+      settings = await getSettings();
+      calls = await getCalls();
+      unlisten.push(await onCalls(handleCalls));
+      unlisten.push(await onCallEnded(handleCallEnded));
+      // Missed calls count as unread.
+      unlisten.push(await onCallLog((e) => {
+        if (e.read) return;
+        if (e.group_id) refreshGroups();
+        else refreshPeers();
+      }));
       shares = await getShares();
       unlisten.push(await onShare(handleShare));
       unlisten.push(await onPeers((p) => (peers = p)));
@@ -153,9 +184,27 @@
       <div class="me-text">
         <div class="me-name">{me?.name ?? "…"}</div>
         <div class="muted small">
+          {#if settings?.invisible}<span class="mode">Invisible</span> ·
+          {:else if quiet}<span class="mode">Do not disturb</span> · {/if}
           {#if me}{me.ips[0] ?? "No network"}{me.profile ? ` · profile ${me.profile}` : ""}{/if}
         </div>
       </div>
+      <button class="icon" class:on={quiet} aria-pressed={quiet} onclick={() => toggle("do_not_disturb")}
+        title={quiet ? "Do not disturb is on: calls don't ring. Click to turn off." : "Do not disturb: calls show without ringing"}
+        aria-label="Do not disturb">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z" />
+        </svg>
+      </button>
+      <button class="icon" class:on={settings?.invisible} aria-pressed={settings?.invisible ?? false} onclick={() => toggle("invisible")}
+        title={settings?.invisible ? "Invisible: others see you as offline. Click to show yourself again." : "Go invisible: appear offline, still get messages and calls"}
+        aria-label="Invisible">
+        {#if settings?.invisible}
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M10.6 5.1A10 10 0 0 1 12 5c7 0 10 7 10 7a17 17 0 0 1-2.4 3.4M6.6 6.6A17 17 0 0 0 2 12s3 7 10 7a9.7 9.7 0 0 0 5.4-1.6M9.9 9.9a3 3 0 0 0 4.2 4.2M3 3l18 18" /></svg>
+        {:else}
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7z" /><circle cx="12" cy="12" r="3" /></svg>
+        {/if}
+      </button>
       <button class="icon" title="Settings" aria-label="Settings" class:active={showSettings}
         onclick={() => (showSettings = !showSettings)}>
         <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2">
@@ -180,6 +229,7 @@
                 <div class="peer-name">
                   {g.name}
                   {#if call?.group_id === g.id && call.status === "active"}<span class="live" title="You're in this group's call">● in call</span>
+                  {:else if calls.held?.group_id === g.id}<span class="live" title="This group's call is on hold">❚❚ on hold</span>
                   {:else if groupCalls.some((c) => c.group_id === g.id)}<span class="live" title="A call is going on">● call</span>{/if}
                 </div>
                 <div class="muted small">{g.joined ? `${g.members.length} people` : "You left"}</div>
@@ -231,20 +281,20 @@
   </aside>
 
   <main>
-    {#if call && !incoming}
-      <CallBar {call} peerName={callTitle(call)} {nameOf} />
+    {#if call || calls.held}
+      <CallBar {call} held={calls.held} titleOf={callTitle} {nameOf} {inviteable} onError={showToast} onInfo={showToast} />
     {/if}
     {#each shares as s (s.id)}
       <ShareBar share={s} peerName={nameOf(s.peer_id)} groupName={groupName(s.group_id)} onError={showToast} />
     {/each}
     <div class="content">
       {#if showSettings}
-        <SettingsPanel {me} onSaved={async () => (me = await getSelf())} />
+        <SettingsPanel {me} onSaved={async () => { me = await getSelf(); settings = await getSettings(); }} />
       {:else if selectedGroup}
-        <GroupChat group={selectedGroup} {peers} {me} {call} sharing={shares.some((s) => s.outgoing)} groupCall={groupCalls.find((c) => c.group_id === selectedGroup.id) ?? null}
+        <GroupChat group={selectedGroup} {peers} {me} {call} held={calls.held} sharing={shares.some((s) => s.outgoing)} groupCall={groupCalls.find((c) => c.group_id === selectedGroup.id) ?? null}
           onAddPeople={() => (groupDialog = selectedGroup)} onChange={refreshGroups} />
       {:else if selected}
-        <Chat peer={selected} {me} inCall={call !== null} sharing={shares.some((s) => s.outgoing)} onChange={refreshPeers} />
+        <Chat peer={selected} {me} canCall={!(calls.active && calls.held)} sharing={shares.some((s) => s.outgoing)} onChange={refreshPeers} />
       {:else}
         <div class="placeholder muted">
           {peers.length ? "Pick a computer on the left to start chatting." : "Other computers running HeziPeep will appear on the left."}
@@ -259,7 +309,10 @@
       onDone={async (g) => { groupDialog = null; await refreshGroups(); selectGroup(g.id); }} />
   {/if}
   {#if incoming}
-    <IncomingCall peerName={nameOf(incoming.peer_id)} groupName={groupName(incoming.group_id)} onError={showToast} />
+    {#key incoming.id}
+      <IncomingCall peerName={nameOf(incoming.peer_id)} groupName={groupName(incoming.group_id)}
+        inCall={calls.active !== null} hasHeld={calls.held !== null} {quiet} onError={showToast} />
+    {/key}
   {/if}
   {#if toast}
     <div class="toast" role="status">{toast}</div>
@@ -348,6 +401,8 @@
   .avatar.self { background: var(--accent); color: #fff; }
   .icon { border: 0; background: none; padding: 6px; border-radius: 6px; color: var(--muted); display: grid; }
   .icon:hover, .icon.active { background: var(--accent-soft); color: var(--accent); }
+  .icon.on { background: color-mix(in srgb, #7c5cff 16%, transparent); color: #7c5cff; }
+  .mode { color: #7c5cff; font-weight: 600; }
 
   .list-head { display: flex; justify-content: space-between; align-items: center; padding: 14px 14px 6px; font-weight: 600; font-size: 13px; }
   .link.inline { font-size: inherit; }

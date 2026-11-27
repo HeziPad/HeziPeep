@@ -3,13 +3,15 @@
   import { open } from "@tauri-apps/plugin-dialog";
   import { getCurrentWebview } from "@tauri-apps/api/webview";
   import FileCard from "$lib/FileCard.svelte";
+  import CallLogLine from "$lib/CallLogLine.svelte";
   import {
-    clock, day, getMessages, mergeMessage, mergeTransfer, getTransfers, markRead, onMessage, onTransfer, osLabel, seen, sendFiles, sendMessage,
+    clock, day, getCallLog, onCallLog, type CallLogEntry, getMessages, mergeMessage, mergeTransfer, getTransfers, markRead, onMessage, onTransfer, osLabel, seen, sendFiles, sendMessage,
     setVerified, startCall, startShare, viaLabel, type Message, type Peer, type SelfInfo, type Transfer,
   } from "$lib/api";
 
-  let { peer, me, inCall, sharing, onChange }: {
-    peer: Peer; me: SelfInfo | null; inCall: boolean; sharing: boolean; onChange: () => void;
+  /** `canCall`: false while you already have a call going and another on hold. */
+  let { peer, me, canCall, sharing, onChange }: {
+    peer: Peer; me: SelfInfo | null; canCall: boolean; sharing: boolean; onChange: () => void;
   } = $props();
   let choosing = $state(false);
 
@@ -37,6 +39,7 @@
 
   let messages = $state<Message[]>([]);
   let transfers = $state<Transfer[]>([]);
+  let callLog = $state<CallLogEntry[]>([]);
   let dragging = $state(false);
   let hasMore = $state(false);
   let loading = $state(false);
@@ -62,10 +65,11 @@
     loading = true;
     error = "";
     try {
-      const [list, files] = await Promise.all([getMessages(peerId), getTransfers(peerId)]);
+      const [list, files, calls] = await Promise.all([getMessages(peerId), getTransfers(peerId), getCallLog({ peerId })]);
       if (peerId !== peer.id) return;
       messages = list;
       transfers = files;
+      callLog = calls;
       hasMore = list.length >= PAGE;
       await toBottom();
       if (peer.unread > 0) {
@@ -98,6 +102,7 @@
       loadedFor = id;
       messages = [];
       transfers = [];
+      callLog = [];
       text = "";
       showInfo = false;
       load(id);
@@ -186,6 +191,16 @@
         }
       })
       .then((u) => unlisten.push(u));
+    onCallLog(async (e) => {
+      if (e.group_id || e.peer_id !== peer.id) return;
+      const stick = nearBottom();
+      callLog = [...callLog, e];
+      if (!e.read && document.hasFocus()) {
+        await markRead(peer.id);
+        onChange();
+      }
+      if (stick) await toBottom();
+    }).then((u) => unlisten.push(u));
     onMessage(async (m) => {
       if (m.peer_id !== peer.id) return;
       const stick = nearBottom();
@@ -199,13 +214,17 @@
     return () => unlisten.forEach((u) => u());
   });
 
-  type Item = { kind: "m"; ts: number; key: string; m: Message } | { kind: "t"; ts: number; key: string; t: Transfer };
+  type Item =
+    | { kind: "m"; ts: number; key: string; m: Message }
+    | { kind: "t"; ts: number; key: string; t: Transfer }
+    | { kind: "c"; ts: number; key: string; c: CallLogEntry };
   // Messages and files in one timeline. Only files inside the loaded message window are shown.
   const items = $derived.by(() => {
     const from = hasMore && messages.length ? messages[0].ts : -Infinity;
     const list: Item[] = [
       ...messages.map((m) => ({ kind: "m" as const, ts: m.ts, key: `m${m.outgoing}${m.id}`, m })),
       ...transfers.filter((t) => t.ts >= from).map((t) => ({ kind: "t" as const, ts: t.ts, key: `t${t.outgoing}${t.id}`, t })),
+      ...callLog.filter((c) => c.ts >= from).map((c, i) => ({ kind: "c" as const, ts: c.ts, key: `c${c.id}${i}`, c })),
     ];
     return list.sort((a, b) => a.ts - b.ts);
   });
@@ -227,8 +246,8 @@
         {peer.online ? "Online" : `Offline · last seen ${seen(peer.last_seen_secs)}`}
       </div>
     </div>
-    <button class="ghost call" disabled={!peer.online || inCall} onclick={callPeer}
-      title={!peer.online ? `${peer.name} is offline` : inCall ? "You're already in a call" : `Call ${peer.name}`}>
+    <button class="ghost call" disabled={!canCall} onclick={callPeer}
+      title={!canCall ? "End or resume your call on hold first" : peer.online ? `Call ${peer.name}` : `${peer.name} looks offline; the call may not get through`}>
       <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 16.9v3a2 2 0 0 1-2.2 2 19.8 19.8 0 0 1-8.6-3.1 19.5 19.5 0 0 1-6-6A19.8 19.8 0 0 1 2.1 4.2 2 2 0 0 1 4.1 2h3a2 2 0 0 1 2 1.7c.1.9.4 1.8.7 2.7a2 2 0 0 1-.5 2.1L8 9.8a16 16 0 0 0 6 6l1.3-1.3a2 2 0 0 1 2.1-.4c.9.3 1.8.6 2.7.7a2 2 0 0 1 1.7 2z" /></svg>
       Call
     </button>
@@ -272,7 +291,11 @@
     {/if}
     {#each items as item, i (item.key)}
       {#if showDay(i)}<div class="day muted small">{day(item.ts)}</div>{/if}
-      {#if item.kind === "t"}
+      {#if item.kind === "c"}
+        {@const c = item.c}
+        <CallLogLine e={c} action={!c.outgoing && c.outcome === "missed" || c.outgoing && c.outcome !== "answered" ? "Call back" : null}
+          onAction={callPeer} />
+      {:else if item.kind === "t"}
         <FileCard t={item.t} peerName={peer.name} onError={(e) => (error = e)} />
       {:else}
       {@const m = item.m}

@@ -1,39 +1,72 @@
-//! Voice calls, 1:1 and in groups.
+//! Voice calls, 1:1 and in groups, with call waiting and hold.
 //!
 //! Audio goes over QUIC datagrams: `[1][call tag: u32][seq: u32][opus packet]`, sent
 //! directly to every other participant (full mesh); the receiver mixes all speakers.
+//! Every second each side also sends `[2][call tag]` ("still here") to everyone in its
+//! calls, so a participant who sends no audio (no microphone, or on hold) isn't taken
+//! for gone. Someone not heard from at all for `GONE_TIMEOUT` is dropped.
+//!
+//! I can have up to three calls at once: the `active` one (with sound devices), one
+//! `held`, and one `waiting` (ringing). A second caller rings as `waiting`; answering
+//! holds or ends the active call. When the active call ends, the held one resumes.
+//! Holding tells the others (`CallHold`), who then stop sending me audio.
 //!
 //! 1:1 signaling: `CallInvite` → `CallAnswer` → `CallEnd`, with a ring timeout.
 //!
 //! Group calls have no owner. Joining sends `CallJoin { id, group_id }` to every online
 //! member: members in that call add the joiner and answer with their own `CallJoin`, so
-//! both sides send to each other; members not in it see that a call is going on (and it
-//! rings once). People in the call repeat the announcement now and then for members who
-//! come online later. If two people start a call at the same moment, everyone moves to
-//! the call with the lower id. `CallLeave` says goodbye; a participant who goes silent
-//! is dropped, but the call goes on.
+//! both sides send to each other; members not in it see that a call is going on, and it
+//! rings for them once: after declining, missing or leaving it, only an explicit
+//! `CallRing` from someone in the call rings them again. People in the call repeat the
+//! announcement now and then for members who come online later. If two people start a
+//! call at the same moment, everyone moves to the call with the lower id. `CallLeave`
+//! says goodbye; a participant who goes silent is dropped, but the call goes on.
+//!
+//! Every call that ends is written to the call log (shown in the chat with that person
+//! or group; missed calls count as unread).
 
 use crate::audio::{Engine, Stats};
 use crate::devices::AudioBackend;
 use crate::discovery::Discovery;
 use crate::group::is_joined;
-use crate::store::{now_ms, Store};
+use crate::store::{now_ms, CallLogEntry, Store};
 use crate::transport::{Request, Response, Transport};
 use anyhow::{anyhow, bail, Result};
 use bytes::{BufMut, Bytes, BytesMut};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const DGRAM_VOICE: u8 = 1;
+const DGRAM_KEEPALIVE: u8 = 2;
+#[cfg(not(test))]
 const RING_TIMEOUT: Duration = Duration::from_secs(30);
-const SILENCE_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(test)]
+const RING_TIMEOUT: Duration = Duration::from_secs(6);
+/// A participant not heard from (audio or keepalive) for this long is gone.
+#[cfg(not(test))]
+const GONE_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(test)]
+const GONE_TIMEOUT: Duration = Duration::from_secs(4);
 /// How often people in a group call tell the other members it's going on.
+#[cfg(not(test))]
 const ANNOUNCE_EVERY: Duration = Duration::from_secs(10);
+#[cfg(test)]
+const ANNOUNCE_EVERY: Duration = Duration::from_secs(2);
 /// A group call we heard about is forgotten if nobody mentions it for this long.
 const AVAILABLE_TTL: Duration = Duration::from_secs(25);
+
+// Why a call ended; also decides how it's logged (see `outcome`).
+const R_THEY_DECLINED: &str = "They declined.";
+const R_BUSY: &str = "They're on another call.";
+const R_NO_ANSWER: &str = "No answer.";
+const R_CALL_ENDED: &str = "Call ended.";
+const R_YOU_DECLINED: &str = "You declined.";
+const R_YOU_DIDNT_JOIN: &str = "You didn't join.";
+const R_YOU_LEFT: &str = "You left the call.";
+const R_LOST: &str = "The connection was lost.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -47,11 +80,21 @@ pub enum Status {
     Ended,
 }
 
+/// What to do with the active call when answering another.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AcceptMode {
+    Hold,
+    End,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct ParticipantView {
     pub id: String,
     /// How loud they are right now, 0..=1.
     pub level: f32,
+    /// They put this call on hold.
+    pub held: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -78,6 +121,17 @@ pub struct CallStats {
     pub rtt_ms: u32,
 }
 
+/// All my calls.
+#[derive(Clone, Debug, Serialize, Default)]
+pub struct CallsView {
+    /// The call I'm talking in.
+    pub active: Option<CallView>,
+    /// A call I put on hold.
+    pub held: Option<CallView>,
+    /// An incoming call ringing (possibly while I'm in another).
+    pub waiting: Option<CallView>,
+}
+
 /// A call going on in one of my groups that I'm not in.
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct GroupCallView {
@@ -95,23 +149,54 @@ struct Call {
     group_id: Option<String>,
     outgoing: bool,
     status: Status,
+    created_ms: i64,
     started_ms: Option<i64>,
+    /// Only the active call has these.
     engine: Option<Arc<Engine>>,
     audio: Option<Box<dyn Send>>,
-    /// Others in the call → when we last heard audio from them.
+    /// Others in the call → when we last heard from them.
     participants: HashMap<String, Instant>,
-    /// Who the audio goes to (kept equal to `participants`' keys).
+    /// Participants who put the call on hold.
+    held_by: HashSet<String>,
+    /// Who the audio goes to: participants not holding the call.
     targets: Arc<Mutex<Vec<String>>>,
     muted: bool,
 }
 
 impl Call {
+    fn new(id: String, peer_id: &str, group_id: Option<String>, outgoing: bool, status: Status) -> Self {
+        let mut c = Call {
+            tag: Arc::new(AtomicU32::new(tag_of(&id))),
+            id,
+            peer_id: peer_id.to_string(),
+            group_id,
+            outgoing,
+            status,
+            created_ms: now_ms(),
+            started_ms: None,
+            engine: None,
+            audio: None,
+            participants: HashMap::new(),
+            held_by: HashSet::new(),
+            targets: Arc::default(),
+            muted: false,
+        };
+        if !peer_id.is_empty() {
+            c.add(peer_id);
+        }
+        c
+    }
+
     fn view(&self) -> CallView {
         let levels = self.engine.as_ref().map(|e| e.levels()).unwrap_or_default();
         let mut participants: Vec<ParticipantView> = self
             .participants
             .keys()
-            .map(|id| ParticipantView { id: id.clone(), level: levels.get(id).copied().unwrap_or(0.0) })
+            .map(|id| ParticipantView {
+                id: id.clone(),
+                level: levels.get(id).copied().unwrap_or(0.0),
+                held: self.held_by.contains(id),
+            })
             .collect();
         participants.sort_by(|a, b| a.id.cmp(&b.id));
         CallView {
@@ -140,11 +225,31 @@ impl Call {
         if self.participants.remove(peer).is_none() {
             return false;
         }
+        self.held_by.remove(peer);
         self.targets.lock().unwrap().retain(|p| p != peer);
         if let Some(e) = &self.engine {
             e.remove_source(peer);
         }
         true
+    }
+
+    fn set_held_by(&mut self, peer: &str, held: bool) -> bool {
+        if !self.participants.contains_key(peer) {
+            return false;
+        }
+        let mut targets = self.targets.lock().unwrap();
+        if held {
+            targets.retain(|p| p != peer);
+            if let Some(e) = &self.engine {
+                e.remove_source(peer);
+            }
+            self.held_by.insert(peer.to_string())
+        } else {
+            if !targets.iter().any(|p| p == peer) {
+                targets.push(peer.to_string());
+            }
+            self.held_by.remove(peer)
+        }
     }
 
     fn set_id(&mut self, id: &str) {
@@ -155,6 +260,68 @@ impl Call {
     fn in_group(&self, group_id: &str) -> bool {
         self.group_id.as_deref() == Some(group_id)
     }
+
+    /// Stop the sound devices (holding or ending).
+    fn take_audio(&mut self) -> Option<Box<dyn Send>> {
+        self.engine = None;
+        self.audio.take()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Slot {
+    Active,
+    Held,
+    Waiting,
+}
+
+const SLOTS: [Slot; 3] = [Slot::Active, Slot::Held, Slot::Waiting];
+
+#[derive(Default)]
+struct Calls {
+    active: Option<Call>,
+    held: Option<Call>,
+    waiting: Option<Call>,
+}
+
+impl Calls {
+    fn slot(&mut self, s: Slot) -> &mut Option<Call> {
+        match s {
+            Slot::Active => &mut self.active,
+            Slot::Held => &mut self.held,
+            Slot::Waiting => &mut self.waiting,
+        }
+    }
+
+    fn get(&self, s: Slot) -> Option<&Call> {
+        match s {
+            Slot::Active => self.active.as_ref(),
+            Slot::Held => self.held.as_ref(),
+            Slot::Waiting => self.waiting.as_ref(),
+        }
+    }
+
+    fn find(&self, id: &str) -> Option<Slot> {
+        SLOTS.into_iter().find(|s| self.get(*s).is_some_and(|c| c.id == id))
+    }
+
+    fn by_id(&mut self, id: &str) -> Option<&mut Call> {
+        let s = self.find(id)?;
+        self.slot(s).as_mut()
+    }
+
+    fn in_group(&self, group_id: &str) -> Option<Slot> {
+        SLOTS.into_iter().find(|s| self.get(*s).is_some_and(|c| c.in_group(group_id)))
+    }
+
+    fn all(&self) -> impl Iterator<Item = &Call> {
+        SLOTS.into_iter().filter_map(|s| self.get(s))
+    }
+
+    /// Room for another incoming call to ring.
+    fn can_ring(&self) -> bool {
+        self.waiting.is_none() && !(self.active.is_some() && self.held.is_some())
+    }
 }
 
 struct Available {
@@ -164,7 +331,19 @@ struct Available {
 }
 
 pub type OnCall = Arc<dyn Fn(&CallView) + Send + Sync>;
+pub type OnCalls = Arc<dyn Fn(&CallsView) + Send + Sync>;
 pub type OnGroupCalls = Arc<dyn Fn(&[GroupCallView]) + Send + Sync>;
+pub type OnCallLog = Arc<dyn Fn(&CallLogEntry) + Send + Sync>;
+
+/// Callbacks into the UI.
+pub struct CallEvents {
+    /// Each call that changed, including ones that just ended (status `Ended`).
+    pub on_call: OnCall,
+    /// All my calls, after any change.
+    pub on_calls: OnCalls,
+    pub on_group_calls: OnGroupCalls,
+    pub on_call_log: OnCallLog,
+}
 
 pub struct Devices {
     pub input: String,
@@ -179,13 +358,12 @@ struct Inner {
     disc: Discovery,
     me: String,
     backend: Arc<dyn AudioBackend>,
-    on_call: OnCall,
-    on_group_calls: OnGroupCalls,
-    call: Mutex<Option<Call>>,
+    events: CallEvents,
+    calls: Mutex<Calls>,
     devices: Mutex<Devices>,
     /// group id → a call going on there that I'm not in.
     available: Mutex<HashMap<String, Available>>,
-    /// Group calls I declined or missed: they don't ring again.
+    /// Group calls I declined, missed or left: they don't ring again by themselves.
     dismissed: Mutex<HashSet<String>>,
 }
 
@@ -206,6 +384,27 @@ fn valid_id(id: &str) -> bool {
     id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// How an ended call goes in the log.
+fn outcome(c: &Call, reason: &str) -> &'static str {
+    if c.started_ms.is_some() {
+        return "answered";
+    }
+    if c.outgoing {
+        match reason {
+            R_THEY_DECLINED => "declined",
+            R_BUSY => "busy",
+            R_NO_ANSWER => "no_answer",
+            R_CALL_ENDED => "canceled",
+            _ => "failed",
+        }
+    } else {
+        match reason {
+            R_YOU_DECLINED | R_YOU_DIDNT_JOIN => "declined",
+            _ => "missed",
+        }
+    }
+}
+
 impl Voice {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -215,8 +414,7 @@ impl Voice {
         me: String,
         backend: Arc<dyn AudioBackend>,
         devices: Devices,
-        on_call: OnCall,
-        on_group_calls: OnGroupCalls,
+        events: CallEvents,
     ) -> Self {
         Self(Arc::new(Inner {
             transport,
@@ -224,9 +422,8 @@ impl Voice {
             disc,
             me,
             backend,
-            on_call,
-            on_group_calls,
-            call: Mutex::new(None),
+            events,
+            calls: Mutex::default(),
             devices: Mutex::new(devices),
             available: Mutex::default(),
             dismissed: Mutex::default(),
@@ -237,8 +434,8 @@ impl Voice {
         *self.0.devices.lock().unwrap() = d;
     }
 
-    /// Start the loop that reports call stats, drops silent participants and keeps
-    /// group calls announced.
+    /// Start the loop that reports call stats, sends keepalives, drops participants
+    /// who are gone and keeps group calls announced.
     pub fn start(&self) {
         let v = self.clone();
         tokio::spawn(async move {
@@ -256,92 +453,91 @@ impl Voice {
     }
 
     fn tick(&self) {
-        let mut dead_call = None;
+        let mut lost_calls = Vec::new();
         let mut dropped = Vec::new();
-        let view = {
-            let mut call = self.0.call.lock().unwrap();
-            match call.as_mut() {
-                Some(c) if c.status == Status::Active => {
-                    let silent: Vec<String> =
-                        c.participants.iter().filter(|(_, t)| t.elapsed() > SILENCE_TIMEOUT).map(|(p, _)| p.clone()).collect();
-                    if c.group_id.is_none() {
-                        if !silent.is_empty() {
-                            dead_call = Some(c.id.clone());
-                        }
-                    } else {
-                        for p in &silent {
-                            c.remove(p);
-                        }
-                        dropped = silent;
-                    }
-                    let mut view = c.view();
-                    view.stats = c.engine.as_ref().map(|e| CallStats {
-                        audio: e.stats(),
-                        rtt_ms: c
-                            .participants
-                            .keys()
-                            .filter_map(|p| self.0.transport.rtt(p))
-                            .max()
-                            .map(|d| d.as_millis() as u32)
-                            .unwrap_or(0),
-                    });
-                    Some(view)
+        let mut keepalives: Vec<(u32, Vec<String>)> = Vec::new();
+        let any = {
+            let mut calls = self.0.calls.lock().unwrap();
+            let mut any = false;
+            for s in [Slot::Active, Slot::Held] {
+                let Some(c) = calls.slot(s).as_mut() else { continue };
+                if c.status != Status::Active {
+                    continue;
                 }
-                _ => None,
+                any = true;
+                keepalives.push((c.tag.load(Ordering::Relaxed), c.participants.keys().cloned().collect()));
+                let gone: Vec<String> =
+                    c.participants.iter().filter(|(_, t)| t.elapsed() > GONE_TIMEOUT).map(|(p, _)| p.clone()).collect();
+                if c.group_id.is_none() {
+                    if !gone.is_empty() {
+                        lost_calls.push(c.id.clone());
+                    }
+                } else {
+                    for p in &gone {
+                        c.remove(p);
+                    }
+                    dropped.extend(gone);
+                }
             }
+            any
         };
+        for (tag, to) in keepalives {
+            let mut b = BytesMut::with_capacity(5);
+            b.put_u8(DGRAM_KEEPALIVE);
+            b.put_u32(tag);
+            let b = b.freeze();
+            for p in to {
+                let _ = self.0.transport.send_datagram(&p, b.clone());
+            }
+        }
         if !dropped.is_empty() {
-            log::info!("dropped silent call participants: {dropped:?}");
+            log::info!("dropped call participants who went away: {dropped:?}");
         }
-        if let Some(view) = view {
-            (self.0.on_call)(&view);
+        if any {
+            self.emit(); // levels and stats
         }
-        if let Some(id) = dead_call {
-            self.end(&id, "The connection was lost.", true);
+        for id in lost_calls {
+            self.end(&id, R_LOST, true);
         }
     }
 
+    /// All my calls.
+    pub fn state(&self) -> CallsView {
+        let calls = self.0.calls.lock().unwrap();
+        let mut active = calls.active.as_ref().map(Call::view);
+        if let (Some(v), Some(c)) = (active.as_mut(), calls.active.as_ref()) {
+            v.stats = c.engine.as_ref().map(|e| CallStats {
+                audio: e.stats(),
+                rtt_ms: c
+                    .participants
+                    .keys()
+                    .filter_map(|p| self.0.transport.rtt(p))
+                    .max()
+                    .map(|d| d.as_millis() as u32)
+                    .unwrap_or(0),
+            });
+        }
+        CallsView { active, held: calls.held.as_ref().map(Call::view), waiting: calls.waiting.as_ref().map(Call::view) }
+    }
+
+    /// The call I'm talking in.
     pub fn current(&self) -> Option<CallView> {
-        self.0.call.lock().unwrap().as_ref().map(Call::view)
+        self.0.calls.lock().unwrap().active.as_ref().map(Call::view)
     }
 
     fn emit(&self) {
-        if let Some(v) = self.current() {
-            (self.0.on_call)(&v);
+        let st = self.state();
+        for v in [&st.active, &st.held, &st.waiting].into_iter().flatten() {
+            (self.0.events.on_call)(v);
         }
+        (self.0.events.on_calls)(&st);
     }
 
-    fn new_call(&self, id: String, peer_id: &str, group_id: Option<String>, outgoing: bool, status: Status) -> Result<()> {
-        let mut call = self.0.call.lock().unwrap();
-        if call.is_some() {
-            bail!("You're already in a call.");
-        }
-        let mut c = Call {
-            tag: Arc::new(AtomicU32::new(tag_of(&id))),
-            id,
-            peer_id: peer_id.to_string(),
-            group_id,
-            outgoing,
-            status,
-            started_ms: None,
-            engine: None,
-            audio: None,
-            participants: HashMap::new(),
-            targets: Arc::default(),
-            muted: false,
-        };
-        if !peer_id.is_empty() {
-            c.add(peer_id);
-        }
-        *call = Some(c);
-        Ok(())
-    }
-
-    /// Change status if the current call has this id and one of the `from` statuses.
+    /// Change status if the call with this id has one of the `from` statuses.
     fn transition(&self, id: &str, from: &[Status], to: Status) -> bool {
-        let mut call = self.0.call.lock().unwrap();
-        match call.as_mut() {
-            Some(c) if c.id == id && from.contains(&c.status) => {
+        let mut calls = self.0.calls.lock().unwrap();
+        match calls.by_id(id) {
+            Some(c) if from.contains(&c.status) => {
                 c.status = to;
                 true
             }
@@ -349,39 +545,77 @@ impl Voice {
         }
     }
 
-    /// End the call with this id (if it's still the current one).
+    /// End the call with this id (if it's still going); the held call resumes if
+    /// this was the active one.
     fn end(&self, id: &str, reason: &str, notify: bool) {
-        let ended = {
-            let mut call = self.0.call.lock().unwrap();
-            if call.as_ref().is_some_and(|c| c.id == id) { call.take() } else { None }
+        self.end_with(id, reason, notify, true);
+    }
+
+    fn end_with(&self, id: &str, reason: &str, notify: bool, resume: bool) {
+        let (ended, was_active) = {
+            let mut calls = self.0.calls.lock().unwrap();
+            match calls.find(id) {
+                Some(s) => (calls.slot(s).take(), s == Slot::Active),
+                None => (None, false),
+            }
         };
         let Some(mut c) = ended else { return };
-        drop(c.audio.take()); // stops the sound devices
+        drop(c.take_audio()); // stops the sound devices
         log::info!("call {} ended: {reason}", c.id);
+        if c.group_id.is_some() {
+            self.0.dismissed.lock().unwrap().insert(c.id.clone());
+        }
+        self.log_call(&c, reason);
         let mut view = c.view();
         view.status = Status::Ended;
         view.ended_reason = Some(reason.to_string());
-        (self.0.on_call)(&view);
-        if !notify {
-            return;
-        }
-        let t = self.0.transport.clone();
-        match &c.group_id {
-            None => {
-                let (peer, id) = (c.peer_id.clone(), c.id.clone());
-                tokio::spawn(async move {
-                    let _ = t.request(&peer, &Request::CallEnd { id }).await;
-                });
-            }
-            // Tell everyone: those in the call stop sending, the others stop showing it.
-            Some(gid) => {
-                for p in self.online_members(gid) {
-                    let (t, id) = (t.clone(), c.id.clone());
+        (self.0.events.on_call)(&view);
+        (self.0.events.on_calls)(&self.state());
+        if notify {
+            let t = self.0.transport.clone();
+            match &c.group_id {
+                None => {
+                    let (peer, id) = (c.peer_id.clone(), c.id.clone());
                     tokio::spawn(async move {
-                        let _ = t.request(&p, &Request::CallLeave { id }).await;
+                        let _ = t.request(&peer, &Request::CallEnd { id }).await;
                     });
                 }
+                // Tell everyone: those in the call stop sending, the others stop showing it.
+                Some(gid) => {
+                    for p in self.online_members(gid) {
+                        let (t, id) = (t.clone(), c.id.clone());
+                        tokio::spawn(async move {
+                            let _ = t.request(&p, &Request::CallLeave { id }).await;
+                        });
+                    }
+                }
             }
+        }
+        if was_active && resume && self.0.calls.lock().unwrap().held.is_some() {
+            let v = self.clone();
+            tokio::spawn(async move {
+                if let Err(e) = v.resume().await {
+                    log::info!("resuming the held call failed: {e:#}");
+                }
+            });
+        }
+    }
+
+    fn log_call(&self, c: &Call, reason: &str) {
+        let outcome = outcome(c, reason);
+        let e = CallLogEntry {
+            id: c.id.clone(),
+            peer_id: c.peer_id.clone(),
+            group_id: c.group_id.clone().unwrap_or_default(),
+            outgoing: c.outgoing,
+            outcome: outcome.to_string(),
+            ts: c.created_ms,
+            duration_ms: c.started_ms.map(|s| (now_ms() - s).max(0)).unwrap_or(0),
+            read: outcome != "missed",
+        };
+        match self.0.store.insert_call_log(&e) {
+            Ok(()) => (self.0.events.on_call_log)(&e),
+            Err(err) => log::warn!("can't log call: {err:#}"),
         }
     }
 
@@ -389,16 +623,110 @@ impl Voice {
         let v = self.clone();
         tokio::spawn(async move {
             tokio::time::sleep(RING_TIMEOUT).await;
-            let ringing = v.0.call.lock().unwrap().as_ref().and_then(|c| {
-                (c.id == id && matches!(c.status, Status::Calling | Status::Ringing)).then(|| c.group_id.is_some())
-            });
-            if let Some(group) = ringing {
-                if group {
-                    v.0.dismissed.lock().unwrap().insert(id.clone());
-                }
+            let ringing = {
+                let calls = v.0.calls.lock().unwrap();
+                calls.find(&id).and_then(|s| calls.get(s)).is_some_and(|c| matches!(c.status, Status::Calling | Status::Ringing))
+            };
+            if ringing {
                 v.end(&id, reason, notify_peer);
             }
         });
+    }
+
+    /// Tell the others in call `id` that I put it on hold (or took it off hold).
+    fn send_hold(&self, id: &str, held: bool) {
+        let to: Vec<String> =
+            self.0.calls.lock().unwrap().by_id(id).map(|c| c.participants.keys().cloned().collect()).unwrap_or_default();
+        self.send_hold_to(id, held, to);
+    }
+
+    fn send_hold_to(&self, id: &str, held: bool, to: Vec<String>) {
+        for p in to {
+            let t = self.0.transport.clone();
+            let req = Request::CallHold { id: id.to_string(), held };
+            tokio::spawn(async move {
+                let _ = t.request(&p, &req).await;
+            });
+        }
+    }
+
+    /// Put the active call on hold (nothing to do without one).
+    fn hold_active(&self) -> Result<()> {
+        let (id, guard) = {
+            let mut calls = self.0.calls.lock().unwrap();
+            match calls.active.as_ref() {
+                None => return Ok(()),
+                Some(_) if calls.held.is_some() => bail!("You already have a call on hold. End it or switch to it first."),
+                Some(c) if c.status != Status::Active => bail!("Hang up the call you're making first."),
+                Some(_) => {}
+            }
+            let mut c = calls.active.take().expect("checked above");
+            let guard = c.take_audio();
+            let id = c.id.clone();
+            calls.held = Some(c);
+            (id, guard)
+        };
+        drop(guard);
+        log::info!("call {id} on hold");
+        self.send_hold(&id, true);
+        self.emit();
+        Ok(())
+    }
+
+    /// Take the held call off hold (when there's no active call).
+    pub async fn resume(&self) -> Result<()> {
+        let id = {
+            let mut calls = self.0.calls.lock().unwrap();
+            if calls.active.is_some() {
+                bail!("You're in another call.");
+            }
+            let Some(c) = calls.held.take() else { bail!("There's no call on hold.") };
+            let id = c.id.clone();
+            calls.active = Some(c);
+            id
+        };
+        log::info!("call {id} resumed");
+        self.send_hold(&id, false);
+        self.emit();
+        self.start_audio(&id).await
+    }
+
+    /// Switch between the active and the held call.
+    pub async fn swap(&self) -> Result<()> {
+        if self.0.calls.lock().unwrap().active.is_none() {
+            return self.resume().await;
+        }
+        let (to_hold, to_resume, guard) = {
+            let mut calls = self.0.calls.lock().unwrap();
+            if calls.held.is_none() {
+                bail!("There's no call on hold.");
+            }
+            match calls.active.as_ref() {
+                None => bail!("There's no call to switch from."),
+                Some(c) if c.status != Status::Active => bail!("Hang up the call you're making first."),
+                Some(_) => {}
+            }
+            let mut a = calls.active.take().expect("checked above");
+            let guard = a.take_audio();
+            let h = calls.held.take().expect("checked above");
+            let ids = (a.id.clone(), h.id.clone());
+            calls.held = Some(a);
+            calls.active = Some(h);
+            (ids.0, ids.1, guard)
+        };
+        drop(guard);
+        self.send_hold(&to_hold, true);
+        self.send_hold(&to_resume, false);
+        self.emit();
+        self.start_audio(&to_resume).await
+    }
+
+    /// Hang up the call on hold.
+    pub fn end_held(&self) {
+        let held = self.0.calls.lock().unwrap().held.as_ref().map(|c| (c.id.clone(), c.group_id.is_some()));
+        if let Some((id, group)) = held {
+            self.end(&id, if group { R_YOU_LEFT } else { R_CALL_ENDED }, true);
+        }
     }
 
     // ---- groups ----
@@ -427,26 +755,31 @@ impl Voice {
         }
     }
 
-    /// Tell every online member that we're in this group call.
-    fn announce(&self) {
-        let Some((id, gid)) = self.0.call.lock().unwrap().as_ref().and_then(|c| {
-            (c.status == Status::Active).then(|| c.group_id.clone().map(|g| (c.id.clone(), g))).flatten()
+    /// Tell every online member that we're in group call `id`.
+    fn announce(&self, id: &str) {
+        let Some(gid) = self.0.calls.lock().unwrap().by_id(id).and_then(|c| {
+            (c.status == Status::Active).then(|| c.group_id.clone()).flatten()
         }) else {
             return;
         };
-        self.send_join(self.online_members(&gid), &id, &gid);
+        self.send_join(self.online_members(&gid), id, &gid);
     }
 
-    /// Remind members who aren't in our group call (yet) that it's going on.
+    /// Remind members who aren't in our group calls (yet) that they're going on.
     fn announce_to_absent(&self) {
-        let Some((id, gid, inside)) = self.0.call.lock().unwrap().as_ref().and_then(|c| {
-            let gid = c.group_id.clone()?;
-            (c.status == Status::Active).then(|| (c.id.clone(), gid, c.participants.keys().cloned().collect::<HashSet<_>>()))
-        }) else {
-            return;
-        };
-        let absent = self.online_members(&gid).into_iter().filter(|p| !inside.contains(p)).collect();
-        self.send_join(absent, &id, &gid);
+        let ours: Vec<(String, String, HashSet<String>)> = self
+            .0
+            .calls
+            .lock()
+            .unwrap()
+            .all()
+            .filter(|c| c.status == Status::Active)
+            .filter_map(|c| Some((c.id.clone(), c.group_id.clone()?, c.participants.keys().cloned().collect())))
+            .collect();
+        for (id, gid, inside) in ours {
+            let absent = self.online_members(&gid).into_iter().filter(|p| !inside.contains(p)).collect();
+            self.send_join(absent, &id, &gid);
+        }
     }
 
     pub fn group_calls(&self) -> Vec<GroupCallView> {
@@ -467,7 +800,7 @@ impl Voice {
     }
 
     fn emit_group_calls(&self) {
-        (self.0.on_group_calls)(&self.group_calls());
+        (self.0.events.on_group_calls)(&self.group_calls());
     }
 
     fn expire_available(&self) {
@@ -482,47 +815,142 @@ impl Voice {
         }
     }
 
-    /// Join the call going on in a group, or start one.
+    /// Remember that `from` is in group call `id`. True if it's a call we didn't know of.
+    fn note_available(&self, group_id: &str, id: &str, from: &str) -> bool {
+        let mut avail = self.0.available.lock().unwrap();
+        let known = avail.get(group_id).map(|a| a.id.clone());
+        match known {
+            Some(k) if k == id => {
+                let a = avail.get_mut(group_id).expect("just found");
+                a.participants.insert(from.to_string());
+                a.seen = Instant::now();
+                false
+            }
+            Some(k) if k.as_str() < id => {
+                // They'll move to the lower one.
+                avail.get_mut(group_id).expect("just found").seen = Instant::now();
+                false
+            }
+            _ => {
+                // A call moving to a lower id is still the same call: if I'd dismissed
+                // it, it stays dismissed.
+                if let Some(old) = known {
+                    let mut d = self.0.dismissed.lock().unwrap();
+                    if d.contains(&old) {
+                        d.insert(id.to_string());
+                    }
+                }
+                avail.insert(
+                    group_id.to_string(),
+                    Available { id: id.to_string(), participants: HashSet::from([from.to_string()]), seen: Instant::now() },
+                );
+                true
+            }
+        }
+    }
+
+    /// Both of us are members of this group (else the error to answer with).
+    fn check_group(&self, from: &str, group_id: &str) -> Option<Response> {
+        match self.0.store.group(group_id) {
+            Ok(Some(g)) if is_joined(&g, from) && is_joined(&g, &self.0.me) => None,
+            Ok(_) => Some(Response::Error { message: "unknown group".into() }),
+            Err(e) => {
+                log::warn!("can't read group: {e:#}");
+                Some(Response::Error { message: "storage error".into() })
+            }
+        }
+    }
+
+    /// Join the call going on in a group, or start one. A call I'm in is put on hold.
     pub async fn join_group(&self, group_id: &str) -> Result<CallView> {
-        let ringing_here = self
-            .0
-            .call
-            .lock()
-            .unwrap()
-            .as_ref()
-            .is_some_and(|c| c.in_group(group_id) && c.status == Status::Ringing);
-        if ringing_here {
-            self.accept().await?;
-            return self.current().ok_or_else(|| anyhow!("The call ended."));
+        let here = self.0.calls.lock().unwrap().in_group(group_id);
+        match here {
+            Some(Slot::Active) => return self.current().ok_or_else(|| anyhow!("The call ended.")),
+            Some(Slot::Waiting) => {
+                self.accept(AcceptMode::Hold).await?;
+                return self.current().ok_or_else(|| anyhow!("The call ended."));
+            }
+            Some(Slot::Held) => {
+                self.swap().await?;
+                return self.current().ok_or_else(|| anyhow!("The call ended."));
+            }
+            None => {}
         }
         match self.0.store.group(group_id)? {
             Some(g) if is_joined(&g, &self.0.me) => {}
             _ => bail!("You're not in this group."),
         }
+        self.hold_active()?;
         let existing = self.0.available.lock().unwrap().get(group_id).map(|a| (a.id.clone(), a.participants.clone()));
         let (id, others) = match existing {
             Some((id, p)) => (id, p),
             None => (new_id()?, HashSet::new()),
         };
-        self.new_call(id.clone(), "", Some(group_id.to_string()), true, Status::Connecting)?;
-        if let Some(c) = self.0.call.lock().unwrap().as_mut() {
+        {
+            let mut calls = self.0.calls.lock().unwrap();
+            if calls.active.is_some() {
+                bail!("You're already in a call.");
+            }
+            let mut c = Call::new(id.clone(), "", Some(group_id.to_string()), true, Status::Connecting);
             for p in &others {
                 c.add(p);
             }
+            calls.active = Some(c);
         }
         self.0.available.lock().unwrap().remove(group_id);
         self.emit_group_calls();
         self.emit();
         self.start_audio(&id).await?;
-        self.announce();
+        self.announce(&id);
         self.current().ok_or_else(|| anyhow!("The call ended."))
+    }
+
+    /// Ring a group member who isn't in my group call.
+    pub async fn ring(&self, peer: &str) -> Result<()> {
+        let (id, gid, inside) = {
+            let calls = self.0.calls.lock().unwrap();
+            match calls.active.as_ref() {
+                Some(c) if c.status == Status::Active && c.group_id.is_some() => {
+                    (c.id.clone(), c.group_id.clone().expect("checked"), c.participants.contains_key(peer))
+                }
+                _ => bail!("Start or join a group call first."),
+            }
+        };
+        if inside {
+            bail!("They're already in the call.");
+        }
+        match self.0.store.group(&gid)? {
+            Some(g) if is_joined(&g, peer) => {}
+            _ => bail!("They're not in this group."),
+        }
+        match self.0.transport.request(peer, &Request::CallRing { id, group_id: gid }).await {
+            Ok(Response::Error { message }) if message == "busy" => bail!("{R_BUSY}"),
+            Ok(Response::Error { message }) => bail!("Couldn't ring them: {message}"),
+            Ok(_) => Ok(()),
+            Err(e) => {
+                log::info!("ring failed: {e:#}");
+                bail!("Couldn't reach them.")
+            }
+        }
     }
 
     // ---- local actions ----
 
+    /// Call someone; a call I'm in is put on hold.
     pub fn call(&self, peer_id: &str) -> Result<CallView> {
+        let with_them = self.0.calls.lock().unwrap().all().any(|c| c.group_id.is_none() && c.peer_id == peer_id);
+        if with_them {
+            bail!("You're already in a call with them.");
+        }
+        self.hold_active()?;
         let id = new_id()?;
-        self.new_call(id.clone(), peer_id, None, true, Status::Calling)?;
+        {
+            let mut calls = self.0.calls.lock().unwrap();
+            if calls.active.is_some() {
+                bail!("You're already in a call.");
+            }
+            calls.active = Some(Call::new(id.clone(), peer_id, None, true, Status::Calling));
+        }
         self.emit();
         let v = self.clone();
         let (peer, cid) = (peer_id.to_string(), id.clone());
@@ -533,7 +961,7 @@ impl Voice {
                         v.emit();
                     }
                 }
-                Ok(Response::Error { message }) if message == "busy" => v.end(&cid, "They're on another call.", false),
+                Ok(Response::Error { message }) if message == "busy" => v.end(&cid, R_BUSY, false),
                 Ok(Response::Error { message }) => v.end(&cid, &format!("Call failed: {message}"), false),
                 Err(e) => {
                     log::info!("call invite failed: {e:#}");
@@ -541,25 +969,48 @@ impl Voice {
                 }
             }
         });
-        self.ring_timeout(id, "No answer.", true);
-        Ok(self.current().expect("just created"))
+        self.ring_timeout(id.clone(), R_NO_ANSWER, true);
+        self.0.calls.lock().unwrap().by_id(&id).map(|c| c.view()).ok_or_else(|| anyhow!("The call ended."))
     }
 
-    pub async fn accept(&self) -> Result<()> {
+    /// Answer the ringing call. A call I'm in is put on hold or ended (`mode`).
+    pub async fn accept(&self, mode: AcceptMode) -> Result<()> {
+        let ringing = self.0.calls.lock().unwrap().waiting.as_ref().is_some_and(|c| !c.outgoing && c.status == Status::Ringing);
+        if !ringing {
+            bail!("There's no incoming call to answer.");
+        }
+        let active = self.0.calls.lock().unwrap().active.as_ref().map(|c| (c.id.clone(), c.group_id.is_some()));
+        if let Some((aid, group)) = active {
+            match mode {
+                AcceptMode::Hold => self.hold_active()?,
+                AcceptMode::End => self.end_with(&aid, if group { R_YOU_LEFT } else { R_CALL_ENDED }, true, false),
+            }
+        }
         let (id, peer, group) = {
-            let call = self.0.call.lock().unwrap();
-            match call.as_ref() {
-                Some(c) if !c.outgoing && c.status == Status::Ringing => (c.id.clone(), c.peer_id.clone(), c.group_id.clone()),
-                _ => bail!("There's no incoming call to answer."),
+            let mut calls = self.0.calls.lock().unwrap();
+            if calls.active.is_some() {
+                bail!("You're already in a call.");
+            }
+            match calls.waiting.take() {
+                Some(mut c) if c.status == Status::Ringing => {
+                    c.status = Status::Connecting;
+                    let r = (c.id.clone(), c.peer_id.clone(), c.group_id.clone());
+                    calls.active = Some(c);
+                    r
+                }
+                other => {
+                    calls.waiting = other;
+                    bail!("The call ended.");
+                }
             }
         };
-        self.transition(&id, &[Status::Ringing], Status::Connecting);
         self.emit();
         if let Some(gid) = group {
             // Our ring list may be stale; joining takes whatever the call is called now.
             if let Some(a) = self.0.available.lock().unwrap().remove(&gid) {
-                if let Some(c) = self.0.call.lock().unwrap().as_mut() {
-                    if c.id == id && a.id < c.id {
+                let mut calls = self.0.calls.lock().unwrap();
+                if let Some(c) = calls.active.as_mut().filter(|c| c.id == id) {
+                    if a.id < c.id {
                         c.set_id(&a.id);
                     }
                     for p in &a.participants {
@@ -570,7 +1021,7 @@ impl Voice {
             self.emit_group_calls();
             let id = self.current().map(|c| c.id).unwrap_or(id);
             self.start_audio(&id).await?;
-            self.announce();
+            self.announce(&id);
             return Ok(());
         }
         match self.0.transport.request(&peer, &Request::CallAnswer { id: id.clone(), accept: true }).await {
@@ -582,21 +1033,21 @@ impl Voice {
         }
     }
 
+    /// Decline the ringing call.
     pub fn decline(&self) -> Result<()> {
         let (id, peer, group) = {
-            let call = self.0.call.lock().unwrap();
-            match call.as_ref() {
+            let calls = self.0.calls.lock().unwrap();
+            match calls.waiting.as_ref() {
                 Some(c) if !c.outgoing && c.status == Status::Ringing => (c.id.clone(), c.peer_id.clone(), c.group_id.is_some()),
                 _ => bail!("There's no incoming call."),
             }
         };
         if group {
             // A group call goes on without us; it can still be joined from the group.
-            self.0.dismissed.lock().unwrap().insert(id.clone());
-            self.end(&id, "You didn't join.", false);
+            self.end(&id, R_YOU_DIDNT_JOIN, false);
             return Ok(());
         }
-        self.end(&id, "You declined.", false);
+        self.end(&id, R_YOU_DECLINED, false);
         let t = self.0.transport.clone();
         tokio::spawn(async move {
             let _ = t.request(&peer, &Request::CallAnswer { id, accept: false }).await;
@@ -604,27 +1055,32 @@ impl Voice {
         Ok(())
     }
 
+    /// Hang up the active call (the held one resumes), or the held one if that's all.
     pub fn hang_up(&self) {
-        if let Some(c) = self.current() {
-            let reason = if c.group_id.is_some() { "You left the call." } else { "Call ended." };
-            self.end(&c.id, reason, true);
+        let target = {
+            let calls = self.0.calls.lock().unwrap();
+            calls.active.as_ref().or(calls.held.as_ref()).map(|c| (c.id.clone(), c.group_id.is_some()))
+        };
+        if let Some((id, group)) = target {
+            self.end(&id, if group { R_YOU_LEFT } else { R_CALL_ENDED }, true);
         }
     }
 
     pub fn set_muted(&self, muted: bool) {
-        let mut call = self.0.call.lock().unwrap();
-        if let Some(c) = call.as_mut() {
+        let mut calls = self.0.calls.lock().unwrap();
+        if let Some(c) = calls.active.as_mut() {
             c.muted = muted;
             if let Some(e) = &c.engine {
                 e.muted.store(muted, Ordering::Relaxed);
             }
         }
-        drop(call);
+        drop(calls);
         self.emit();
     }
 
+    /// Open the sound devices for the active call `id`.
     async fn start_audio(&self, id: &str) -> Result<()> {
-        let (tag, targets, muted) = match self.0.call.lock().unwrap().as_ref() {
+        let (tag, targets, muted) = match self.0.calls.lock().unwrap().active.as_ref() {
             Some(c) if c.id == id => (c.tag.clone(), c.targets.clone(), c.muted),
             _ => return Ok(()),
         };
@@ -659,25 +1115,27 @@ impl Voice {
             Err(e) => {
                 let msg = e.to_string();
                 // The id may have changed if a group call merged while devices opened.
-                let cur = self.current().map(|c| c.id).unwrap_or_else(|| id.to_string());
-                self.end(&cur, &msg, true);
+                let cur = self.0.calls.lock().unwrap().all().find(|c| Arc::ptr_eq(&c.tag, &this_call)).map(|c| c.id.clone());
+                if let Some(cur) = cur {
+                    self.end(&cur, &msg, true);
+                }
                 return Err(e);
             }
         };
         let ok = {
-            let mut call = self.0.call.lock().unwrap();
-            match call.as_mut() {
+            let mut calls = self.0.calls.lock().unwrap();
+            match calls.active.as_mut() {
                 Some(c) if Arc::ptr_eq(&c.tag, &this_call) && c.status != Status::Ended && c.engine.is_none() => {
                     c.engine = Some(engine);
                     c.audio = Some(guard);
                     c.status = Status::Active;
-                    c.started_ms = Some(now_ms());
+                    c.started_ms.get_or_insert_with(now_ms);
                     for t in c.participants.values_mut() {
                         *t = Instant::now();
                     }
                     true
                 }
-                _ => false, // ended while devices were opening; guard drops here
+                _ => false, // ended or put on hold while devices were opening; guard drops here
             }
         };
         if ok {
@@ -692,11 +1150,15 @@ impl Voice {
         if !valid_id(&id) {
             return Response::Error { message: "invalid call".into() };
         }
-        if self.current().is_some_and(|c| c.id == id) {
-            return Response::Ok; // retry of the same invite
-        }
-        if self.new_call(id.clone(), from, None, false, Status::Ringing).is_err() {
-            return Response::Error { message: "busy".into() };
+        {
+            let mut calls = self.0.calls.lock().unwrap();
+            if calls.find(&id).is_some() {
+                return Response::Ok; // retry of the same invite
+            }
+            if !calls.can_ring() || calls.all().any(|c| c.group_id.is_none() && c.peer_id == from) {
+                return Response::Error { message: "busy".into() };
+            }
+            calls.waiting = Some(Call::new(id.clone(), from, None, false, Status::Ringing));
         }
         self.emit();
         self.ring_timeout(id, "Missed call.", false);
@@ -704,12 +1166,19 @@ impl Voice {
     }
 
     pub fn on_answer(&self, from: &str, id: String, accept: bool) -> Response {
-        let ours = self.current().is_some_and(|c| c.id == id && c.peer_id == from && c.outgoing && c.group_id.is_none());
+        let ours = self
+            .0
+            .calls
+            .lock()
+            .unwrap()
+            .active
+            .as_ref()
+            .is_some_and(|c| c.id == id && c.peer_id == from && c.outgoing && c.group_id.is_none());
         if !ours {
             return Response::Error { message: "no such call".into() };
         }
         if !accept {
-            self.end(&id, "They declined.", false);
+            self.end(&id, R_THEY_DECLINED, false);
             return Response::Ok;
         }
         if self.transition(&id, &[Status::Calling, Status::Ringing], Status::Connecting) {
@@ -723,13 +1192,29 @@ impl Voice {
     }
 
     pub fn on_end(&self, from: &str, id: &str) -> Response {
-        let cur = self.current();
-        if cur.as_ref().is_some_and(|c| c.id == id && c.peer_id == from && c.group_id.is_none()) {
-            let reason = match cur.map(|c| (c.status, c.outgoing)) {
-                Some((Status::Ringing, false)) => "Missed call.",
+        let found = {
+            let calls = self.0.calls.lock().unwrap();
+            calls
+                .find(id)
+                .and_then(|s| calls.get(s))
+                .filter(|c| c.peer_id == from && c.group_id.is_none())
+                .map(|c| (c.status, c.outgoing))
+        };
+        if let Some(st) = found {
+            let reason = match st {
+                (Status::Ringing, false) => "Missed call.",
                 _ => "They hung up.",
             };
             self.end(id, reason, false);
+        }
+        Response::Ok
+    }
+
+    /// They put call `id` on hold, or took it off hold.
+    pub fn on_hold(&self, from: &str, id: &str, held: bool) -> Response {
+        let changed = self.0.calls.lock().unwrap().by_id(id).is_some_and(|c| c.set_held_by(from, held));
+        if changed {
+            self.emit();
         }
         Response::Ok
     }
@@ -739,68 +1224,55 @@ impl Voice {
         if !valid_id(&id) || !valid_id(&group_id) {
             return Response::Error { message: "invalid call".into() };
         }
-        match self.0.store.group(&group_id) {
-            Ok(Some(g)) if is_joined(&g, from) && is_joined(&g, &self.0.me) => {}
-            Ok(_) => return Response::Error { message: "unknown group".into() },
-            Err(e) => {
-                log::warn!("can't read group: {e:#}");
-                return Response::Error { message: "storage error".into() };
-            }
+        if let Some(r) = self.check_group(from, &group_id) {
+            return r;
         }
         enum Then {
             Nothing,
             Emit,
             /// They're new to our call: say hello back so they send to us too.
-            Greet(String),
+            Greet { our_id: String, held: bool },
             /// We moved to their (lower) call id: tell everyone.
-            Moved,
+            Moved(String),
             Available { ring: bool },
         }
         let then = {
-            let mut call = self.0.call.lock().unwrap();
-            match call.as_mut() {
-                Some(c) if c.in_group(&group_id) && c.status == Status::Ringing => {
-                    if id < c.id {
-                        c.set_id(&id);
+            let mut calls = self.0.calls.lock().unwrap();
+            match calls.in_group(&group_id) {
+                Some(Slot::Waiting) => {
+                    let c = calls.waiting.as_mut().expect("found");
+                    if c.status == Status::Ringing {
+                        if id < c.id {
+                            c.set_id(&id);
+                        }
+                        c.add(from);
+                        Then::Emit
+                    } else {
+                        Then::Nothing
                     }
-                    c.add(from);
-                    Then::Emit
                 }
-                Some(c) if c.in_group(&group_id) => {
+                Some(slot) => {
+                    let c = calls.slot(slot).as_mut().expect("found");
+                    let held = slot == Slot::Held;
                     if id == c.id {
-                        if c.add(from) { Then::Greet(c.id.clone()) } else { Then::Nothing }
+                        if c.add(from) { Then::Greet { our_id: c.id.clone(), held } } else { Then::Nothing }
                     } else if id < c.id {
                         c.set_id(&id);
                         c.add(from);
-                        Then::Moved
+                        Then::Moved(id.clone())
                     } else {
                         // They should move to ours.
                         c.add(from);
-                        Then::Greet(c.id.clone())
+                        Then::Greet { our_id: c.id.clone(), held }
                     }
                 }
-                other => {
-                    let idle = other.is_none();
-                    let mut avail = self.0.available.lock().unwrap();
-                    let fresh = match avail.get_mut(&group_id) {
-                        Some(a) if a.id == id => {
-                            a.participants.insert(from.to_string());
-                            a.seen = Instant::now();
-                            false
-                        }
-                        Some(a) if a.id < id => {
-                            a.seen = Instant::now();
-                            false
-                        }
-                        _ => {
-                            avail.insert(
-                                group_id.clone(),
-                                Available { id: id.clone(), participants: HashSet::from([from.to_string()]), seen: Instant::now() },
-                            );
-                            true
-                        }
-                    };
-                    let ring = idle && fresh && !self.0.dismissed.lock().unwrap().contains(&id);
+                None => {
+                    let can_ring = calls.can_ring();
+                    let fresh = self.note_available(&group_id, &id, from);
+                    let ring = can_ring && fresh && !self.0.dismissed.lock().unwrap().contains(&id);
+                    if ring {
+                        calls.waiting = Some(Call::new(id.clone(), from, Some(group_id.clone()), false, Status::Ringing));
+                    }
                     Then::Available { ring }
                 }
             }
@@ -808,19 +1280,23 @@ impl Voice {
         match then {
             Then::Nothing => {}
             Then::Emit => self.emit(),
-            Then::Greet(our_id) => {
+            Then::Greet { our_id, held } => {
                 self.emit();
-                if self.current().is_some_and(|c| c.status == Status::Active) {
+                let active = self.0.calls.lock().unwrap().by_id(&our_id).is_some_and(|c| c.status == Status::Active);
+                if active {
                     self.send_join(vec![from.to_string()], &our_id, &group_id);
+                    if held {
+                        self.send_hold_to(&our_id, true, vec![from.to_string()]);
+                    }
                 }
             }
-            Then::Moved => {
+            Then::Moved(id) => {
                 self.emit();
-                self.announce();
+                self.announce(&id);
             }
             Then::Available { ring } => {
                 self.emit_group_calls();
-                if ring && self.new_call(id.clone(), from, Some(group_id), false, Status::Ringing).is_ok() {
+                if ring {
                     self.emit();
                     self.ring_timeout(id, "Missed group call.", false);
                 }
@@ -829,12 +1305,38 @@ impl Voice {
         Response::Ok
     }
 
+    /// Someone in group call `id` rings me on purpose (even if I'd dismissed it).
+    pub fn on_ring(&self, from: &str, id: String, group_id: String) -> Response {
+        if !valid_id(&id) || !valid_id(&group_id) {
+            return Response::Error { message: "invalid call".into() };
+        }
+        if let Some(r) = self.check_group(from, &group_id) {
+            return r;
+        }
+        {
+            let mut calls = self.0.calls.lock().unwrap();
+            if calls.in_group(&group_id).is_some() {
+                return Response::Ok; // already in it, or it's ringing
+            }
+            if !calls.can_ring() {
+                return Response::Error { message: "busy".into() };
+            }
+            self.0.dismissed.lock().unwrap().remove(&id);
+            self.note_available(&group_id, &id, from);
+            calls.waiting = Some(Call::new(id.clone(), from, Some(group_id), false, Status::Ringing));
+        }
+        self.emit_group_calls();
+        self.emit();
+        self.ring_timeout(id, "Missed group call.", false);
+        Response::Ok
+    }
+
     /// Someone left group call `id`.
     pub fn on_leave(&self, from: &str, id: &str) -> Response {
         let (changed, ringing_alone) = {
-            let mut call = self.0.call.lock().unwrap();
-            match call.as_mut() {
-                Some(c) if c.id == id && c.group_id.is_some() => {
+            let mut calls = self.0.calls.lock().unwrap();
+            match calls.by_id(id) {
+                Some(c) if c.group_id.is_some() => {
                     let changed = c.remove(from);
                     (changed, c.status == Status::Ringing && c.participants.is_empty())
                 }
@@ -843,7 +1345,6 @@ impl Voice {
         };
         if ringing_alone {
             // Everyone who was in it left before we answered.
-            self.0.dismissed.lock().unwrap().insert(id.to_string());
             self.end(id, "The group call ended.", false);
         } else if changed {
             self.emit();
@@ -866,25 +1367,36 @@ impl Voice {
     }
 
     pub fn on_datagram(&self, from: &str, d: Bytes) {
-        if d.len() < 9 || d[0] != DGRAM_VOICE {
+        let kind = d.first().copied();
+        let ok = match kind {
+            Some(DGRAM_VOICE) => d.len() >= 9,
+            Some(DGRAM_KEEPALIVE) => d.len() >= 5,
+            _ => false,
+        };
+        if !ok {
             return;
         }
         let tag = u32::from_be_bytes([d[1], d[2], d[3], d[4]]);
-        let seq = u32::from_be_bytes([d[5], d[6], d[7], d[8]]);
         let engine = {
-            let mut call = self.0.call.lock().unwrap();
-            match call.as_mut() {
-                Some(c) if c.tag.load(Ordering::Relaxed) == tag => match c.participants.get_mut(from) {
-                    Some(t) => {
-                        *t = Instant::now();
-                        c.engine.clone()
+            let mut calls = self.0.calls.lock().unwrap();
+            let mut engine = None;
+            for s in [Slot::Active, Slot::Held] {
+                let Some(c) = calls.slot(s).as_mut() else { continue };
+                if c.tag.load(Ordering::Relaxed) != tag {
+                    continue;
+                }
+                if let Some(t) = c.participants.get_mut(from) {
+                    *t = Instant::now();
+                    if s == Slot::Active && kind == Some(DGRAM_VOICE) {
+                        engine = c.engine.clone();
                     }
-                    None => None,
-                },
-                _ => None,
+                }
+                break;
             }
+            engine
         };
         if let Some(e) = engine {
+            let seq = u32::from_be_bytes([d[5], d[6], d[7], d[8]]);
             e.receive(from, seq, &d[9..]);
         }
     }

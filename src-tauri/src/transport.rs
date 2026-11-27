@@ -49,6 +49,10 @@ pub enum Request {
     CallJoin { id: String, group_id: String },
     /// "I left group call `id`."
     CallLeave { id: String },
+    /// "I put call `id` on hold" (or took it off hold): stop/start sending me audio.
+    CallHold { id: String, held: bool },
+    /// "Join group call `id`": rings even if they declined or left it before.
+    CallRing { id: String, group_id: String },
     ScreenOffer {
         id: String,
         /// Offered to a whole group (older versions ignore it).

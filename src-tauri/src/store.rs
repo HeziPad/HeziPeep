@@ -23,6 +23,39 @@ pub struct Message {
     pub read: bool,
 }
 
+/// A call that ended, shown in the chat with that person or group.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct CallLogEntry {
+    pub id: String,
+    /// 1:1: the other person. Group: who rang me (empty if I started or joined it myself).
+    pub peer_id: String,
+    /// Empty for 1:1 calls.
+    pub group_id: String,
+    pub outgoing: bool,
+    /// answered, missed, declined, no_answer, busy, canceled or failed.
+    pub outcome: String,
+    /// When the call started ringing, ms since epoch.
+    pub ts: i64,
+    pub duration_ms: i64,
+    /// Only missed calls start unread.
+    pub read: bool,
+}
+
+const LOG_COLS: &str = "id, peer_id, group_id, outgoing, outcome, ts, duration_ms, read";
+
+fn row_to_log(r: &rusqlite::Row) -> rusqlite::Result<CallLogEntry> {
+    Ok(CallLogEntry {
+        id: r.get(0)?,
+        peer_id: r.get(1)?,
+        group_id: r.get(2)?,
+        outgoing: r.get(3)?,
+        outcome: r.get(4)?,
+        ts: r.get(5)?,
+        duration_ms: r.get(6)?,
+        read: r.get(7)?,
+    })
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct KnownPeer {
     pub id: String,
@@ -106,6 +139,18 @@ CREATE TABLE IF NOT EXISTS group_messages (
     PRIMARY KEY (group_id, id)
 );
 CREATE INDEX IF NOT EXISTS group_messages_ts ON group_messages(group_id, ts);
+CREATE TABLE IF NOT EXISTS call_log (
+    id TEXT NOT NULL,
+    peer_id TEXT NOT NULL,
+    group_id TEXT NOT NULL,
+    outgoing INTEGER NOT NULL,
+    outcome TEXT NOT NULL,
+    ts INTEGER NOT NULL,
+    duration_ms INTEGER NOT NULL,
+    read INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS call_log_peer ON call_log(peer_id, ts) WHERE group_id = '';
+CREATE INDEX IF NOT EXISTS call_log_group ON call_log(group_id, ts) WHERE group_id != '';
 CREATE TABLE IF NOT EXISTS group_outbox (
     group_id TEXT NOT NULL,
     msg_id TEXT NOT NULL,
@@ -307,7 +352,33 @@ impl Store {
             .lock()
             .unwrap()
             .execute("UPDATE messages SET read = 1 WHERE peer_id = ?1 AND read = 0", [peer_id])?;
+        self.db
+            .lock()
+            .unwrap()
+            .execute("UPDATE call_log SET read = 1 WHERE peer_id = ?1 AND group_id = '' AND read = 0", [peer_id])?;
         Ok(())
+    }
+
+    pub fn insert_call_log(&self, e: &CallLogEntry) -> Result<()> {
+        self.db.lock().unwrap().execute(
+            &format!("INSERT INTO call_log ({LOG_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"),
+            params![e.id, e.peer_id, e.group_id, e.outgoing, e.outcome, e.ts, e.duration_ms, e.read],
+        )?;
+        Ok(())
+    }
+
+    /// The newest 200 calls with a person (1:1) or in a group, oldest first.
+    pub fn call_log(&self, peer_id: Option<&str>, group_id: Option<&str>) -> Result<Vec<CallLogEntry>> {
+        let db = self.db.lock().unwrap();
+        let (cond, key) = match (peer_id, group_id) {
+            (_, Some(g)) => ("group_id = ?1 AND group_id != ''", g),
+            (Some(p), None) => ("peer_id = ?1 AND group_id = ''", p),
+            (None, None) => bail!("which call log?"),
+        };
+        let mut st = db.prepare(&format!("SELECT {LOG_COLS} FROM call_log WHERE {cond} ORDER BY ts DESC, rowid DESC LIMIT 200"))?;
+        let mut v = st.query_map([key], row_to_log)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        v.reverse();
+        Ok(v)
     }
 
     pub fn insert_transfer(&self, t: &Transfer) -> Result<bool> {
@@ -396,6 +467,8 @@ impl Store {
                 SELECT peer_id, COUNT(*) AS n FROM messages WHERE outgoing = 0 AND read = 0 GROUP BY peer_id
                 UNION ALL
                 SELECT peer_id, COUNT(*) AS n FROM transfers WHERE outgoing = 0 AND status = 'offered' AND group_id = '' GROUP BY peer_id
+                UNION ALL
+                SELECT peer_id, COUNT(*) AS n FROM call_log WHERE read = 0 AND group_id = '' GROUP BY peer_id
              ) GROUP BY peer_id",
         )?;
         Ok(st
@@ -544,6 +617,10 @@ impl Store {
             .lock()
             .unwrap()
             .execute("UPDATE group_messages SET read = 1 WHERE group_id = ?1 AND read = 0", [group_id])?;
+        self.db
+            .lock()
+            .unwrap()
+            .execute("UPDATE call_log SET read = 1 WHERE group_id = ?1 AND read = 0", [group_id])?;
         Ok(())
     }
 
@@ -556,6 +633,8 @@ impl Store {
                 UNION ALL
                 SELECT group_id, SUM(outgoing = 0 AND status = 'offered') AS n, MAX(ts) AS ts
                     FROM transfers WHERE group_id != '' GROUP BY group_id
+                UNION ALL
+                SELECT group_id, SUM(read = 0) AS n, MAX(ts) AS ts FROM call_log WHERE group_id != '' GROUP BY group_id
              ) GROUP BY group_id",
         )?;
         Ok(st

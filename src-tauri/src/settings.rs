@@ -24,6 +24,10 @@ pub struct Settings {
     pub output_device: String,
     /// Echo cancellation, noise suppression and automatic gain in calls.
     pub voice_processing: bool,
+    /// Incoming calls show without sound or flashing (and are logged as missed if not answered).
+    pub do_not_disturb: bool,
+    /// Appear offline to others; messages and calls still work.
+    pub invisible: bool,
 }
 
 impl Default for Settings {
@@ -38,6 +42,8 @@ impl Default for Settings {
             input_device: String::new(),
             output_device: String::new(),
             voice_processing: true,
+            do_not_disturb: false,
+            invisible: false,
         }
     }
 }

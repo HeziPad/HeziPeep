@@ -7,10 +7,10 @@ use crate::devices::AudioBackend;
 use crate::screen::{Screen, ShareView};
 use crate::files::Files;
 use crate::group::{GroupView, Groups};
-use crate::voice::{CallView, Devices, GroupCallView, Voice};
+use crate::voice::{CallEvents, CallView, CallsView, Devices, GroupCallView, Voice};
 use crate::identity::Identity;
 use crate::settings::Settings;
-use crate::store::{now_ms, GroupMessage, Message, Store, Transfer};
+use crate::store::{now_ms, CallLogEntry, GroupMessage, Message, Store, Transfer};
 use crate::tls;
 use crate::transport::{self, DatagramHandler, Request, StreamHandler, Transport};
 use anyhow::Result;
@@ -78,7 +78,11 @@ pub struct Events {
     pub on_peers: Box<dyn Fn(Vec<PeerView>) + Send + Sync>,
     pub on_message: Box<dyn Fn(&Message) + Send + Sync>,
     pub on_transfer: Box<dyn Fn(&Transfer) + Send + Sync>,
+    /// Each call that changed, including ones that just ended.
     pub on_call: Box<dyn Fn(&CallView) + Send + Sync>,
+    /// All my calls (active, held, waiting) after any change.
+    pub on_calls: Box<dyn Fn(&CallsView) + Send + Sync>,
+    pub on_call_log: Box<dyn Fn(&CallLogEntry) + Send + Sync>,
     pub on_group_calls: Box<dyn Fn(&[GroupCallView]) + Send + Sync>,
     pub on_share: Box<dyn Fn(&ShareView) + Send + Sync>,
     pub on_group: Box<dyn Fn(&GroupView) + Send + Sync>,
@@ -88,6 +92,7 @@ pub struct Events {
 pub fn peer_views(found: Vec<discovery::Peer>, store: &Store) -> Vec<PeerView> {
     let known: HashMap<String, _> = store.known_peers().unwrap_or_default().into_iter().map(|k| (k.id.clone(), k)).collect();
     let unread = store.unread_counts().unwrap_or_default();
+    let now = now_ms();
     let mut out: Vec<PeerView> = found
         .into_iter()
         .map(|p| {
@@ -103,12 +108,16 @@ pub fn peer_views(found: Vec<discovery::Peer>, store: &Store) -> Vec<PeerView> {
                 os: p.os,
                 addr: p.addr,
                 ip: p.ip,
-                online: p.online,
-                last_seen_secs: p.last_seen_secs,
+                // Invisible peers stay reachable but look offline (last seen: when we
+                // last connected, not their beacons).
+                online: p.online && !p.hidden,
+                last_seen_secs: match k {
+                    Some(k) if p.hidden => ((now - k.last_seen).max(0) / 1000) as u64,
+                    _ => p.last_seen_secs,
+                },
             }
         })
         .collect();
-    let now = now_ms();
     for (id, k) in known {
         if out.iter().any(|p| p.id == id) {
             continue;
@@ -143,7 +152,8 @@ impl Node {
         media: Media,
         events: Events,
     ) -> Result<Self> {
-        let Events { on_peers, on_message, on_transfer, on_call, on_group_calls, on_share, on_group, on_group_message } = events;
+        let Events { on_peers, on_message, on_transfer, on_call, on_calls, on_call_log, on_group_calls, on_share, on_group, on_group_message } =
+            events;
         let Media { audio, screen: screen_source } = media;
         let devices = Devices {
             input: settings.input_device.clone(),
@@ -167,8 +177,12 @@ impl Node {
             identity.id.clone(),
             audio,
             devices,
-            Arc::from(on_call),
-            Arc::from(on_group_calls),
+            CallEvents {
+                on_call: Arc::from(on_call),
+                on_calls: Arc::from(on_calls),
+                on_group_calls: Arc::from(on_group_calls),
+                on_call_log: Arc::from(on_call_log),
+            },
         );
         let screen = Screen::new(transport.clone(), store.clone(), disc.clone(), identity.id.clone(), screen_source, Arc::from(on_share));
         let groups = Groups::new(store.clone(), transport.clone(), disc.clone(), identity.id.clone(), Arc::from(on_group), Arc::from(on_group_message));
@@ -190,6 +204,8 @@ impl Node {
                 Request::CallEnd { id } => v.on_end(&from, &id),
                 Request::CallJoin { id, group_id } => v.on_join(&from, id, group_id),
                 Request::CallLeave { id } => v.on_leave(&from, &id),
+                Request::CallHold { id, held } => v.on_hold(&from, &id, held),
+                Request::CallRing { id, group_id } => v.on_ring(&from, id, group_id),
                 Request::ScreenOffer { id, group_id } => sc.on_offer(&from, id, group_id),
                 Request::ScreenStop { id } => sc.on_stop(&from, &id),
                 Request::ScreenPing { id } => sc.on_ping(&from, &id),
@@ -240,6 +256,7 @@ mod tests {
         inbox: Arc<Mutex<Vec<Message>>>,
         transfers: Arc<Mutex<Vec<Transfer>>>,
         calls: Arc<Mutex<Vec<CallView>>>,
+        logs: Arc<Mutex<Vec<CallLogEntry>>>,
         shares: Arc<Mutex<Vec<ShareView>>>,
         group_views: Arc<Mutex<Vec<GroupView>>>,
         group_msgs: Arc<Mutex<Vec<GroupMessage>>>,
@@ -268,6 +285,8 @@ mod tests {
     /// Fake sound devices: the "microphone" plays a tone, the "speaker" records.
     struct FakeAudio {
         played: Arc<Mutex<Vec<f32>>>,
+        /// false: a computer without a microphone (listen only).
+        mic: bool,
     }
 
     struct FakeGuard(Arc<std::sync::atomic::AtomicBool>);
@@ -281,7 +300,10 @@ mod tests {
         fn start(&self, engine: Arc<crate::audio::Engine>, _: &str, _: &str) -> Result<Box<dyn Send>> {
             use crate::audio::{FRAME_10MS, RATE};
             let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let (s2, played) = (stop.clone(), self.played.clone());
+            let (s2, played, mic_on) = (stop.clone(), self.played.clone(), self.mic);
+            if !mic_on {
+                engine.set_no_mic();
+            }
             std::thread::spawn(move || {
                 let mut n = 0usize;
                 let mut out = vec![0f32; FRAME_10MS];
@@ -290,7 +312,9 @@ mod tests {
                         .map(|i| (i as f32 / RATE as f32 * 440.0 * std::f32::consts::TAU).sin() * 0.3)
                         .collect();
                     n += FRAME_10MS;
-                    engine.capture(&mic);
+                    if mic_on {
+                        engine.capture(&mic);
+                    }
                     engine.playout(&mut out);
                     played.lock().unwrap().extend_from_slice(&out);
                     std::thread::sleep(Duration::from_millis(10));
@@ -301,6 +325,10 @@ mod tests {
     }
 
     async fn start(c: Config, id: &Identity, name: &str) -> TestNode {
+        start_with(c, id, name, true, false).await
+    }
+
+    async fn start_with(c: Config, id: &Identity, name: &str, mic: bool, invisible: bool) -> TestNode {
         let inbox = Arc::new(Mutex::new(Vec::new()));
         let transfers = Arc::new(Mutex::new(Vec::new()));
         let calls = Arc::new(Mutex::new(Vec::new()));
@@ -310,7 +338,9 @@ mod tests {
         let group_views = Arc::new(Mutex::new(Vec::new()));
         let group_msgs = Arc::new(Mutex::new(Vec::new()));
         let (gr, gm) = (group_views.clone(), group_msgs.clone());
-        let settings = Settings { display_name: name.into(), voice_processing: false, ..Settings::default() };
+        let settings = Settings { display_name: name.into(), voice_processing: false, invisible, ..Settings::default() };
+        let logs = Arc::new(Mutex::new(Vec::new()));
+        let lg = logs.clone();
         let downloads = std::env::temp_dir().join(format!("hezipeep-dl-{}-{}", std::process::id(), id.id));
         let _ = std::fs::remove_dir_all(&downloads);
         let events = Events {
@@ -318,14 +348,16 @@ mod tests {
             on_message: Box::new(move |m| i.lock().unwrap().push(m.clone())),
             on_transfer: Box::new(move |x| t.lock().unwrap().push(x.clone())),
             on_call: Box::new(move |x| cl.lock().unwrap().push(x.clone())),
+            on_calls: Box::new(|_| {}),
+            on_call_log: Box::new(move |x| lg.lock().unwrap().push(x.clone())),
             on_group_calls: Box::new(|_| {}),
             on_share: Box::new(move |x| sh.lock().unwrap().push(x.clone())),
             on_group: Box::new(move |x| gr.lock().unwrap().push(x.clone())),
             on_group_message: Box::new(move |x| gm.lock().unwrap().push(x.clone())),
         };
-        let media = Media { audio: Arc::new(FakeAudio { played: played.clone() }), screen: Arc::new(crate::capture::FakeSource) };
+        let media = Media { audio: Arc::new(FakeAudio { played: played.clone(), mic }), screen: Arc::new(crate::capture::FakeSource) };
         let node = Node::start(c, id, Arc::new(Store::memory()), settings, downloads.clone(), media, events).await.unwrap();
-        TestNode { node, inbox, transfers, calls, shares, group_views, group_msgs, played, downloads }
+        TestNode { node, inbox, transfers, calls, logs, shares, group_views, group_msgs, played, downloads }
     }
 
     fn test_file(name: &str, len: usize) -> (PathBuf, Vec<u8>) {
@@ -420,14 +452,16 @@ mod tests {
         // Answered call carries audio both ways.
         a.node.voice.call(&ib.id).unwrap();
         until("ringing again", || b.call_status(Status::Ringing)).await;
-        b.node.voice.accept().await.unwrap();
+        b.node.voice.accept(crate::voice::AcceptMode::Hold).await.unwrap();
         until("active at A", || a.call_status(Status::Active)).await;
         until("active at B", || b.call_status(Status::Active)).await;
-        assert!(a.node.voice.call(&ic.id).is_err(), "one call at a time");
 
-        // C calling B gets a busy signal.
+        // C calling B while B is in a call rings as a second call; B declines it.
         c.node.voice.call(&ib.id).unwrap();
-        until("busy", || c.last_call().is_some_and(|x| x.ended_reason.as_deref() == Some("They're on another call."))).await;
+        until("waiting at B", || b.node.voice.state().waiting.is_some()).await;
+        assert!(b.node.voice.current().is_some_and(|x| x.status == Status::Active), "B's call goes on");
+        b.node.voice.decline().unwrap();
+        until("declined at C", || c.last_call().is_some_and(|x| x.ended_reason.as_deref() == Some("They declined."))).await;
 
         sleep(Duration::from_millis(1500)).await;
         for (n, who) in [(&a, "A"), (&b, "B")] {
@@ -523,7 +557,7 @@ mod tests {
         // Call + screen share running for the whole test.
         a.node.voice.call(&ib.id).unwrap();
         until("ringing", || b.call_status(VS::Ringing)).await;
-        b.node.voice.accept().await.unwrap();
+        b.node.voice.accept(crate::voice::AcceptMode::Hold).await.unwrap();
         until("call active", || a.call_status(VS::Active) && b.call_status(VS::Active)).await;
         let share = a.node.screen.start_share(&ib.id).await.unwrap();
         until("offer", || b.last_share().is_some_and(|s| s.status == SS::Offered)).await;
@@ -639,7 +673,7 @@ mod tests {
         until("discovery", || a.node.disc.is_online(&ib.id)).await;
         a.node.voice.call(&ib.id).unwrap();
         until("ringing", || b.call_status(VS::Ringing)).await;
-        b.node.voice.accept().await.unwrap();
+        b.node.voice.accept(crate::voice::AcceptMode::Hold).await.unwrap();
         let share = a.node.screen.start_share(&ib.id).await.unwrap();
         until("offer", || b.node.screen.list().iter().any(|s| s.id == share.id)).await;
         b.node.screen.watch(&share.id).unwrap();
@@ -856,9 +890,9 @@ mod tests {
         assert!(started.participants.is_empty(), "alone until someone joins");
         until("B rings", || b.call_status(Status::Ringing)).await;
         until("C rings", || c.call_status(Status::Ringing)).await;
-        assert_eq!(b.node.voice.current().unwrap().group_id.as_deref(), Some(g.id.as_str()));
+        assert_eq!(b.node.voice.state().waiting.unwrap().group_id.as_deref(), Some(g.id.as_str()));
 
-        b.node.voice.accept().await.unwrap();
+        b.node.voice.accept(crate::voice::AcceptMode::Hold).await.unwrap();
         c.node.voice.join_group(&g.id).await.unwrap(); // joining from the group also answers the ring
         until("A with B and C", || in_call_with(&a, &[&ib.id, &ic.id])).await;
         until("B with A and C", || in_call_with(&b, &[&ia.id, &ic.id])).await;
@@ -957,5 +991,188 @@ mod tests {
         until("A is offered B's share", || a.node.screen.list().iter().any(|s| s.id == share_b.id && !s.outgoing)).await;
         b.node.screen.stop_share();
         until("all clear", || [&a, &b, &c].iter().all(|n| n.node.screen.list().is_empty())).await;
+    }
+
+    fn all_online(nodes: &[(&TestNode, &Identity)]) -> bool {
+        nodes.iter().all(|(n, me)| nodes.iter().all(|(_, other)| other.id == me.id || n.node.disc.is_online(&other.id)))
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn voice_call_without_microphone() {
+        use crate::voice::{AcceptMode, Status};
+        let (ia, ib, ic) = (ident(34), ident(35), ident(36));
+        let a = start(cfg(61454, 61460), &ia, "A").await;
+        let b = start_with(cfg(61454, 61460), &ib, "B", false, false).await; // no microphone
+        let c = start(cfg(61454, 61460), &ic, "C").await;
+        until("discovery", || all_online(&[(&a, &ia), (&b, &ib), (&c, &ic)])).await;
+
+        // 1:1: B can't send audio but stays in the call well past the timeout, and hears A.
+        a.node.voice.call(&ib.id).unwrap();
+        until("ringing", || b.node.voice.state().waiting.is_some()).await;
+        b.node.voice.accept(AcceptMode::Hold).await.unwrap();
+        until("active", || a.call_status(Status::Active) && b.node.voice.current().is_some_and(|x| x.status == Status::Active)).await;
+        sleep(Duration::from_secs(6)).await;
+        assert!(a.node.voice.current().is_some_and(|x| x.status == Status::Active), "A still in the call");
+        assert!(b.node.voice.current().is_some_and(|x| x.status == Status::Active), "B still in the call");
+        assert!(rms_tail(&b) > 0.1, "B hears A");
+        let mic = |n: &TestNode| n.node.voice.state().active.and_then(|x| x.stats).map(|s| s.audio.mic_ok);
+        assert_eq!(mic(&b), Some(false), "B is told there's no microphone");
+        assert_eq!(mic(&a), Some(true));
+        a.node.voice.hang_up();
+        until("ended", || b.node.voice.current().is_none()).await;
+
+        // Group: same, with three people.
+        let members = vec![(ib.id.clone(), "B".to_string()), (ic.id.clone(), "C".to_string())];
+        let g = a.node.groups.create("Team", "A", &members).unwrap();
+        until("group synced", || b.node.groups.list().unwrap().len() == 1 && c.node.groups.list().unwrap().len() == 1).await;
+        a.node.voice.join_group(&g.id).await.unwrap();
+        until("B rings", || b.node.voice.state().waiting.is_some()).await;
+        b.node.voice.join_group(&g.id).await.unwrap();
+        c.node.voice.join_group(&g.id).await.unwrap();
+        until("all in", || in_call_with(&a, &[&ib.id, &ic.id]) && in_call_with(&b, &[&ia.id, &ic.id]) && in_call_with(&c, &[&ia.id, &ib.id])).await;
+        sleep(Duration::from_secs(6)).await;
+        assert!(in_call_with(&a, &[&ib.id, &ic.id]) && in_call_with(&c, &[&ia.id, &ib.id]), "nobody dropped B");
+        assert!(in_call_with(&b, &[&ia.id, &ic.id]));
+        assert!(rms_tail(&b) > 0.1, "B hears the others");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn group_call_rings_once() {
+        use crate::voice::{AcceptMode, Status};
+        let (ia, ib, ic) = (ident(37), ident(38), ident(39));
+        let a = start(cfg(62454, 62460), &ia, "A").await;
+        let b = start(cfg(62454, 62460), &ib, "B").await;
+        let c = start(cfg(62454, 62460), &ic, "C").await;
+        until("discovery", || all_online(&[(&a, &ia), (&b, &ib), (&c, &ic)])).await;
+        let members = vec![(ib.id.clone(), "B".to_string()), (ic.id.clone(), "C".to_string())];
+        let g = a.node.groups.create("Team", "A", &members).unwrap();
+        until("group synced", || b.node.groups.list().unwrap().len() == 1 && c.node.groups.list().unwrap().len() == 1).await;
+
+        let ringing = |n: &TestNode| n.node.voice.state().waiting.is_some_and(|w| w.status == Status::Ringing);
+        a.node.voice.join_group(&g.id).await.unwrap();
+        until("B and C ring", || ringing(&b) && ringing(&c)).await;
+        b.node.voice.decline().unwrap();
+        c.node.voice.accept(AcceptMode::Hold).await.unwrap();
+        until("A with C", || in_call_with(&a, &[&ic.id])).await;
+
+        // C leaves. Neither B (declined) nor C (left) is rung again by the announcements,
+        // but both can still see the call.
+        c.node.voice.hang_up();
+        until("A alone", || in_call_with(&a, &[])).await;
+        for _ in 0..50 {
+            assert!(!ringing(&b) && !ringing(&c), "rang again");
+            sleep(Duration::from_millis(100)).await;
+        }
+        assert!(b.node.voice.group_calls().iter().any(|x| x.group_id == g.id));
+        assert!(c.node.voice.group_calls().iter().any(|x| x.group_id == g.id));
+        let logged = |n: &TestNode, outcome: &str| n.logs.lock().unwrap().iter().any(|e| e.group_id == g.id && e.outcome == outcome);
+        assert!(logged(&b, "declined") && logged(&c, "answered"));
+
+        // An explicit invite rings them again.
+        a.node.voice.ring(&ic.id).await.unwrap();
+        a.node.voice.ring(&ib.id).await.unwrap();
+        until("both ring", || ringing(&b) && ringing(&c)).await;
+        b.node.voice.accept(AcceptMode::Hold).await.unwrap();
+        c.node.voice.join_group(&g.id).await.unwrap();
+        until("all in", || in_call_with(&a, &[&ib.id, &ic.id]) && in_call_with(&b, &[&ia.id, &ic.id]) && in_call_with(&c, &[&ia.id, &ib.id])).await;
+        assert!(a.node.voice.ring(&ib.id).await.is_err(), "already in the call");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn call_waiting_hold_swap_and_resume() {
+        use crate::voice::{AcceptMode, Status};
+        let (ia, ib, ic, id) = (ident(40), ident(41), ident(42), ident(43));
+        let a = start(cfg(63454, 63460), &ia, "A").await;
+        let b = start(cfg(63454, 63460), &ib, "B").await;
+        let c = start(cfg(63454, 63460), &ic, "C").await;
+        let d = start(cfg(63454, 63460), &id, "D").await;
+        until("discovery", || all_online(&[(&a, &ia), (&b, &ib), (&c, &ic), (&d, &id)])).await;
+        let active_with = |n: &TestNode, peer: &str| {
+            n.node.voice.current().is_some_and(|x| x.status == Status::Active && x.peer_id == peer)
+        };
+        let held_with = |n: &TestNode, peer: &str| n.node.voice.state().held.is_some_and(|x| x.peer_id == peer);
+        let they_hold = |n: &TestNode| n.node.voice.current().is_some_and(|x| x.participants.iter().all(|p| p.held));
+
+        // A and B talk.
+        b.node.voice.call(&ia.id).unwrap();
+        until("A rings", || a.node.voice.state().waiting.is_some()).await;
+        a.node.voice.accept(AcceptMode::Hold).await.unwrap();
+        until("A-B", || active_with(&a, &ib.id) && active_with(&b, &ia.id)).await;
+
+        // C calls A: it waits. D calling now gets busy (A has a call and one ringing).
+        c.node.voice.call(&ia.id).unwrap();
+        until("C waiting at A", || a.node.voice.state().waiting.is_some_and(|w| w.peer_id == ic.id)).await;
+        d.node.voice.call(&ia.id).unwrap();
+        until("D busy", || d.last_call().is_some_and(|x| x.ended_reason.as_deref() == Some("They're on another call."))).await;
+
+        // Hold & answer: A talks with C, B is on hold and told so.
+        a.node.voice.accept(AcceptMode::Hold).await.unwrap();
+        until("A-C, B held", || active_with(&a, &ic.id) && held_with(&a, &ib.id) && active_with(&c, &ia.id)).await;
+        until("B sees hold", || they_hold(&b)).await;
+        sleep(Duration::from_millis(1500)).await;
+        assert!(rms_tail(&c) > 0.1, "C hears A");
+        assert!(rms_tail(&b) < 0.05, "B hears nothing while held");
+        sleep(Duration::from_secs(5)).await;
+        assert!(held_with(&a, &ib.id) && active_with(&b, &ia.id), "a held call isn't dropped");
+
+        // Swap: back to B; C is held.
+        a.node.voice.swap().await.unwrap();
+        until("swapped", || active_with(&a, &ib.id) && held_with(&a, &ic.id)).await;
+        until("C sees hold, B doesn't", || they_hold(&c) && !they_hold(&b)).await;
+
+        // B hangs up: A goes back to C by itself, with audio.
+        b.node.voice.hang_up();
+        until("resumed C", || active_with(&a, &ic.id) && a.node.voice.state().held.is_none()).await;
+        until("C not held", || !they_hold(&c)).await;
+        sleep(Duration::from_millis(1500)).await;
+        assert!(rms_tail(&c) > 0.1, "C hears A again");
+
+        // End & answer: D calls again; A ends C's call and takes D's.
+        d.node.voice.call(&ia.id).unwrap();
+        until("D waiting", || a.node.voice.state().waiting.is_some_and(|w| w.peer_id == id.id)).await;
+        a.node.voice.accept(AcceptMode::End).await.unwrap();
+        until("A-D", || active_with(&a, &id.id) && active_with(&d, &ia.id)).await;
+        until("C ended", || c.node.voice.current().is_none()).await;
+        assert!(a.node.voice.state().held.is_none());
+        let outcomes: Vec<(String, String)> = a.logs.lock().unwrap().iter().map(|e| (e.peer_id.clone(), e.outcome.clone())).collect();
+        assert!(outcomes.contains(&(ib.id.clone(), "answered".into())) && outcomes.contains(&(ic.id.clone(), "answered".into())), "{outcomes:?}");
+        assert!(d.logs.lock().unwrap().iter().any(|e| e.outcome == "busy"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn missed_call_is_logged_and_unread() {
+        let (ia, ib) = (ident(44), ident(45));
+        let a = start(cfg(64454, 64460), &ia, "A").await;
+        let b = start(cfg(64454, 64460), &ib, "B").await;
+        until("discovery", || all_online(&[(&a, &ia), (&b, &ib)])).await;
+        a.node.voice.call(&ib.id).unwrap();
+        until("ringing", || b.node.voice.state().waiting.is_some()).await;
+        until("no answer", || a.logs.lock().unwrap().iter().any(|e| e.outcome == "no_answer")).await;
+        until("missed", || b.logs.lock().unwrap().iter().any(|e| e.outcome == "missed" && e.peer_id == ia.id && !e.read)).await;
+        let log = b.node.store.call_log(Some(&ia.id), None).unwrap();
+        assert_eq!(log.len(), 1);
+        let unread = |n: &TestNode| n.node.peers().into_iter().find(|p| p.id == ia.id).map(|p| p.unread);
+        assert_eq!(unread(&b), Some(1));
+        b.node.store.mark_read(&ia.id).unwrap();
+        assert_eq!(unread(&b), Some(0));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn invisible_peer_looks_offline_but_works() {
+        use crate::voice::{AcceptMode, Status};
+        let (ia, ib) = (ident(46), ident(47));
+        let a = start(cfg(41454, 41460), &ia, "A").await;
+        let b = start_with(cfg(41454, 41460), &ib, "B", true, true).await; // invisible
+        until("discovery", || all_online(&[(&a, &ia), (&b, &ib)])).await;
+        let shown = a.node.peers().into_iter().find(|p| p.id == ib.id).expect("B is listed");
+        assert!(!shown.online, "B looks offline");
+        assert!(b.node.peers().into_iter().find(|p| p.id == ia.id).is_some_and(|p| p.online), "B sees A");
+
+        a.node.chat.send(&ib.id, "hello").unwrap();
+        until("message delivered", || b.inbox.lock().unwrap().iter().any(|m| m.text == "hello")).await;
+        a.node.voice.call(&ib.id).unwrap();
+        until("ringing", || b.node.voice.state().waiting.is_some()).await;
+        b.node.voice.accept(AcceptMode::Hold).await.unwrap();
+        until("active", || a.call_status(Status::Active)).await;
     }
 }

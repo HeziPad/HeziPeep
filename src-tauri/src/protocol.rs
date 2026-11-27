@@ -16,6 +16,9 @@ pub struct PeerInfo {
     #[serde(default)]
     pub quic_port: u16,
     pub version: String,
+    /// Invisible mode: reachable, but shown as offline.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hidden: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -87,6 +90,7 @@ mod tests {
             disc_port: 45454,
             quic_port: 45460,
             version: "0.1.0".into(),
+            hidden: false,
         }
     }
 

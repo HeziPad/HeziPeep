@@ -163,31 +163,44 @@ where
     Ok(stream)
 }
 
-fn open(engine: Arc<Engine>, input: &str, output: &str) -> Result<(cpal::Stream, cpal::Stream)> {
+fn open_input(engine: Arc<Engine>, input: &str) -> Result<cpal::Stream> {
     let idev = pick(input, true)?;
-    let odev = pick(output, false)?;
     let (icfg, ifmt) = choose_config(&idev, true).map_err(|e| anyhow!("Can't use the microphone: {e}"))?;
-    let (ocfg, ofmt) = choose_config(&odev, false).map_err(|e| anyhow!("Can't use the speakers: {e}"))?;
-    log::info!("microphone {idev}: {} Hz x{} {ifmt:?}; speakers {odev}: {} Hz x{} {ofmt:?}",
-        icfg.sample_rate, icfg.channels, ocfg.sample_rate, ocfg.channels);
-    let e = engine.clone();
+    log::info!("microphone {idev}: {} Hz x{} {ifmt:?}", icfg.sample_rate, icfg.channels);
     let istream = match ifmt {
-        SampleFormat::F32 => build_input::<f32>(&idev, icfg, e),
-        SampleFormat::I16 => build_input::<i16>(&idev, icfg, e),
-        SampleFormat::U16 => build_input::<u16>(&idev, icfg, e),
-        SampleFormat::I32 => build_input::<i32>(&idev, icfg, e),
+        SampleFormat::F32 => build_input::<f32>(&idev, icfg, engine),
+        SampleFormat::I16 => build_input::<i16>(&idev, icfg, engine),
+        SampleFormat::U16 => build_input::<u16>(&idev, icfg, engine),
+        SampleFormat::I32 => build_input::<i32>(&idev, icfg, engine),
         other => bail!("Unsupported microphone format {other:?}."),
     }
     .map_err(|e| anyhow!("Can't open the microphone: {e}"))?;
+    istream.play()?;
+    Ok(istream)
+}
+
+/// Open the speakers, and the microphone if there is one: without a microphone
+/// the call goes on listen-only (the engine is told, so the UI can say so).
+fn open(engine: Arc<Engine>, input: &str, output: &str) -> Result<(Option<cpal::Stream>, cpal::Stream)> {
+    let odev = pick(output, false)?;
+    let (ocfg, ofmt) = choose_config(&odev, false).map_err(|e| anyhow!("Can't use the speakers: {e}"))?;
+    log::info!("speakers {odev}: {} Hz x{} {ofmt:?}", ocfg.sample_rate, ocfg.channels);
     let ostream = match ofmt {
-        SampleFormat::F32 => build_output::<f32>(&odev, ocfg, engine),
-        SampleFormat::I16 => build_output::<i16>(&odev, ocfg, engine),
-        SampleFormat::U16 => build_output::<u16>(&odev, ocfg, engine),
-        SampleFormat::I32 => build_output::<i32>(&odev, ocfg, engine),
+        SampleFormat::F32 => build_output::<f32>(&odev, ocfg, engine.clone()),
+        SampleFormat::I16 => build_output::<i16>(&odev, ocfg, engine.clone()),
+        SampleFormat::U16 => build_output::<u16>(&odev, ocfg, engine.clone()),
+        SampleFormat::I32 => build_output::<i32>(&odev, ocfg, engine.clone()),
         other => bail!("Unsupported speaker format {other:?}."),
     }
     .map_err(|e| anyhow!("Can't open the speakers: {e}"))?;
-    istream.play()?;
+    let istream = match open_input(engine.clone(), input) {
+        Ok(s) => Some(s),
+        Err(e) => {
+            log::warn!("no microphone, listening only: {e:#}");
+            engine.set_no_mic();
+            None
+        }
+    };
     ostream.play()?;
     Ok((istream, ostream))
 }

@@ -97,7 +97,13 @@ not `tauri.conf.json`, and only after `AppState` is managed, because the page ca
 - Voice: `audio.rs` is a device-independent `Engine` (mono 48 kHz; sonora AEC/NS/AGC on 10 ms
   frames → Opus 20 ms; adaptive jitter buffer with FEC/PLC). `devices.rs` adapts cpal devices on a
   dedicated thread (cpal streams aren't `Send` everywhere). `voice.rs` is the call state machine
-  (CallInvite/Answer/End RPCs, 30 s ring timeout, 10 s audio-silence hang-up).
+  (CallInvite/Answer/End RPCs, 30 s ring timeout). Up to three calls at once: `active` (owns the
+  sound devices), `held` and `waiting` (ringing); `CallHold` tells the others to stop sending audio,
+  and the held call resumes when the active one ends. Liveness is a 1 s keepalive datagram
+  (`[2][tag]`), not audio, so a PC without a microphone can listen; 10 s without anything = gone.
+  Group calls ring each member once (`dismissed`); `CallRing` re-rings on purpose. Every ended call
+  goes into `call_log` (shown in chats; missed = unread). Settings `invisible` (beacons carry
+  `hidden`, peer stays reachable but shows offline) and `do_not_disturb` (UI-only: no ring/flash).
 - Screen: `capture.rs` → latest frame in a `tokio::sync::watch` (old frames dropped). Linux = own
   xdg-desktop-portal (ashpd) + PipeWire implementation (`scap` was rejected: panics on cancel and
   its pipewire version conflicts); Windows = `windows-capture` with the system picker, stopped by

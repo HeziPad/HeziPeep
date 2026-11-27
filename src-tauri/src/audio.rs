@@ -12,6 +12,10 @@ use sonora::{AudioProcessing, Config, StreamConfig};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+/// The microphone counts as not working if it delivered nothing for this long.
+const MIC_STALL: Duration = Duration::from_secs(3);
 
 pub const RATE: u32 = 48_000;
 pub const FRAME_10MS: usize = 480;
@@ -242,6 +246,11 @@ pub struct Engine {
     pub muted: AtomicBool,
     /// Peak capture level of the last 20 ms, 0..=1000.
     mic_level: AtomicU32,
+    /// No microphone could be opened: listen only.
+    no_mic: AtomicBool,
+    created: Instant,
+    /// When the microphone last delivered audio.
+    last_capture: Mutex<Option<Instant>>,
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
@@ -250,6 +259,8 @@ pub struct Stats {
     pub buffer_ms: u32,
     pub target_ms: u32,
     pub mic_level: f32,
+    /// The microphone is delivering audio (false: none, or it stalled).
+    pub mic_ok: bool,
 }
 
 impl Engine {
@@ -281,11 +292,30 @@ impl Engine {
             send,
             muted: AtomicBool::new(false),
             mic_level: AtomicU32::new(0),
+            no_mic: AtomicBool::new(false),
+            created: Instant::now(),
+            last_capture: Mutex::new(None),
         })
+    }
+
+    /// There's no usable microphone; the call goes on listen-only.
+    pub fn set_no_mic(&self) {
+        self.no_mic.store(true, Ordering::Relaxed);
+    }
+
+    fn mic_ok(&self) -> bool {
+        if self.no_mic.load(Ordering::Relaxed) {
+            return false;
+        }
+        match *self.last_capture.lock().unwrap() {
+            Some(t) => t.elapsed() < MIC_STALL,
+            None => self.created.elapsed() < MIC_STALL,
+        }
     }
 
     /// Feed microphone audio (mono, 48 kHz, any length).
     pub fn capture(&self, samples: &[f32]) {
+        *self.last_capture.lock().unwrap() = Some(Instant::now());
         let mut st = self.capture.lock().unwrap();
         st.pending.extend_from_slice(samples);
         let mut processed = [0f32; FRAME_10MS];
@@ -377,6 +407,7 @@ impl Engine {
             buffer_ms: st.sources.values().map(|s| s.jitter.delay_ms()).max().unwrap_or(0),
             target_ms: st.sources.values().map(|s| s.jitter.target_ms()).max().unwrap_or(0),
             mic_level: self.mic_level.load(Ordering::Relaxed) as f32 / 1000.0,
+            mic_ok: self.mic_ok(),
         }
     }
 
@@ -516,6 +547,15 @@ mod tests {
         }
         assert_eq!(sent.lock().unwrap().len(), 10, "keeps sending packets");
         assert_eq!(e.stats().mic_level, 0.0);
+        assert!(e.stats().mic_ok, "muted is not broken");
+    }
+
+    #[test]
+    fn reports_missing_microphone() {
+        let e = Engine::new(false, Box::new(|_, _| {})).unwrap();
+        assert!(e.stats().mic_ok, "grace period after starting");
+        e.set_no_mic();
+        assert!(!e.stats().mic_ok);
     }
 
     #[test]
