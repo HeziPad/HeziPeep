@@ -124,28 +124,41 @@ impl Transport {
         let mut server = quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls::server_config(&creds)?)?));
         server.transport_config(transport_config());
         let mut last_err = None;
+        let mut bound = None;
         for port in base..base + span {
             match Endpoint::server(server.clone(), SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port)) {
                 Ok(endpoint) => {
-                    log::info!("connections on UDP {port}");
-                    return Ok(Self(Arc::new(Inner {
-                        endpoint,
-                        port,
-                        my_id,
-                        creds,
-                        disc: OnceLock::new(),
-                        store,
-                        links: Mutex::default(),
-                        dial_locks: Mutex::default(),
-                        handler: OnceLock::new(),
-                        stream_handlers: OnceLock::new(),
-                        datagram_handler: OnceLock::new(),
-                    })));
+                    bound = Some((endpoint, port));
+                    break;
                 }
                 Err(e) => last_err = Some(e),
             }
         }
-        bail!("UDP ports {base}-{} are all in use ({:?})", base + span - 1, last_err)
+        // Tests run many nodes at once, and Windows reserves random port ranges: fall back
+        // to any free port (peers learn it from discovery beacons).
+        #[cfg(test)]
+        if bound.is_none() {
+            let endpoint = Endpoint::server(server.clone(), SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0))?;
+            let port = endpoint.local_addr()?.port();
+            bound = Some((endpoint, port));
+        }
+        let Some((endpoint, port)) = bound else {
+            bail!("UDP ports {base}-{} are all in use ({:?})", base + span - 1, last_err)
+        };
+        log::info!("connections on UDP {port}");
+        Ok(Self(Arc::new(Inner {
+            endpoint,
+            port,
+            my_id,
+            creds,
+            disc: OnceLock::new(),
+            store,
+            links: Mutex::default(),
+            dial_locks: Mutex::default(),
+            handler: OnceLock::new(),
+            stream_handlers: OnceLock::new(),
+            datagram_handler: OnceLock::new(),
+        })))
     }
 
     pub fn port(&self) -> u16 {

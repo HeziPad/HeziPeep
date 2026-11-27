@@ -944,13 +944,18 @@ impl Voice {
         }
         self.hold_active()?;
         let id = new_id()?;
-        {
+        // The view is taken now: the call may already be over by the time we return
+        // (a quick "busy" answer), and that's not an error of starting it.
+        let view = {
             let mut calls = self.0.calls.lock().unwrap();
             if calls.active.is_some() {
                 bail!("You're already in a call.");
             }
-            calls.active = Some(Call::new(id.clone(), peer_id, None, true, Status::Calling));
-        }
+            let c = Call::new(id.clone(), peer_id, None, true, Status::Calling);
+            let view = c.view();
+            calls.active = Some(c);
+            view
+        };
         self.emit();
         let v = self.clone();
         let (peer, cid) = (peer_id.to_string(), id.clone());
@@ -969,8 +974,8 @@ impl Voice {
                 }
             }
         });
-        self.ring_timeout(id.clone(), R_NO_ANSWER, true);
-        self.0.calls.lock().unwrap().by_id(&id).map(|c| c.view()).ok_or_else(|| anyhow!("The call ended."))
+        self.ring_timeout(id, R_NO_ANSWER, true);
+        Ok(view)
     }
 
     /// Answer the ringing call. A call I'm in is put on hold or ended (`mode`).
