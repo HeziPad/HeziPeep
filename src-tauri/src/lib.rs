@@ -149,9 +149,26 @@ async fn create_group(state: State<'_, AppState>, name: String, members: Vec<Str
     state.node.groups.create(&name, &my_name, &named(&state, members)).map_err(err)
 }
 
+/// `share_history`: the new members also get the last 30 days of messages.
 #[tauri::command]
-async fn add_group_members(state: State<'_, AppState>, group_id: String, members: Vec<String>) -> CmdResult<group::GroupView> {
-    state.node.groups.add_members(&group_id, &named(&state, members)).map_err(err)
+async fn add_group_members(
+    state: State<'_, AppState>,
+    group_id: String,
+    members: Vec<String>,
+    share_history: Option<bool>,
+) -> CmdResult<group::GroupView> {
+    state.node.groups.add_members(&group_id, &named(&state, members), share_history.unwrap_or(true)).map_err(err)
+}
+
+#[tauri::command]
+async fn remove_group_member(state: State<'_, AppState>, group_id: String, peer_id: String) -> CmdResult<group::GroupView> {
+    state.node.groups.remove_member(&group_id, &peer_id).map_err(err)
+}
+
+/// Members one of my group messages is still waiting for.
+#[tauri::command]
+async fn get_message_waiting(state: State<'_, AppState>, group_id: String, msg_id: String) -> CmdResult<Vec<String>> {
+    state.node.groups.waiting_for(&group_id, &msg_id).map_err(err)
 }
 
 #[tauri::command]
@@ -428,6 +445,8 @@ pub fn run() {
             get_groups,
             create_group,
             add_group_members,
+            remove_group_member,
+            get_message_waiting,
             rename_group,
             leave_group,
             get_group_messages,

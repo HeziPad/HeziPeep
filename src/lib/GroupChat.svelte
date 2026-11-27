@@ -5,7 +5,7 @@
   import FileCard from "$lib/FileCard.svelte";
   import CallLogLine from "$lib/CallLogLine.svelte";
   import {
-    getCallLog, onCallLog, type CallLogEntry, cancelTransfer, joinGroupCall, startGroupShare, type CallView, type GroupCall, clock, day, getGroupMessages, getGroupTransfers, leaveGroup, markGroupRead, mergeGroupMessage,
+    getCallLog, onCallLog, type CallLogEntry, getMessageWaiting, removeGroupMember, seen, cancelTransfer, joinGroupCall, startGroupShare, type CallView, type GroupCall, clock, day, getGroupMessages, getGroupTransfers, leaveGroup, markGroupRead, mergeGroupMessage,
     mergeTransfer, onGroupMessage, onTransfer, renameGroup, sendGroupFiles, sendGroupMessage, size, type Group,
     type GroupMessage, type Peer, type SelfInfo, type Transfer,
   } from "$lib/api";
@@ -182,6 +182,44 @@
     }
   }
 
+  /** "Online", or when we last saw them (an old identity is never seen again). */
+  function presence(id: string): string {
+    const p = peerOf(id);
+    if (p?.online) return "Online";
+    if (!p) return "Never seen on this network";
+    return `Offline · last seen ${seen(p.last_seen_secs)}`;
+  }
+
+  async function remove(id: string) {
+    const ok = await ask(
+      `Remove ${nameOf(id)} from ${group.name}? They stop getting its messages. Someone in the group can add them again later.`,
+      { title: "Remove from group", kind: "warning" },
+    );
+    if (!ok) return;
+    error = "";
+    try {
+      await removeGroupMember(group.id, id);
+      waiting = null;
+      onChange();
+    } catch (e) {
+      error = String(e);
+    }
+  }
+
+  /** The message whose "waiting for" list is open, and who it's waiting for. */
+  let waiting = $state<{ id: string; peers: string[] } | null>(null);
+  async function showWaiting(m: GroupMessage) {
+    if (waiting?.id === m.id) {
+      waiting = null;
+      return;
+    }
+    try {
+      waiting = { id: m.id, peers: await getMessageWaiting(group.id, m.id) };
+    } catch (e) {
+      error = String(e);
+    }
+  }
+
   async function leave() {
     const ok = await ask(`Leave ${group.name}? You'll stop getting its messages.`, { title: "Leave group", kind: "warning" });
     if (!ok) return;
@@ -345,7 +383,10 @@
           <li>
             <span class="avatar sm">{nameOf(m.id).slice(0, 1).toUpperCase()}<span class="dot" class:on={m.id === me?.id || p?.online}></span></span>
             <span>{nameOf(m.id)}</span>
-            <span class="muted small">{m.id === me?.id ? "" : p?.online ? "Online" : "Offline"}</span>
+            <span class="muted small">{m.id === me?.id ? "You" : presence(m.id)}</span>
+            {#if group.joined && m.id !== me?.id}
+              <button class="link small danger remove" onclick={() => remove(m.id)}>Remove</button>
+            {/if}
           </li>
         {/each}
       </ul>
@@ -388,9 +429,28 @@
             {clock(m.ts)}
             {#if m.outgoing}
               {@const d = delivery(m)}
-              <span title={d.title}>{d.mark}</span>
+              {#if m.pending > 0}
+                <button class="mark" title={`${d.title} — click to see who it's waiting for`} onclick={() => showWaiting(m)}>{d.mark}</button>
+              {:else}
+                <span title={d.title}>{d.mark}</span>
+              {/if}
             {/if}
           </div>
+          {#if m.outgoing && waiting?.id === m.id}
+            <div class="waiting small" role="dialog" aria-label="Waiting for">
+              {#if waiting.peers.length === 0}
+                Delivered to everyone.
+              {:else}
+                <div>Waiting for:</div>
+                {#each waiting.peers as p (p)}
+                  <div class="wrow">
+                    <span>{nameOf(p)} <span class="muted">· {presence(p)}</span></span>
+                    {#if group.joined}<button class="link danger" onclick={() => remove(p)}>Remove from group</button>{/if}
+                  </div>
+                {/each}
+              {/if}
+            </div>
+          {/if}
         </div>
       </div>
       {/if}
@@ -445,6 +505,13 @@
   .people li { display: flex; align-items: center; gap: 8px; }
   .rename { display: flex; gap: 8px; }
   .danger { color: var(--err); }
+  .people .remove { margin-left: auto; }
+  .mark { border: 0; background: none; padding: 0; color: inherit; font: inherit; cursor: pointer; text-decoration: underline dotted; }
+  .waiting {
+    margin-top: 6px; padding: 8px 10px; border-radius: 10px; text-align: left;
+    background: var(--panel); color: var(--text); border: 1px solid var(--line);
+  }
+  .wrow { display: flex; justify-content: space-between; gap: 10px; align-items: baseline; }
 
   .messages { flex: 1; overflow-y: auto; padding: 16px 20px; display: flex; flex-direction: column; gap: 4px; }
   .empty { margin: auto; }

@@ -8,6 +8,8 @@
 
   let name = $state("");
   let picked = $state<string[]>([]);
+  /** Adding people: they also get the last 30 days of messages. */
+  let shareHistory = $state(true);
   let error = $state("");
   let busy = $state(false);
 
@@ -26,7 +28,7 @@
     error = "";
     busy = true;
     try {
-      onDone(group ? await addGroupMembers(group.id, picked) : await createGroup(name, picked));
+      onDone(group ? await addGroupMembers(group.id, picked, shareHistory) : await createGroup(name, picked));
     } catch (e) {
       error = String(e);
     } finally {
@@ -67,6 +69,12 @@
         <li class="muted small none">No other computers to add yet.</li>
       {/each}
     </ul>
+    {#if group}
+      <label class="history small">
+        <input type="checkbox" bind:checked={shareHistory} />
+        Share the last 30 days of chat with them
+      </label>
+    {/if}
     {#if error}<div class="error small">{error}</div>{/if}
     <div class="actions">
       <button type="button" class="ghost" onclick={onClose}>Cancel</button>
@@ -84,6 +92,7 @@
     background: rgba(0, 0, 0, 0.35);
   }
   .dialog { display: contents; }
+  .history { display: flex; align-items: center; gap: 8px; }
   form {
     width: min(440px, 92vw); max-height: 80vh; display: flex; flex-direction: column; gap: 10px;
     background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 20px;

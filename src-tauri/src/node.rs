@@ -185,7 +185,15 @@ impl Node {
             },
         );
         let screen = Screen::new(transport.clone(), store.clone(), disc.clone(), identity.id.clone(), screen_source, Arc::from(on_share));
-        let groups = Groups::new(store.clone(), transport.clone(), disc.clone(), identity.id.clone(), Arc::from(on_group), Arc::from(on_group_message));
+        let groups = Groups::new(
+            store.clone(),
+            transport.clone(),
+            disc.clone(),
+            identity.id.clone(),
+            identity.key.clone(),
+            Arc::from(on_group),
+            Arc::from(on_group_message),
+        );
         let (c, f, v, sc, g) = (chat.clone(), files.clone(), voice.clone(), screen.clone(), groups.clone());
         let sc2 = screen.clone();
         let screen_stream: StreamHandler = Arc::new(move |from, send, recv| Box::pin(sc2.clone().serve(from, send, recv)));
@@ -211,6 +219,8 @@ impl Node {
                 Request::ScreenPing { id } => sc.on_ping(&from, &id),
                 Request::GroupUpdate { group } => g.on_update(&from, group),
                 Request::GroupChat { group_id, id, ts, text } => g.on_chat(&from, group_id, id, ts, text),
+                Request::GroupMessages { group_id, msgs } => g.on_messages(&from, group_id, msgs),
+                Request::GroupHave { group_id, since, digest } => g.on_have(&from, group_id, since, digest),
             }),
             HashMap::from([(transport::KIND_FILE, file_stream), (transport::KIND_SCREEN, screen_stream)]),
             datagrams,
@@ -234,6 +244,14 @@ mod tests {
     use std::sync::Mutex;
     use std::time::Duration;
     use tokio::time::sleep;
+
+    /// Room for up to 8 copies (discovery and connection ranges must not overlap).
+    fn cfg8(disc_base: u16, quic_base: u16) -> Config {
+        let mut c = cfg(disc_base, quic_base);
+        c.discovery.port_span = 8;
+        c.quic_port_span = 8;
+        c
+    }
 
     /// Test ports stay below 49152: Windows reserves random blocks of the dynamic range above it.
     fn cfg(disc_base: u16, quic_base: u16) -> Config {
@@ -1184,5 +1202,110 @@ mod tests {
         until("ringing", || b.node.voice.state().waiting.is_some()).await;
         b.node.voice.accept(AcceptMode::Hold).await.unwrap();
         until("active", || a.call_status(Status::Active)).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn group_remove_member_and_waiting_for() {
+        let (ia, ib, ic, ghost) = (ident(50), ident(51), ident(52), ident(53));
+        let a = start(cfg(22454, 22460), &ia, "A").await;
+        let b = start(cfg(22454, 22460), &ib, "B").await;
+        let c = start(cfg(22454, 22460), &ic, "C").await;
+        until("discovery", || all_online(&[(&a, &ia), (&b, &ib), (&c, &ic)])).await;
+        // "Ghost" is an old identity that will never come online again.
+        let members = [(ib.id.clone(), "B".to_string()), (ic.id.clone(), "C".into()), (ghost.id.clone(), "Old PC".into())];
+        let g = a.node.groups.create("Team", "A", &members).unwrap();
+        until("synced", || [&b, &c].iter().all(|n| n.node.groups.list().unwrap().len() == 1)).await;
+
+        let m = a.node.groups.send(&g.id, "hello").unwrap();
+        until("B and C got it", || a.node.groups.waiting_for(&g.id, &m.id).unwrap() == vec![ghost.id.clone()]).await;
+
+        // Removing the old identity clears the clock.
+        a.node.groups.remove_member(&g.id, &ghost.id).unwrap();
+        assert!(a.node.groups.waiting_for(&g.id, &m.id).unwrap().is_empty());
+        assert_eq!(a.node.store.group_message(&g.id, &m.id).unwrap().unwrap().pending, 0);
+        until("B sees the removal", || b.node.groups.list().unwrap()[0].members.len() == 3).await;
+
+        // A removed member learns it and can't put themselves back.
+        a.node.groups.remove_member(&g.id, &ic.id).unwrap();
+        until("C learns", || !c.node.groups.list().unwrap()[0].joined).await;
+        let mut forged = c.node.groups.get(&g.id).unwrap();
+        for mm in forged.members.iter_mut().filter(|mm| mm.id == ic.id) {
+            mm.joined = true;
+            mm.ts = now_ms() + 1000;
+        }
+        let r = b.node.groups.on_update(&ic.id, forged);
+        assert!(matches!(r, crate::transport::Response::Error { .. }), "{r:?}");
+        assert!(!b.node.groups.list().unwrap()[0].members.iter().any(|mm| mm.id == ic.id));
+        assert!(a.node.groups.remove_member(&g.id, &ia.id).is_err(), "removing yourself is Leave");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn group_messages_pass_through_other_members() {
+        let (ia, ib, ic, id, ie) = (ident(54), ident(55), ident(56), ident(57), ident(58));
+        let a = start(cfg8(23454, 23470), &ia, "A").await;
+        let b = start(cfg8(23454, 23470), &ib, "B").await;
+        until("discovery", || all_online(&[(&a, &ia), (&b, &ib)])).await;
+        let g = a.node.groups.create("Team", "A", &[(ib.id.clone(), "B".into()), (ic.id.clone(), "C".into())]).unwrap();
+        until("B has the group", || b.node.groups.list().unwrap().len() == 1).await;
+        let m = a.node.groups.send(&g.id, "for C, via B").unwrap();
+        until("B got it", || b.group_msgs.lock().unwrap().iter().any(|x| x.id == m.id)).await;
+
+        // A stops sending (as if switched off). C comes online and gets A's message from B.
+        a.node.groups.pause(true);
+        let c = start(cfg8(23454, 23470), &ic, "C").await;
+        until("C got it via B", || c.group_msgs.lock().unwrap().iter().any(|x| x.id == m.id && x.sender == ia.id && !x.outgoing)).await;
+        assert_eq!(a.node.store.group_message(&g.id, &m.id).unwrap().unwrap().pending, 1, "A doesn't know yet");
+        // When A is back, it learns C has it: the clock clears.
+        a.node.groups.pause(false);
+        until("A sees it delivered", || a.node.store.group_message(&g.id, &m.id).unwrap().unwrap().pending == 0).await;
+
+        // Forged or altered messages are dropped.
+        let mut bad = to_signed_for_test(&a, &g.id, &m.id);
+        bad.text = "altered".into();
+        bad.id = "x1".into();
+        c.node.groups.on_messages(&ib.id, g.id.clone(), vec![bad.clone()]);
+        bad.pk = hex::encode([7u8; 32]);
+        c.node.groups.on_messages(&ib.id, g.id.clone(), vec![bad]);
+        assert!(c.node.store.group_message(&g.id, "x1").unwrap().is_none());
+
+        // New members: D gets the recent history, E (added without it) doesn't.
+        b.node.groups.add_members(&g.id, &[(id.id.clone(), "D".into())], true).unwrap();
+        b.node.groups.add_members(&g.id, &[(ie.id.clone(), "E".into())], false).unwrap();
+        let d = start(cfg8(23454, 23470), &id, "D").await;
+        let e = start(cfg8(23454, 23470), &ie, "E").await;
+        until("D got the history", || d.group_msgs.lock().unwrap().iter().any(|x| x.id == m.id)).await;
+        until("E is in", || e.node.groups.list().unwrap().first().is_some_and(|v| v.joined)).await;
+        let later = c.node.groups.send(&g.id, "after E joined").unwrap();
+        until("E gets new messages", || e.group_msgs.lock().unwrap().iter().any(|x| x.id == later.id)).await;
+        sleep(Duration::from_secs(3)).await;
+        assert!(!e.group_msgs.lock().unwrap().iter().any(|x| x.id == m.id), "no history for E");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn group_resent_to_member_that_lost_it() {
+        let (ia, ib) = (ident(59), ident(64));
+        let a = start(cfg(24454, 24460), &ia, "A").await;
+        let g = a.node.groups.create("Team", "A", &[(ib.id.clone(), "B".into())]).unwrap();
+        // A believes B already has the group (as after B reinstalled with the same identity).
+        let (_, version) = a.node.store.group_versioned(&g.id).unwrap().unwrap();
+        a.node.store.set_sent_rev(&g.id, &ib.id, version).unwrap();
+        let m = a.node.groups.send(&g.id, "still there?").unwrap();
+        let b = start(cfg(24454, 24460), &ib, "B").await;
+        until("B gets group and message", || {
+            b.node.groups.list().unwrap().len() == 1 && b.group_msgs.lock().unwrap().iter().any(|x| x.id == m.id)
+        })
+        .await;
+    }
+
+    fn to_signed_for_test(n: &TestNode, group_id: &str, id: &str) -> crate::group::SignedMsg {
+        let m = n.node.store.group_message(group_id, id).unwrap().unwrap();
+        crate::group::SignedMsg {
+            id: m.id,
+            sender: m.sender,
+            ts: m.ts,
+            text: m.text,
+            pk: hex::encode(m.pk.unwrap()),
+            sig: hex::encode(m.sig.unwrap()),
+        }
     }
 }

@@ -86,7 +86,7 @@ impl Chat {
         for mut m in pending {
             let req = Request::Chat { id: m.id.clone(), ts: m.ts, text: m.text.clone() };
             match self.0.transport.request(&peer_id, &req).await {
-                Ok(Response::Ok) => {
+                Ok(Response::Ok | Response::Have { .. }) => {
                     if let Err(e) = self.0.store.mark_sent(&peer_id, &m.id) {
                         log::warn!("can't mark message sent: {e:#}");
                         break;

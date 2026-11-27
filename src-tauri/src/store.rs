@@ -217,8 +217,23 @@ fn row_to_message(r: &rusqlite::Row) -> rusqlite::Result<Message> {
 
 const MSG_COLS: &str = "peer_id, id, outgoing, text, ts, status, read";
 
+fn has_column(db: &Connection, table: &str, column: &str) -> Result<bool> {
+    Ok(db.prepare(&format!("SELECT 1 FROM pragma_table_info('{table}') WHERE name = ?1"))?.exists([column])?)
+}
+
 /// Columns added after the first release.
 fn migrate(db: &Connection) -> Result<()> {
+    if !has_column(db, "group_members", "history_from")? {
+        // Messages from this time on may be passed to the member (0 = from when they joined).
+        db.execute_batch("ALTER TABLE group_members ADD COLUMN history_from INTEGER NOT NULL DEFAULT 0;")?;
+    }
+    if !has_column(db, "group_messages", "sig")? {
+        // The author's public key and signature: lets members pass messages on.
+        db.execute_batch(
+            "ALTER TABLE group_messages ADD COLUMN pk BLOB;
+             ALTER TABLE group_messages ADD COLUMN sig BLOB;",
+        )?;
+    }
     let has_group: bool = db
         .prepare("SELECT 1 FROM pragma_table_info('transfers') WHERE name = 'group_id'")?
         .exists([])?;
@@ -489,9 +504,12 @@ impl Store {
             .query_row("SELECT name, name_ts, version FROM groups WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
             .optional()?;
         let Some((name, name_ts, version)) = head else { return Ok(None) };
-        let mut st = db.prepare("SELECT peer_id, name, joined, ts FROM group_members WHERE group_id = ?1 ORDER BY peer_id")?;
+        let mut st =
+            db.prepare("SELECT peer_id, name, joined, ts, history_from FROM group_members WHERE group_id = ?1 ORDER BY peer_id")?;
         let members = st
-            .query_map([id], |r| Ok(Member { id: r.get(0)?, name: r.get(1)?, joined: r.get(2)?, ts: r.get(3)? }))?
+            .query_map([id], |r| {
+                Ok(Member { id: r.get(0)?, name: r.get(1)?, joined: r.get(2)?, ts: r.get(3)?, history_from: r.get(4)? })
+            })?
             .collect::<rusqlite::Result<_>>()?;
         Ok(Some((GroupInfo { id: id.to_string(), name, name_ts, members }, version)))
     }
@@ -513,10 +531,12 @@ impl Store {
             params![g.id, g.name, g.name_ts, now_ms()],
         )?;
         for m in &g.members {
+            // Someone (re)joining starts over: they need every group copy from now on.
             tx.execute(
-                "INSERT INTO group_members (group_id, peer_id, name, joined, ts) VALUES (?1, ?2, ?3, ?4, ?5)
-                 ON CONFLICT(group_id, peer_id) DO UPDATE SET name = ?3, joined = ?4, ts = ?5",
-                params![g.id, m.id, m.name, m.joined, m.ts],
+                "INSERT INTO group_members (group_id, peer_id, name, joined, ts, history_from) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(group_id, peer_id) DO UPDATE SET name = ?3, ts = ?5, history_from = ?6,
+                    sent_rev = CASE WHEN ?4 AND NOT joined THEN 0 ELSE sent_rev END, joined = ?4",
+                params![g.id, m.id, m.name, m.joined, m.ts, m.history_from],
             )?;
             if !m.joined {
                 // Nothing more goes to someone who left.
@@ -535,6 +555,15 @@ impl Store {
         Ok(st.query_map([group_id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// They lost their copy (e.g. a reinstall): send it again.
+    pub fn reset_sent_rev(&self, group_id: &str, peer_id: &str) -> Result<()> {
+        self.db
+            .lock()
+            .unwrap()
+            .execute("UPDATE group_members SET sent_rev = 0 WHERE group_id = ?1 AND peer_id = ?2", params![group_id, peer_id])?;
+        Ok(())
+    }
+
     pub fn set_sent_rev(&self, group_id: &str, peer_id: &str, rev: i64) -> Result<()> {
         self.db.lock().unwrap().execute(
             "UPDATE group_members SET sent_rev = MAX(sent_rev, ?3) WHERE group_id = ?1 AND peer_id = ?2",
@@ -549,9 +578,9 @@ impl Store {
         let mut db = self.db.lock().unwrap();
         let tx = db.transaction()?;
         let n = tx.execute(
-            "INSERT OR IGNORE INTO group_messages (group_id, id, sender, outgoing, text, ts, read, recipients)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![m.group_id, m.id, m.sender, m.outgoing, m.text, m.ts, m.read, recipients.len() as i64],
+            "INSERT OR IGNORE INTO group_messages (group_id, id, sender, outgoing, text, ts, read, recipients, pk, sig)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![m.group_id, m.id, m.sender, m.outgoing, m.text, m.ts, m.read, recipients.len() as i64, m.pk, m.sig],
         )?;
         if n == 1 {
             for p in recipients {
@@ -604,6 +633,40 @@ impl Store {
         Ok(st.query_map([peer_id], row_to_gm)?.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Members a message is still waiting for.
+    pub fn waiting_for(&self, group_id: &str, msg_id: &str) -> Result<Vec<String>> {
+        let db = self.db.lock().unwrap();
+        let mut st = db.prepare("SELECT peer_id FROM group_outbox WHERE group_id = ?1 AND msg_id = ?2 ORDER BY peer_id")?;
+        Ok(st.query_map([group_id, msg_id], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Ids of the signed messages (the ones members can pass on) since `since`, newest
+    /// `limit`, sorted by id.
+    pub fn signed_ids_since(&self, group_id: &str, since: i64, limit: u32) -> Result<Vec<String>> {
+        let db = self.db.lock().unwrap();
+        let mut st = db.prepare(
+            "SELECT id FROM group_messages WHERE group_id = ?1 AND ts >= ?2 AND sig IS NOT NULL
+             ORDER BY ts DESC, id DESC LIMIT ?3",
+        )?;
+        let mut v: Vec<String> = st.query_map(params![group_id, since, limit], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        v.sort();
+        Ok(v)
+    }
+
+    /// These signed messages, oldest first.
+    pub fn signed_messages(&self, group_id: &str, ids: &[String]) -> Result<Vec<GroupMessage>> {
+        let db = self.db.lock().unwrap();
+        let mut st = db.prepare(&format!("SELECT {GM_COLS} FROM group_messages m WHERE group_id = ?1 AND id = ?2 AND sig IS NOT NULL"))?;
+        let mut v = Vec::new();
+        for id in ids {
+            if let Some(m) = st.query_row([group_id, id.as_str()], row_to_gm).optional()? {
+                v.push(m);
+            }
+        }
+        v.sort_by_key(|m| m.ts);
+        Ok(v)
+    }
+
     pub fn outbox_done(&self, group_id: &str, msg_id: &str, peer_id: &str) -> Result<()> {
         self.db.lock().unwrap().execute(
             "DELETE FROM group_outbox WHERE group_id = ?1 AND msg_id = ?2 AND peer_id = ?3",
@@ -650,6 +713,13 @@ pub struct Member {
     pub name: String,
     pub joined: bool,
     pub ts: i64,
+    /// Messages from this time on may be passed to them (0: from `ts`, when they joined).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub history_from: i64,
+}
+
+fn is_zero(v: &i64) -> bool {
+    *v == 0
 }
 
 /// A group as stored and as sent between members.
@@ -673,10 +743,15 @@ pub struct GroupMessage {
     /// Outgoing: how many members it was sent to, and how many still haven't got it.
     pub recipients: u32,
     pub pending: u32,
+    /// The author's public key and signature (none for messages from before 0.3).
+    #[serde(skip)]
+    pub pk: Option<Vec<u8>>,
+    #[serde(skip)]
+    pub sig: Option<Vec<u8>>,
 }
 
 const GM_COLS: &str = "m.group_id, m.id, m.sender, m.outgoing, m.text, m.ts, m.read, m.recipients,
-    (SELECT COUNT(*) FROM group_outbox x WHERE x.group_id = m.group_id AND x.msg_id = m.id)";
+    (SELECT COUNT(*) FROM group_outbox x WHERE x.group_id = m.group_id AND x.msg_id = m.id), m.pk, m.sig";
 
 fn row_to_gm(r: &rusqlite::Row) -> rusqlite::Result<GroupMessage> {
     Ok(GroupMessage {
@@ -689,6 +764,8 @@ fn row_to_gm(r: &rusqlite::Row) -> rusqlite::Result<GroupMessage> {
         read: r.get(6)?,
         recipients: r.get(7)?,
         pending: r.get(8)?,
+        pk: r.get(9)?,
+        sig: r.get(10)?,
     })
 }
 

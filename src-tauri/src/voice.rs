@@ -971,7 +971,7 @@ impl Voice {
         let (peer, cid) = (peer_id.to_string(), id.clone());
         tokio::spawn(async move {
             match v.0.transport.request(&peer, &Request::CallInvite { id: cid.clone() }).await {
-                Ok(Response::Ok) => {
+                Ok(Response::Ok | Response::Have { .. }) => {
                     if v.transition(&cid, &[Status::Calling], Status::Ringing) {
                         v.emit();
                     }

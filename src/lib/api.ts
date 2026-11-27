@@ -337,8 +337,15 @@ export interface GroupMessage {
 
 export const getGroups = () => invoke<Group[]>("get_groups");
 export const createGroup = (name: string, members: string[]) => invoke<Group>("create_group", { name, members });
-export const addGroupMembers = (groupId: string, members: string[]) =>
-  invoke<Group>("add_group_members", { groupId, members });
+/** `shareHistory`: the new people also get the last 30 days of messages. */
+export const addGroupMembers = (groupId: string, members: string[], shareHistory = true) =>
+  invoke<Group>("add_group_members", { groupId, members, shareHistory });
+/** Take someone out of a group (e.g. an old identity after a reinstall). */
+export const removeGroupMember = (groupId: string, peerId: string) =>
+  invoke<Group>("remove_group_member", { groupId, peerId });
+/** Members one of your group messages is still waiting for. */
+export const getMessageWaiting = (groupId: string, msgId: string) =>
+  invoke<string[]>("get_message_waiting", { groupId, msgId });
 export const renameGroup = (groupId: string, name: string) => invoke<Group>("rename_group", { groupId, name });
 export const leaveGroup = (groupId: string) => invoke<Group>("leave_group", { groupId });
 export const getGroupMessages = (groupId: string, beforeTs?: number) =>

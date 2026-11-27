@@ -65,6 +65,11 @@ pub enum Request {
     /// The sender's whole copy of a group; the receiver merges it.
     GroupUpdate { group: crate::store::GroupInfo },
     GroupChat { group_id: String, id: String, ts: i64, text: String },
+    /// Group messages signed by their authors, sent by the author or passed on by any member.
+    GroupMessages { group_id: String, msgs: Vec<crate::group::SignedMsg> },
+    /// "Do you have the same signed messages as me since `since`?" (SHA-256 of the sorted ids, hex.)
+    /// The answer is `Ok` (same) or `Have` (the ids they have).
+    GroupHave { group_id: String, since: i64, digest: String },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -72,6 +77,8 @@ pub enum Request {
 pub enum Response {
     Ok,
     Error { message: String },
+    /// Answer to `GroupHave`: the ids of the signed messages I have in that window.
+    Have { ids: Vec<String> },
 }
 
 /// Handles a request from the (verified) peer with the given id.
