@@ -124,13 +124,12 @@ main window; `src/lib/api.ts` wraps every command/event and holds shared types a
   existed briefly and was removed at the user's request — don't reintroduce it.)
 - Cargo profiles: dev builds use `opt-level = 1` for this crate and 3 for dependencies so media
   runs in real time in debug; `panic = "abort"` was removed on purpose.
-- Windows: static CRT via `src-tauri/.cargo/config.toml`; the NSIS installer is **current-user only**
-  (`%LOCALAPPDATA%`, no admin — the user runs it on a work PC without admin rights; don't switch
-  back to per-machine or "both"). So it can't add a firewall rule: Windows prompts on first run,
-  and without admin others may be unable to reach that PC (outgoing connections still work).
-  Before 0.2.2 it was per-machine with a netsh rule for all profiles (`hooks.nsh`, removed).
-  BeeBEEP, which works at the user's workplace, has no trick either: its Inno Setup installer
-  needs admin and adds netsh rules. CI makes two installers: the small default (WebView2
+- Windows: static CRT via `src-tauri/.cargo/config.toml`; the NSIS installer is **per-machine**
+  (admin) and adds firewall rules in `src-tauri/windows/hooks.nsh`, modelled on BeeBEEP's Inno Setup
+  script at the user's request: delete all rules for the exe first (netsh adds duplicates), then
+  UDP-in for discovery and connection ports plus an outbound allow, all with `profile=any` —
+  Windows labels offline networks and its Mobile Hotspot as Public. v0.2.2 alone was
+  current-user without rules; the user rejected that. CI makes two installers: the small default (WebView2
   `downloadBootstrapper`) and, only for `v*` tags and manual runs, `-setup-offline-full.exe` (embeds
   the ~280 MB WebView2 offline installer) via `tauri bundle --config src-tauri/tauri.offline.conf.json`,
   which repackages the already-built exe instead of recompiling. Tag builds skip `cargo test`
