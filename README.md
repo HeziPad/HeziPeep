@@ -33,6 +33,11 @@ Program Files, and the installer adds Windows Firewall rules so other computers 
 **45460–45463** (connections). The Windows installer allows them on every network type
 (rules "HeziPeep (Discovery UDP-In)", "HeziPeep (Connections UDP-In)" and "HeziPeep (Out)").
 
+**Networks:** computers find each other on the same network, and on other subnets that are
+routed to it (add their IP range in Settings). A computer behind a hotspot or home router (NAT),
+for example a laptop on a Windows Mobile Hotspot, can't be reached from the network outside it:
+put all computers on the same network, or all on the same hotspot.
+
 ## Building from source
 
 Requirements: [Rust](https://rustup.rs), [Node.js](https://nodejs.org) (LTS), CMake and

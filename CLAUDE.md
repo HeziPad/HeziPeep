@@ -76,6 +76,8 @@ not `tauri.conf.json`, and only after `AppState` is managed, because the page ca
   port in 45454–45457 and beacons to all of them via multicast 239.255.42.99, subnet broadcast and
   127.0.0.1. Also IP-range probes (`ranges.rs`), gossip (`PeersReq`/`Peers`), manual peers.
   Discovery data is unauthenticated; identity is enforced later by TLS.
+  NAT/hotspot clients are not supported (decided 2026-11-27: no hotspots in real use): a Hello
+  through NAT is recorded at the NAT host's address, so peers on both sides see each other offline.
 - `transport.rs` + `tls.rs`: QUIC (quinn) on first free port 45460–45463, one connection per peer
   (duplicate dials resolved: the connection dialed by the smaller device id wins). Mutual TLS with
   self-signed Ed25519 certs; device id = first 8 bytes of SHA-256 of the public key; the full key is

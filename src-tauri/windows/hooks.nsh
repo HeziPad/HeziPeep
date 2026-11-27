@@ -21,6 +21,10 @@
   nsExec::Exec 'netsh advfirewall firewall add rule name="HeziPeep (Connections UDP-In)" program="$INSTDIR\${MAINBINARYNAME}.exe" dir=in action=allow enable=yes protocol=UDP localport=45460-45463 profile=any'
   ; Outbound, for networks whose policy blocks outgoing traffic by default.
   nsExec::Exec 'netsh advfirewall firewall add rule name="HeziPeep (Out)" program="$INSTDIR\${MAINBINARYNAME}.exe" dir=out action=allow enable=yes profile=any'
+  ; Windows keeps showing a program's old icon after a reinstall to the same place (pinned
+  ; taskbar shortcuts especially): tell the shell icons changed and refresh its icon cache.
+  System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
+  nsExec::Exec '"$SYSDIR\ie4uinit.exe" -show'
 !macroend
 
 !macro NSIS_HOOK_PREUNINSTALL
