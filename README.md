@@ -26,8 +26,14 @@ Artifacts**. Tagged versions (`v0.2.0`, …) are also published under **Releases
 | Linux | `HeziPeep_x.y.z_amd64.deb` | `sudo apt install ./HeziPeep_*.deb` (Ubuntu/Debian) |
 | Linux | `HeziPeep_x.y.z_amd64.AppImage` | Other distributions: `chmod +x` and run. |
 
+**No administrator rights needed:** the Windows installers install for the current user only
+(into `%LOCALAPPDATA%`), like most chat apps.
+
 **Firewall:** HeziPeep uses UDP ports **45454–45457** (finding computers) and
-**45460–45463** (connections). The Windows installers allow them on private networks.
+**45460–45463** (connections). The installer doesn't change the firewall (that needs an
+administrator). If Windows asks whether to allow HeziPeep on the network the first time it runs,
+allow it; on a work PC where you can't, others may not be able to reach you until IT allows
+`HeziPeep.exe` or those ports, though connections you start yourself usually still work.
 
 ## Building from source
 

@@ -35,8 +35,7 @@
         "silent": true
       },
       "nsis": {
-        "installMode": "perMachine",
-        "installerHooks": "./windows/hooks.nsh"
+        "installMode": "currentUser"
       }
     },
     "linux": {
