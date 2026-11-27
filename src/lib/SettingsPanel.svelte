@@ -142,7 +142,7 @@
         <dt>Ports</dt><dd>UDP {me.port} (discovery), UDP {me.quic_port} (connections)</dd>
       </dl>
       <small class="muted">
-        If other computers can't find or reach this one, allow UDP ports 45454–45457 and 45460–45463 through its firewall.
+        If other computers can't find or reach this one, allow UDP ports 45454–45457 and 45460–45463 through its firewall. On Windows, make sure the rule also covers Public networks: Windows treats offline networks and its Mobile Hotspot as Public.
       </small>
     </section>
   {/if}

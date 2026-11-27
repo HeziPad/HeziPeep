@@ -117,7 +117,8 @@ main window; `src/lib/api.ts` wraps every command/event and holds shared types a
 - Cargo profiles: dev builds use `opt-level = 1` for this crate and 3 for dependencies so media
   runs in real time in debug; `panic = "abort"` was removed on purpose.
 - Windows: static CRT via `src-tauri/.cargo/config.toml`; NSIS installer is per-machine and adds a
-  firewall rule (`src-tauri/windows/hooks.nsh`). CI builds it twice: the small default (WebView2
+  firewall rule (`src-tauri/windows/hooks.nsh`) for **all** profiles — Windows labels offline
+  networks and its Mobile Hotspot as Public, so a private-only rule makes peers unreachable. CI builds it twice: the small default (WebView2
   `downloadBootstrapper`) and `-setup-offline-full.exe` via `--config src-tauri/tauri.offline.conf.json`
   (embeds the ~280 MB WebView2 offline installer).
 - Firewall ports: UDP 45454–45457 and 45460–45463.
