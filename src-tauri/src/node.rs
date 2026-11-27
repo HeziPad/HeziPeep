@@ -1011,7 +1011,8 @@ mod tests {
         until("ringing", || b.node.voice.state().waiting.is_some()).await;
         b.node.voice.accept(AcceptMode::Hold).await.unwrap();
         until("active", || a.call_status(Status::Active) && b.node.voice.current().is_some_and(|x| x.status == Status::Active)).await;
-        sleep(Duration::from_secs(6)).await;
+        let past_timeout = crate::voice::GONE_TIMEOUT + Duration::from_secs(2);
+        sleep(past_timeout).await;
         assert!(a.node.voice.current().is_some_and(|x| x.status == Status::Active), "A still in the call");
         assert!(b.node.voice.current().is_some_and(|x| x.status == Status::Active), "B still in the call");
         assert!(rms_tail(&b) > 0.1, "B hears A");
@@ -1030,10 +1031,15 @@ mod tests {
         b.node.voice.join_group(&g.id).await.unwrap();
         c.node.voice.join_group(&g.id).await.unwrap();
         until("all in", || in_call_with(&a, &[&ib.id, &ic.id]) && in_call_with(&b, &[&ia.id, &ic.id]) && in_call_with(&c, &[&ia.id, &ib.id])).await;
-        sleep(Duration::from_secs(6)).await;
+        sleep(past_timeout).await;
         assert!(in_call_with(&a, &[&ib.id, &ic.id]) && in_call_with(&c, &[&ia.id, &ib.id]), "nobody dropped B");
         assert!(in_call_with(&b, &[&ia.id, &ic.id]));
         assert!(rms_tail(&b) > 0.1, "B hears the others");
+
+        // If A drops B during a gap, B's keepalives bring B back into A's list.
+        a.node.voice.drop_participant(&ib.id);
+        assert!(!in_call_with(&a, &[&ib.id, &ic.id]));
+        until("B back at A", || in_call_with(&a, &[&ib.id, &ic.id])).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1091,7 +1097,10 @@ mod tests {
             n.node.voice.current().is_some_and(|x| x.status == Status::Active && x.peer_id == peer)
         };
         let held_with = |n: &TestNode, peer: &str| n.node.voice.state().held.is_some_and(|x| x.peer_id == peer);
-        let they_hold = |n: &TestNode| n.node.voice.current().is_some_and(|x| x.participants.iter().all(|p| p.held));
+        // `Some(true)`: everyone else holds my call; `None`: I'm not in a call.
+        let held_by_all = |n: &TestNode| n.node.voice.current().map(|x| x.participants.iter().all(|p| p.held));
+        let they_hold = |n: &TestNode| held_by_all(n) == Some(true);
+        let they_dont = |n: &TestNode| held_by_all(n) == Some(false);
 
         // A and B talk.
         b.node.voice.call(&ia.id).unwrap();
@@ -1112,18 +1121,18 @@ mod tests {
         sleep(Duration::from_millis(1500)).await;
         assert!(rms_tail(&c) > 0.1, "C hears A");
         assert!(rms_tail(&b) < 0.05, "B hears nothing while held");
-        sleep(Duration::from_secs(5)).await;
+        sleep(crate::voice::GONE_TIMEOUT + Duration::from_secs(2)).await;
         assert!(held_with(&a, &ib.id) && active_with(&b, &ia.id), "a held call isn't dropped");
 
         // Swap: back to B; C is held.
         a.node.voice.swap().await.unwrap();
         until("swapped", || active_with(&a, &ib.id) && held_with(&a, &ic.id)).await;
-        until("C sees hold, B doesn't", || they_hold(&c) && !they_hold(&b)).await;
+        until("C sees hold, B doesn't", || they_hold(&c) && they_dont(&b)).await;
 
         // B hangs up: A goes back to C by itself, with audio.
         b.node.voice.hang_up();
         until("resumed C", || active_with(&a, &ic.id) && a.node.voice.state().held.is_none()).await;
-        until("C not held", || !they_hold(&c)).await;
+        until("C not held", || they_dont(&c)).await;
         sleep(Duration::from_millis(1500)).await;
         assert!(rms_tail(&c) > 0.1, "C hears A again");
 

@@ -46,10 +46,9 @@ const RING_TIMEOUT: Duration = Duration::from_secs(30);
 #[cfg(test)]
 const RING_TIMEOUT: Duration = Duration::from_secs(6);
 /// A participant not heard from (audio or keepalive) for this long is gone.
-#[cfg(not(test))]
-const GONE_TIMEOUT: Duration = Duration::from_secs(10);
-#[cfg(test)]
-const GONE_TIMEOUT: Duration = Duration::from_secs(4);
+pub(crate) const GONE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Someone who said goodbye isn't re-added by their last stray packets for this long.
+const LEFT_GRACE: Duration = Duration::from_secs(5);
 /// How often people in a group call tell the other members it's going on.
 #[cfg(not(test))]
 const ANNOUNCE_EVERY: Duration = Duration::from_secs(10);
@@ -158,6 +157,8 @@ struct Call {
     participants: HashMap<String, Instant>,
     /// Participants who put the call on hold.
     held_by: HashSet<String>,
+    /// Who said goodbye (`CallLeave`), and when.
+    left: HashMap<String, Instant>,
     /// Who the audio goes to: participants not holding the call.
     targets: Arc<Mutex<Vec<String>>>,
     muted: bool,
@@ -178,6 +179,7 @@ impl Call {
             audio: None,
             participants: HashMap::new(),
             held_by: HashSet::new(),
+            left: HashMap::new(),
             targets: Arc::default(),
             muted: false,
         };
@@ -895,6 +897,14 @@ impl Voice {
             for p in &others {
                 c.add(p);
             }
+            // Someone else started this group's call at the same moment and it began ringing
+            // here: it's the same call (the ids merge), so take its people instead of ringing.
+            if calls.waiting.as_ref().is_some_and(|w| w.in_group(group_id)) {
+                let stray = calls.waiting.take().expect("checked");
+                for p in stray.participants.keys() {
+                    c.add(p);
+                }
+            }
             calls.active = Some(c);
         }
         self.0.available.lock().unwrap().remove(group_id);
@@ -1342,6 +1352,7 @@ impl Voice {
             let mut calls = self.0.calls.lock().unwrap();
             match calls.by_id(id) {
                 Some(c) if c.group_id.is_some() => {
+                    c.left.insert(from.to_string(), Instant::now());
                     let changed = c.remove(from);
                     (changed, c.status == Status::Ringing && c.participants.is_empty())
                 }
@@ -1371,6 +1382,28 @@ impl Voice {
         Response::Ok
     }
 
+    fn rejoin(&self, from: &str, group_id: &str, id: &str, held: bool) {
+        if self.check_group(from, group_id).is_some() {
+            return;
+        }
+        let added = self.0.calls.lock().unwrap().by_id(id).is_some_and(|c| c.add(from));
+        if added {
+            log::info!("{from} is back in call {id}");
+            if held {
+                self.send_hold_to(id, true, vec![from.to_string()]);
+            }
+            self.emit();
+        }
+    }
+
+    /// Tests: forget a participant as if they'd gone quiet for too long.
+    #[cfg(test)]
+    pub fn drop_participant(&self, peer: &str) {
+        if let Some(c) = self.0.calls.lock().unwrap().active.as_mut() {
+            c.remove(peer);
+        }
+    }
+
     pub fn on_datagram(&self, from: &str, d: Bytes) {
         let kind = d.first().copied();
         let ok = match kind {
@@ -1382,6 +1415,7 @@ impl Voice {
             return;
         }
         let tag = u32::from_be_bytes([d[1], d[2], d[3], d[4]]);
+        let mut rejoin = None;
         let engine = {
             let mut calls = self.0.calls.lock().unwrap();
             let mut engine = None;
@@ -1395,11 +1429,19 @@ impl Voice {
                     if s == Slot::Active && kind == Some(DGRAM_VOICE) {
                         engine = c.engine.clone();
                     }
+                } else if c.status == Status::Active && c.left.get(from).is_none_or(|t| t.elapsed() > LEFT_GRACE) {
+                    // They're sending to us in our group call, so they count us in: we must
+                    // have dropped them during a gap. Take them back (else that half of the
+                    // call stays silent: their announcements only go to people they miss).
+                    rejoin = c.group_id.clone().map(|g| (g, c.id.clone(), s == Slot::Held));
                 }
                 break;
             }
             engine
         };
+        if let Some((gid, id, held)) = rejoin {
+            self.rejoin(from, &gid, &id, held);
+        }
         if let Some(e) = engine {
             let seq = u32::from_be_bytes([d[5], d[6], d[7], d[8]]);
             e.receive(from, seq, &d[9..]);
