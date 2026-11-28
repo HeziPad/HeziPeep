@@ -18,7 +18,7 @@ use crate::discovery::Discovery;
 use crate::group::is_joined;
 use crate::store::Store;
 use crate::transport::{Request, Response, Transport, KIND_SCREEN};
-use crate::video::{VideoDecoder, VideoEncoder, FPS};
+use crate::video::{ShareMode, VideoDecoder, VideoEncoder};
 use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -71,6 +71,8 @@ pub struct ShareView {
     pub reason: Option<String>,
     /// Outgoing: how many viewers are connected.
     pub viewers: usize,
+    /// Outgoing: sharp (30 fps) or smooth (60 fps).
+    pub mode: ShareMode,
 }
 
 pub type OnShare = Arc<dyn Fn(&ShareView) + Send + Sync>;
@@ -97,6 +99,14 @@ struct Shared {
     viewers: AtomicUsize,
     /// Frames encoded so far.
     frames: AtomicU64,
+    /// Smooth (60 fps) instead of sharp (30 fps); can change while sharing.
+    smooth: AtomicBool,
+}
+
+impl Shared {
+    fn mode(&self) -> ShareMode {
+        if self.smooth.load(Ordering::SeqCst) { ShareMode::Smooth } else { ShareMode::Sharp }
+    }
 }
 
 struct Outgoing {
@@ -119,6 +129,8 @@ struct Incoming {
     missed_pings: u32,
     watching: Option<tokio::task::AbortHandle>,
     latest: Arc<Mutex<Option<Arc<Vec<u8>>>>>,
+    /// Bytes of video received so far (for the viewer's Mbit/s).
+    received: Arc<AtomicU64>,
 }
 
 struct Inner {
@@ -166,8 +178,8 @@ impl Drop for InFlight<'_> {
 /// Encode the newest captured frame whenever someone is watching.
 async fn encode_loop(shared: Arc<Shared>, mut frames: watch::Receiver<Option<Arc<RawFrame>>>, mut stop: watch::Receiver<bool>) {
     let mut encoder: Option<VideoEncoder> = None;
-    let frame_time = Duration::from_secs_f32(1.0 / FPS);
-    let mut last = Instant::now() - frame_time;
+    let started = Instant::now();
+    let mut last = started - Duration::from_secs(1);
     let mut last_key: Option<Instant> = None;
     let mut seq = 0u64;
     frames.mark_changed(); // the current picture counts as new
@@ -180,7 +192,8 @@ async fn encode_loop(shared: Arc<Shared>, mut frames: watch::Receiver<Option<Arc
             shared.want_key.store(true, Ordering::SeqCst);
             continue;
         }
-        let wait = frame_time.saturating_sub(last.elapsed());
+        let mode = shared.mode();
+        let wait = Duration::from_secs_f32(1.0 / mode.fps()).saturating_sub(last.elapsed());
         if !wait.is_zero() {
             tokio::time::sleep(wait).await;
         }
@@ -194,7 +207,9 @@ async fn encode_loop(shared: Arc<Shared>, mut frames: watch::Receiver<Option<Arc
         if key {
             shared.want_key.store(false, Ordering::SeqCst);
         }
-        let e = match tokio::task::block_in_place(|| VideoEncoder::encode(&mut encoder, &frame, key)) {
+        let e = match tokio::task::block_in_place(|| {
+            VideoEncoder::encode(&mut encoder, &frame, key, mode, started.elapsed().as_millis() as u64)
+        }) {
             Ok(Some(e)) => e,
             Ok(None) => continue,
             Err(e) => {
@@ -295,6 +310,7 @@ impl Screen {
                 status: Status::Ended,
                 reason: Some(reason.to_string()),
                 viewers: 0,
+                mode: ShareMode::default(),
             });
         }
     }
@@ -344,6 +360,7 @@ impl Screen {
             status: Status::Sharing,
             reason: None,
             viewers: o.shared.viewers.load(Ordering::SeqCst),
+            mode: o.shared.mode(),
         })
     }
 
@@ -356,6 +373,7 @@ impl Screen {
             status: if i.watching.is_some() { Status::Watching } else { Status::Offered },
             reason: None,
             viewers: 0,
+            mode: ShareMode::default(),
         })
     }
 
@@ -370,20 +388,31 @@ impl Screen {
     // ---- sharing ----
 
     /// Ask the system which screen or window to share, then offer it to the peer.
-    pub async fn start_share(&self, peer_id: &str) -> Result<ShareView> {
-        self.start_sharing(peer_id, None).await
+    pub async fn start_share(&self, peer_id: &str, mode: ShareMode) -> Result<ShareView> {
+        self.start_sharing(peer_id, None, mode).await
     }
 
     /// Ask the system which screen or window to share, then offer it to the whole group.
-    pub async fn start_group_share(&self, group_id: &str) -> Result<ShareView> {
+    pub async fn start_group_share(&self, group_id: &str, mode: ShareMode) -> Result<ShareView> {
         match self.0.store.group(group_id)? {
             Some(g) if is_joined(&g, &self.0.me) => {}
             _ => bail!("You're not in this group."),
         }
-        self.start_sharing("", Some(group_id.to_string())).await
+        self.start_sharing("", Some(group_id.to_string()), mode).await
     }
 
-    async fn start_sharing(&self, peer_id: &str, group_id: Option<String>) -> Result<ShareView> {
+    /// Switch the current share between sharp and smooth (the next frame starts a new
+    /// encoder, so viewers get a keyframe).
+    pub fn set_mode(&self, mode: ShareMode) {
+        let shared = self.0.outgoing.lock().unwrap().as_ref().map(|o| o.shared.clone());
+        let Some(shared) = shared else { return };
+        shared.smooth.store(mode == ShareMode::Smooth, Ordering::SeqCst);
+        if let Some(v) = self.outgoing_view() {
+            self.emit(v);
+        }
+    }
+
+    async fn start_sharing(&self, peer_id: &str, group_id: Option<String>, mode: ShareMode) -> Result<ShareView> {
         if self.0.outgoing.lock().unwrap().is_some() {
             bail!("You're already sharing your screen.");
         }
@@ -402,6 +431,7 @@ impl Screen {
             in_flight: AtomicUsize::new(0),
             viewers: AtomicUsize::new(0),
             frames: AtomicU64::new(0),
+            smooth: AtomicBool::new(mode == ShareMode::Smooth),
         });
         let encoder = tokio::spawn(encode_loop(shared.clone(), capture.frames.clone(), stop.subscribe()));
         {
@@ -520,6 +550,7 @@ impl Screen {
             status: Status::Ended,
             reason: Some(reason.to_string()),
             viewers: 0,
+            mode: ShareMode::default(),
         });
         let mut tell = out.offered.clone();
         if !out.peer_id.is_empty() {
@@ -647,6 +678,7 @@ impl Screen {
             missed_pings: 0,
             watching: None,
             latest: Arc::default(),
+            received: Arc::default(),
         });
         if let Some(v) = self.incoming_view(&id) {
             self.emit(v);
@@ -660,13 +692,13 @@ impl Screen {
     }
 
     pub fn watch(&self, id: &str) -> Result<()> {
-        let (peer, latest) = {
+        let (peer, latest, received) = {
             let inc = self.0.incoming.lock().unwrap();
             let i = inc.get(id).ok_or_else(|| anyhow!("They're no longer sharing."))?;
             if i.watching.is_some() {
                 return Ok(());
             }
-            (i.peer_id.clone(), i.latest.clone())
+            (i.peer_id.clone(), i.latest.clone(), i.received.clone())
         };
         let s = self.clone();
         let id2 = id.to_string();
@@ -675,7 +707,7 @@ impl Screen {
         let (go_tx, go_rx) = tokio::sync::oneshot::channel::<()>();
         let task = tokio::spawn(async move {
             let _ = go_rx.await;
-            let r = s.receive(&id2, &peer, latest).await;
+            let r = s.receive(&id2, &peer, latest, received).await;
             if let Err(e) = &r {
                 log::info!("watching {id2} stopped: {e:#}");
             }
@@ -724,7 +756,7 @@ impl Screen {
         }
     }
 
-    async fn receive(&self, id: &str, peer: &str, latest: Arc<Mutex<Option<Arc<Vec<u8>>>>>) -> Result<()> {
+    async fn receive(&self, id: &str, peer: &str, latest: Arc<Mutex<Option<Arc<Vec<u8>>>>>, received: Arc<AtomicU64>) -> Result<()> {
         let (mut send, mut recv) = self.0.transport.open_stream(peer, KIND_SCREEN).await?;
         let h = serde_json::to_vec(&Header { id: id.to_string() })?;
         send.write_all(&(h.len() as u32).to_be_bytes()).await?;
@@ -775,6 +807,7 @@ impl Screen {
             let Some((len, flags)) = read_head(&mut recv).await? else { return Ok(()) };
             let mut data = vec![0u8; len];
             recv.read_exact(&mut data).await?;
+            received.fetch_add(9 + len as u64, Ordering::Relaxed);
             if need_key && flags & FLAG_KEY == 0 {
                 continue;
             }
@@ -788,6 +821,11 @@ impl Screen {
                 Err(std::sync::mpsc::TrySendError::Disconnected(_)) => bail!("decoder stopped"),
             }
         }
+    }
+
+    /// Bytes of video received for this share so far.
+    pub fn received(&self, id: &str) -> u64 {
+        self.0.incoming.lock().unwrap().get(id).map_or(0, |i| i.received.load(Ordering::Relaxed))
     }
 
     /// The newest decoded frame if it is newer than `after` (packed, see `video::pack`).

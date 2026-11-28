@@ -226,6 +226,8 @@ export function duration(ms: number): string {
 }
 
 export type ShareStatus = "sharing" | "offered" | "watching" | "ended";
+/** "sharp": 30 fps, crisp text. "smooth": up to 60 fps. Same bitrate either way. */
+export type ShareMode = "sharp" | "smooth";
 
 export interface ShareView {
   id: string;
@@ -236,10 +238,20 @@ export interface ShareView {
   status: ShareStatus;
   reason: string | null;
   viewers: number;
+  /** Outgoing: the current mode. */
+  mode: ShareMode;
 }
 
-export const startShare = (peerId: string) => invoke<ShareView>("start_share", { peerId });
-export const startGroupShare = (groupId: string) => invoke<ShareView>("start_group_share", { groupId });
+/** The mode new shares start in: the one last chosen on the sharing bar. */
+export const preferredShareMode = (): ShareMode => (localStorage.getItem("shareMode") === "smooth" ? "smooth" : "sharp");
+export const startShare = (peerId: string) => invoke<ShareView>("start_share", { peerId, mode: preferredShareMode() });
+export const startGroupShare = (groupId: string) => invoke<ShareView>("start_group_share", { groupId, mode: preferredShareMode() });
+export const setShareMode = (mode: ShareMode) => {
+  localStorage.setItem("shareMode", mode);
+  return invoke<void>("set_share_mode", { mode });
+};
+/** Bytes of video received so far for a share being watched. */
+export const screenReceived = (id: string) => invoke<number>("screen_received", { id });
 export const stopShare = () => invoke<void>("stop_share");
 export const getShares = () => invoke<ShareView[]>("get_shares");
 export const watchShare = (id: string) => invoke<void>("watch_share", { id });

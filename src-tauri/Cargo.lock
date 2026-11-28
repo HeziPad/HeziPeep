@@ -1978,6 +1978,7 @@ dependencies = [
  "opus",
  "pipewire",
  "quinn",
+ "rayon",
  "rcgen",
  "rusqlite",
  "rustls",

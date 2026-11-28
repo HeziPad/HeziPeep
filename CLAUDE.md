@@ -125,7 +125,11 @@ not `tauri.conf.json`, and only after `AppState` is managed, because the page ca
   xdg-desktop-portal (ashpd) + PipeWire implementation (`scap` was rejected: panics on cancel and
   its pipewire version conflicts); Windows = `windows-capture` with the system picker, stopped by
   posting `WM_QUIT` to the capture thread; macOS unsupported. `video.rs` does BGRx→I420 (BT.601
-  limited) + openh264. `screen.rs`: viewer opens `KIND_SCREEN`; sharer encodes a frame only after
+  limited, row bands on a small rayon pool of ≤4 threads) + openh264 (its own threads don't help).
+  `ShareMode` sharp (30 fps) / smooth (60 fps), switchable mid-share from the sharing bar; the bitrate
+  is the same in both (~5 Mbit/s at 1080p, the user wants little network load and no GPU encoders),
+  with real timestamps and frame skipping so full-screen motion drops frames instead of exceeding it
+  (without skipping, smooth reached ~12 Mbit/s). `bench_1080p` prints fps and Mbit/s per mode. `screen.rs`: viewer opens `KIND_SCREEN`; sharer encodes a frame only after
   the previous write finished (backpressure lowers fps instead of adding latency); viewers ping
   every 4 s to drop shares whose sharer vanished. The viewer window (`src/routes/viewer`) polls
   `screen_frame`, which returns raw bytes `[seq,w,h u32 LE][Y][U][V]`, rendered with WebGL2.

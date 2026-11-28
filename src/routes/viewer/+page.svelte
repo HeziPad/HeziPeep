@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { getCurrentWindow } from "@tauri-apps/api/window";
-  import { onShare, screenFrame, watchShare } from "$lib/api";
+  import { onShare, screenFrame, screenReceived, watchShare } from "$lib/api";
 
   const id = new URLSearchParams(location.search).get("id") ?? "";
 
@@ -10,6 +10,7 @@
   let message = $state("");
   let size = $state("");
   let fps = $state(0);
+  let mbps = $state(0);
   let showInfo = $state(false);
   let hideTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -142,8 +143,13 @@
       requestAnimationFrame(tick);
     };
     requestAnimationFrame(tick);
+    let lastBytes = -1;
     const fpsTimer = setInterval(() => {
       fps = frames;
+      screenReceived(id).then((b) => {
+        if (lastBytes >= 0 && b >= lastBytes) mbps = ((b - lastBytes) * 8) / 1e6;
+        lastBytes = b;
+      }).catch(() => {});
       frames = 0;
     }, 1000);
 
@@ -196,7 +202,7 @@
 
   {#if status === "live"}
     <div class="bar" class:show={showInfo}>
-      <span>{size} · {fps} fps</span>
+      <span>{size} · {fps} fps · {mbps < 10 ? mbps.toFixed(1) : Math.round(mbps)} Mbit/s</span>
       <button onclick={toggleFullscreen} title="Full screen (F)">Full screen</button>
     </div>
   {/if}

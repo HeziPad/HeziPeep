@@ -275,6 +275,7 @@ mod tests {
     use std::sync::Mutex;
     use std::time::Duration;
     use tokio::time::sleep;
+    use crate::video::ShareMode;
 
     /// Room for up to 8 copies (discovery and connection ranges must not overlap).
     fn cfg8(disc_base: u16, quic_base: u16) -> Config {
@@ -552,9 +553,9 @@ mod tests {
         let b = start(cfg(33454, 33460), &ib, "B").await;
         until("discovery", || a.node.disc.is_online(&ib.id) && b.node.disc.is_online(&ia.id)).await;
 
-        let share = a.node.screen.start_share(&ib.id).await.unwrap();
+        let share = a.node.screen.start_share(&ib.id, ShareMode::Sharp).await.unwrap();
         assert_eq!(share.status, Status::Sharing);
-        assert!(a.node.screen.start_share(&ib.id).await.is_err(), "one share at a time");
+        assert!(a.node.screen.start_share(&ib.id, ShareMode::Sharp).await.is_err(), "one share at a time");
         until("offer at B", || b.last_share().is_some_and(|s| s.id == share.id && s.status == Status::Offered)).await;
 
         b.node.screen.watch(&share.id).unwrap();
@@ -573,6 +574,17 @@ mod tests {
         let background = ys.iter().filter(|&&y| (y as i32 - 98).abs() <= 6).count();
         assert!(background > 640 * 360 * 3 / 4, "mostly background colour ({background})");
 
+        // Switching to smooth mid-share: the viewer keeps getting frames (a new
+        // encoder, so a keyframe) and counts the bytes it received.
+        let got = b.node.screen.received(&share.id);
+        assert!(got > 0, "bytes counted");
+        a.node.screen.set_mode(ShareMode::Smooth);
+        until("mode shown", || a.last_share().is_some_and(|s| s.mode == ShareMode::Smooth)).await;
+        let seq2 = u32::from_le_bytes(b.node.screen.frame(&share.id, 0).unwrap()[0..4].try_into().unwrap());
+        until("frames after switching", || b.node.screen.frame(&share.id, seq2).is_some()).await;
+        assert!(b.node.screen.received(&share.id) > got);
+        a.node.screen.set_mode(ShareMode::Sharp);
+
         // Viewer leaves and comes back.
         b.node.screen.unwatch(&share.id);
         until("viewer left", || a.last_share().is_some_and(|s| s.viewers == 0)).await;
@@ -585,7 +597,7 @@ mod tests {
         assert!(a.node.screen.list().is_empty() && b.node.screen.list().is_empty());
 
         // The sharer vanishes without saying so (crash): the viewer notices and drops it.
-        let share2 = a.node.screen.start_share(&ib.id).await.unwrap();
+        let share2 = a.node.screen.start_share(&ib.id, ShareMode::Sharp).await.unwrap();
         until("offer 2", || b.last_share().is_some_and(|s| s.id == share2.id && s.status == Status::Offered)).await;
         a.node.screen.forget_share_silently();
         until("stale share dropped", || {
@@ -615,7 +627,7 @@ mod tests {
         until("ringing", || b.call_status(VS::Ringing)).await;
         b.node.voice.accept(crate::voice::AcceptMode::Hold).await.unwrap();
         until("call active", || a.call_status(VS::Active) && b.call_status(VS::Active)).await;
-        let share = a.node.screen.start_share(&ib.id).await.unwrap();
+        let share = a.node.screen.start_share(&ib.id, ShareMode::Sharp).await.unwrap();
         until("offer", || b.last_share().is_some_and(|s| s.status == SS::Offered)).await;
         b.node.screen.watch(&share.id).unwrap();
 
@@ -730,7 +742,7 @@ mod tests {
         a.node.voice.call(&ib.id).unwrap();
         until("ringing", || b.call_status(VS::Ringing)).await;
         b.node.voice.accept(crate::voice::AcceptMode::Hold).await.unwrap();
-        let share = a.node.screen.start_share(&ib.id).await.unwrap();
+        let share = a.node.screen.start_share(&ib.id, ShareMode::Sharp).await.unwrap();
         until("offer", || b.node.screen.list().iter().any(|s| s.id == share.id)).await;
         b.node.screen.watch(&share.id).unwrap();
 
@@ -1021,7 +1033,7 @@ mod tests {
         until("group synced", || b.node.groups.list().unwrap().len() == 1 && c.node.groups.list().unwrap().len() == 1).await;
 
         // A presents to the group; B and C both watch the same encoded stream.
-        let share = a.node.screen.start_group_share(&g.id).await.unwrap();
+        let share = a.node.screen.start_group_share(&g.id, ShareMode::Sharp).await.unwrap();
         assert_eq!(share.group_id.as_deref(), Some(g.id.as_str()));
         for n in [&b, &c] {
             until("offered", || n.last_share().is_some_and(|s| s.id == share.id && s.status == Status::Offered && s.group_id.is_some())).await;
@@ -1034,7 +1046,7 @@ mod tests {
         assert!(fb + fc > encoded, "one encoder feeds both viewers (encoded {encoded}, B got {fb}, C got {fc})");
 
         // B takes over: A's share stops for everyone, B's is offered to A and C.
-        let share_b = b.node.screen.start_group_share(&g.id).await.unwrap();
+        let share_b = b.node.screen.start_group_share(&g.id, ShareMode::Sharp).await.unwrap();
         until("A stopped", || {
             a.shares.lock().unwrap().iter().any(|s| s.id == share.id && s.status == Status::Ended && s.reason.as_deref() == Some("Someone else started presenting."))
         })

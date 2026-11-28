@@ -6,11 +6,32 @@ use anyhow::{anyhow, Result};
 use openh264::decoder::Decoder;
 use openh264::encoder::{BitRate, Encoder, EncoderConfig, FrameRate, FrameType, RateControlMode, UsageType};
 use openh264::formats::{YUVSlices, YUVSource};
-use openh264::OpenH264API;
+use openh264::{OpenH264API, Timestamp};
+use serde::{Deserialize, Serialize};
 
 /// Frames wider than this are halved before encoding (4K → 1080p-ish).
 const MAX_WIDTH: usize = 2560;
-pub const FPS: f32 = 30.0;
+
+/// How a share trades detail against motion. Both use the same bitrate, so
+/// "smooth" costs the network no more: it spreads the bits over more frames.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ShareMode {
+    /// 30 fps: text and documents stay crisp.
+    #[default]
+    Sharp,
+    /// Up to 60 fps: scrolling and video look fluid, fine detail is a little softer.
+    Smooth,
+}
+
+impl ShareMode {
+    pub fn fps(self) -> f32 {
+        match self {
+            ShareMode::Sharp => 30.0,
+            ShareMode::Smooth => 60.0,
+        }
+    }
+}
 
 pub struct I420 {
     pub width: usize,
@@ -20,17 +41,14 @@ pub struct I420 {
     pub v: Vec<u8>,
 }
 
-#[inline]
-fn rgb_at(f: &RawFrame, x: usize, y: usize) -> (i32, i32, i32) {
-    let i = y * f.stride + x * 4;
-    let p = &f.data[i..i + 4];
-    let (r, g, b) = match f.format {
-        PixFmt::Bgrx => (p[2], p[1], p[0]),
-        PixFmt::Rgbx => (p[0], p[1], p[2]),
-        PixFmt::Xbgr => (p[3], p[2], p[1]),
-        PixFmt::Xrgb => (p[1], p[2], p[3]),
-    };
-    (r as i32, g as i32, b as i32)
+/// Byte offsets of red, green and blue inside a 4-byte pixel.
+fn channel_offsets(f: PixFmt) -> (usize, usize, usize) {
+    match f {
+        PixFmt::Bgrx => (2, 1, 0),
+        PixFmt::Rgbx => (0, 1, 2),
+        PixFmt::Xbgr => (3, 2, 1),
+        PixFmt::Xrgb => (1, 2, 3),
+    }
 }
 
 #[inline]
@@ -38,9 +56,24 @@ fn luma(r: i32, g: i32, b: i32) -> u8 {
     (((66 * r + 129 * g + 25 * b + 128) >> 8) + 16) as u8
 }
 
+/// Threads for colour conversion: a few, so the encoder and the rest of the PC
+/// (a call's audio, the UI) keep a core of their own.
+fn convert_pool() -> &'static rayon::ThreadPool {
+    static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
+        rayon::ThreadPoolBuilder::new()
+            .num_threads((cores - 1).clamp(1, 4))
+            .thread_name(|i| format!("screen-convert-{i}"))
+            .build()
+            .expect("thread pool")
+    })
+}
+
 /// Convert to I420, halving the size first when the frame is very wide.
-/// Output dimensions are even (H.264 4:2:0 requirement).
+/// Output dimensions are even (H.264 4:2:0 requirement). Bands of rows run in parallel.
 pub fn to_i420(f: &RawFrame) -> I420 {
+    use rayon::prelude::*;
     let scale = if f.width > MAX_WIDTH { 2 } else { 1 };
     let w = (f.width / scale) & !1;
     let h = (f.height / scale) & !1;
@@ -48,45 +81,63 @@ pub fn to_i420(f: &RawFrame) -> I420 {
     let mut y = vec![0u8; w * h];
     let mut u = vec![0u8; cw * ch];
     let mut v = vec![0u8; cw * ch];
-    // Average `scale`×`scale` source pixels into one output pixel.
+    if cw == 0 || ch == 0 {
+        return I420 { width: w, height: h, y, u, v };
+    }
+    let (ro, go, bo) = channel_offsets(f.format);
+    let (data, stride) = (&f.data[..], f.stride);
+    // One output pixel: a source pixel, or the average of a 2×2 block when halving.
     let px = |ox: usize, oy: usize| -> (i32, i32, i32) {
         if scale == 1 {
-            return rgb_at(f, ox, oy);
+            let i = oy * stride + ox * 4;
+            return (data[i + ro] as i32, data[i + go] as i32, data[i + bo] as i32);
         }
-        let (sx, sy) = (ox * 2, oy * 2);
-        let a = rgb_at(f, sx, sy);
-        let b = rgb_at(f, sx + 1, sy);
-        let c = rgb_at(f, sx, sy + 1);
-        let d = rgb_at(f, sx + 1, sy + 1);
-        ((a.0 + b.0 + c.0 + d.0) / 4, (a.1 + b.1 + c.1 + d.1) / 4, (a.2 + b.2 + c.2 + d.2) / 4)
+        let (i, j) = (oy * 2 * stride + ox * 8, (oy * 2 + 1) * stride + ox * 8);
+        let sum = |o: usize| data[i + o] as i32 + data[i + 4 + o] as i32 + data[j + o] as i32 + data[j + 4 + o] as i32;
+        (sum(ro) / 4, sum(go) / 4, sum(bo) / 4)
     };
-    for by in 0..ch {
+    // Each chroma row covers two luma rows.
+    let row = |by: usize, yr: &mut [u8], ur: &mut [u8], vr: &mut [u8]| {
+        let (y0, y1) = yr.split_at_mut(w);
         for bx in 0..cw {
             let (mut rs, mut gs, mut bs) = (0, 0, 0);
-            for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
-                let (ox, oy) = (bx * 2 + dx, by * 2 + dy);
-                let (r, g, b) = px(ox, oy);
-                y[oy * w + ox] = luma(r, g, b);
-                rs += r;
-                gs += g;
-                bs += b;
+            for dy in 0..2 {
+                let out = if dy == 0 { &mut *y0 } else { &mut *y1 };
+                for dx in 0..2 {
+                    let ox = bx * 2 + dx;
+                    let (r, g, b) = px(ox, by * 2 + dy);
+                    out[ox] = luma(r, g, b);
+                    rs += r;
+                    gs += g;
+                    bs += b;
+                }
             }
             let (r, g, b) = (rs / 4, gs / 4, bs / 4);
-            u[by * cw + bx] = (((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128) as u8;
-            v[by * cw + bx] = (((112 * r - 94 * g - 18 * b + 128) >> 8) + 128) as u8;
+            ur[bx] = (((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128) as u8;
+            vr[bx] = (((112 * r - 94 * g - 18 * b + 128) >> 8) + 128) as u8;
         }
-    }
+    };
+    convert_pool().install(|| {
+        y.par_chunks_mut(2 * w)
+            .zip(u.par_chunks_mut(cw))
+            .zip(v.par_chunks_mut(cw))
+            .enumerate()
+            .with_min_len(16)
+            .for_each(|(by, ((yr, ur), vr))| row(by, yr, ur, vr));
+    });
     I420 { width: w, height: h, y, u, v }
 }
 
-/// Bits per second for a given picture size, tuned for screen content.
+/// Bits per second for a given picture size, tuned for screen content; the same at
+/// any frame rate (about 5 Mbit/s at 1080p).
 fn bitrate_for(w: usize, h: usize) -> u32 {
-    ((w * h) as f64 * FPS as f64 * 0.08).clamp(1_500_000.0, 8_000_000.0) as u32
+    ((w * h) as f64 * 2.4).clamp(1_500_000.0, 8_000_000.0) as u32
 }
 
 pub struct VideoEncoder {
     enc: Encoder,
     dims: (usize, usize),
+    mode: ShareMode,
 }
 
 pub struct Encoded {
@@ -97,33 +148,37 @@ pub struct Encoded {
 }
 
 impl VideoEncoder {
-    fn new(w: usize, h: usize) -> Result<Self> {
+    fn new(w: usize, h: usize, mode: ShareMode) -> Result<Self> {
         let cfg = EncoderConfig::new()
             .bitrate(BitRate::from_bps(bitrate_for(w, h)))
-            .max_frame_rate(FrameRate::from_hz(FPS))
+            .max_frame_rate(FrameRate::from_hz(mode.fps()))
             .usage_type(UsageType::ScreenContentRealTime)
             .rate_control_mode(RateControlMode::Bitrate)
+            // Over budget (a whole screen in motion), frames are dropped rather than
+            // going over the bitrate: keeping them all doubles it.
             .skip_frames(true);
         let enc = Encoder::with_api_config(OpenH264API::from_source(), cfg).map_err(|e| anyhow!("H.264 encoder: {e}"))?;
-        Ok(Self { enc, dims: (w, h) })
+        Ok(Self { enc, dims: (w, h), mode })
     }
 
-    /// Encode one frame. `None` when the encoder chose to skip it.
-    pub fn encode(this: &mut Option<Self>, frame: &RawFrame, force_key: bool) -> Result<Option<Encoded>> {
+    /// Encode one frame taken `ms` milliseconds into the share (real times let the rate
+    /// control keep to the bitrate when the frame rate varies). `None` when the encoder
+    /// chose to skip it. A new size or mode starts a new encoder, so a keyframe.
+    pub fn encode(this: &mut Option<Self>, frame: &RawFrame, force_key: bool, mode: ShareMode, ms: u64) -> Result<Option<Encoded>> {
         let pic = to_i420(frame);
         if pic.width < 16 || pic.height < 16 {
             return Ok(None);
         }
         let dims = (pic.width, pic.height);
-        if this.as_ref().is_none_or(|e| e.dims != dims) {
-            *this = Some(Self::new(dims.0, dims.1)?);
+        if this.as_ref().is_none_or(|e| e.dims != dims || e.mode != mode) {
+            *this = Some(Self::new(dims.0, dims.1, mode)?);
         }
         let me = this.as_mut().expect("just set");
         if force_key {
             me.enc.force_intra_frame();
         }
         let yuv = YUVSlices::new((&pic.y, &pic.u, &pic.v), dims, (dims.0, dims.0 / 2, dims.0 / 2));
-        let bs = me.enc.encode(&yuv).map_err(|e| anyhow!("H.264 encode: {e}"))?;
+        let bs = me.enc.encode_at(&yuv, Timestamp::from_millis(ms)).map_err(|e| anyhow!("H.264 encode: {e}"))?;
         let ft = bs.frame_type();
         if matches!(ft, FrameType::Skip | FrameType::Invalid) {
             return Ok(None);
@@ -210,7 +265,7 @@ mod tests {
         let mut dec = VideoDecoder::new().unwrap();
         let mut got = None;
         for i in 0..5 {
-            if let Some(e) = VideoEncoder::encode(&mut enc, &frame, i == 0).unwrap() {
+            if let Some(e) = VideoEncoder::encode(&mut enc, &frame, i == 0, ShareMode::Sharp, i as u64 * 33).unwrap() {
                 if i == 0 {
                     assert!(e.keyframe);
                 }
@@ -255,16 +310,40 @@ mod bench {
         let conv: Vec<_> = frames.iter().map(to_i420).collect();
         let conv_ms = t0.elapsed().as_secs_f64() * 1000.0 / frames.len() as f64;
         drop(conv);
-        let mut enc = None;
-        let mut bytes = 0;
-        let t1 = std::time::Instant::now();
-        for (i, f) in frames.iter().enumerate() {
-            if let Some(e) = VideoEncoder::encode(&mut enc, f, i == 0).unwrap() {
-                bytes += e.data.len();
+        println!("1080p: convert {conv_ms:.1} ms per frame");
+        // A page of text-like lines, scrolling 6 px a frame (a typical "moving" screen).
+        let page: Vec<u8> = (0..h * 3)
+            .flat_map(|y| {
+                (0..w).flat_map(move |x| {
+                    let ink = y % 22 < 12 && (x / 9 + y / 22) % 7 != 0 && x % 9 < 6 && x > 100 && x < 1500;
+                    if ink { [30u8, 30, 30, 255] } else { [250, 250, 250, 255] }
+                })
+            })
+            .collect();
+        let scroll: Vec<RawFrame> = (0..120)
+            .map(|t| {
+                let off = (t * 6 % (h * 2)) * w * 4;
+                RawFrame { width: w, height: h, stride: w * 4, format: PixFmt::Bgrx, data: page[off..off + w * h * 4].to_vec() }
+            })
+            .collect();
+        // Four seconds in each mode, with the timestamps of real time.
+        let runs = [("full motion", &frames), ("scrolling", &scroll)]
+            .into_iter()
+            .flat_map(|(name, f)| [(name, f, ShareMode::Sharp), (name, f, ShareMode::Smooth)]);
+        for (name, frames, mode) in runs {
+            let n = (mode.fps() * 4.0) as usize;
+            let (mut enc, mut bytes, mut sent) = (None, 0, 0);
+            let t1 = std::time::Instant::now();
+            for i in 0..n {
+                let ms = (i as f64 * 1000.0 / mode.fps() as f64) as u64;
+                if let Some(e) = VideoEncoder::encode(&mut enc, &frames[i % frames.len()], i == 0, mode, ms).unwrap() {
+                    bytes += e.data.len();
+                    sent += 1;
+                }
             }
+            let ms = t1.elapsed().as_secs_f64() * 1000.0 / n as f64;
+            println!("  {name}, {mode:?}: convert+encode {ms:.1} ms per frame (max {:.0} fps), {sent}/{n} frames sent, {:.2} Mbit/s",
+                1000.0 / ms, bytes as f64 * 8.0 / 4.0 / 1e6);
         }
-        let total_ms = t1.elapsed().as_secs_f64() * 1000.0 / frames.len() as f64;
-        println!("1080p: convert {conv_ms:.1} ms, convert+encode {total_ms:.1} ms per frame, {:.2} Mbit/s at 30 fps",
-            bytes as f64 * 8.0 / frames.len() as f64 * 30.0 / 1e6);
     }
 }

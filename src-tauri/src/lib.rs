@@ -361,13 +361,26 @@ fn viewer_label(share_id: &str) -> String {
 }
 
 #[tauri::command]
-async fn start_share(state: State<'_, AppState>, peer_id: String) -> CmdResult<screen::ShareView> {
-    state.node.screen.start_share(&peer_id).await.map_err(err)
+async fn start_share(state: State<'_, AppState>, peer_id: String, mode: Option<video::ShareMode>) -> CmdResult<screen::ShareView> {
+    state.node.screen.start_share(&peer_id, mode.unwrap_or_default()).await.map_err(err)
 }
 
 #[tauri::command]
-async fn start_group_share(state: State<'_, AppState>, group_id: String) -> CmdResult<screen::ShareView> {
-    state.node.screen.start_group_share(&group_id).await.map_err(err)
+async fn start_group_share(state: State<'_, AppState>, group_id: String, mode: Option<video::ShareMode>) -> CmdResult<screen::ShareView> {
+    state.node.screen.start_group_share(&group_id, mode.unwrap_or_default()).await.map_err(err)
+}
+
+/// Switch the current share between sharp (30 fps) and smooth (60 fps).
+#[tauri::command]
+async fn set_share_mode(state: State<'_, AppState>, mode: video::ShareMode) -> CmdResult<()> {
+    state.node.screen.set_mode(mode);
+    Ok(())
+}
+
+/// Bytes of video received so far for a share being watched (the viewer shows Mbit/s).
+#[tauri::command]
+async fn screen_received(state: State<'_, AppState>, id: String) -> CmdResult<u64> {
+    Ok(state.node.screen.received(&id))
 }
 
 #[tauri::command]
@@ -483,6 +496,8 @@ pub fn run() {
             get_call_log,
             list_audio_devices,
             start_share,
+            set_share_mode,
+            screen_received,
             stop_share,
             get_shares,
             watch_share,
