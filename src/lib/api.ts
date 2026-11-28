@@ -268,14 +268,25 @@ export interface StreamStats {
   bytes: number;
   busy_us: number;
   busy_n: number;
+  /** Keyframes made (sharer) or received (viewer). */
+  keys: number;
+  /** Viewer: times it dropped frames to start over at a keyframe. */
+  restarts: number;
+  /** Sharer: time spent waiting for viewers (network or decoding), µs. */
+  wait_us: number;
+  /** Viewer: packets lost on the connection so far, and its round-trip time. */
+  lost_packets: number;
+  rtt_ms: number;
 }
 export const shareStats = () => invoke<StreamStats | null>("share_stats");
 export const watchStats = (id: string) => invoke<StreamStats | null>("watch_stats", { id });
 export const setShareBitrate = (kbps: number) => invoke<void>("set_share_bitrate", { kbps });
 /** The viewer window decodes the H.264 itself (WebCodecs) instead of getting pictures. */
 export const setWatchPackets = (id: string, on: boolean) => invoke<void>("set_watch_packets", { id, on });
-/** Encoded frames since the last call: `[seq u32 LE][flags u8][len u32 LE][data]` each. */
-export const screenPackets = (id: string) => invoke<ArrayBuffer>("screen_packets", { id });
+/** Encoded frames since the last call: `[seq u32 LE][flags u8][len u32 LE][data]` each.
+ * `backlog`: frames given to this window that it hasn't shown yet (the sharer waits for
+ * slow viewers by it). */
+export const screenPackets = (id: string, backlog: number) => invoke<ArrayBuffer>("screen_packets", { id, backlog });
 
 /** Per-second rates from two readings taken `secs` apart. */
 export function statRates(a: StreamStats, b: StreamStats, secs: number) {
@@ -286,6 +297,11 @@ export function statRates(a: StreamStats, b: StreamStats, secs: number) {
     dropped: Math.round((b.dropped - a.dropped) / secs),
     mbps: ((b.bytes - a.bytes) * 8) / 1e6 / secs,
     busyMs: n > 0 ? (b.busy_us - a.busy_us) / n / 1000 : 0,
+    keys: Math.round((b.keys - a.keys) / secs),
+    restarts: b.restarts - a.restarts,
+    waitMs: Math.round((b.wait_us - a.wait_us) / 1000 / secs),
+    lost: Math.round((b.lost_packets - a.lost_packets) / secs),
+    rttMs: b.rtt_ms,
   };
 }
 export const fmtMbps = (m: number) => (m < 10 ? m.toFixed(1) : String(Math.round(m)));

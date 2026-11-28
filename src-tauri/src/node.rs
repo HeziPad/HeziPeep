@@ -545,6 +545,83 @@ mod tests {
         assert!(a.node.voice.current().is_none() && b.node.voice.current().is_none());
     }
 
+    /// A viewer whose window doesn't keep up holds the sharer back (fewer frames encoded)
+    /// instead of falling behind, and the pace recovers when it catches up.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn slow_viewer_sets_the_pace() {
+        use crate::screen::Status;
+        let (ia, ib) = (ident(68), ident(69));
+        let a = start(cfg(45454, 45460), &ia, "A").await;
+        let b = start(cfg(45454, 45460), &ib, "B").await;
+        until("discovery", || a.node.disc.is_online(&ib.id) && b.node.disc.is_online(&ia.id)).await;
+        let share = a.node.screen.start_share(&ib.id, ShareMode::Sharp, BITRATE_AUTO).await.unwrap();
+        until("offer", || b.last_share().is_some_and(|s| s.id == share.id && s.status == Status::Offered)).await;
+        b.node.screen.watch(&share.id).unwrap();
+        b.node.screen.set_packets(&share.id, true);
+        let encoded = || a.node.screen.share_stats().unwrap().frames_out;
+        let rate = |secs: u64| async move {
+            let n0 = encoded();
+            sleep(Duration::from_secs(secs)).await;
+            (encoded() - n0) as f64 / secs as f64
+        };
+
+        // Keeping up: the window takes everything and shows it at once (fake source ≈20 fps).
+        let poll = {
+            let (screen, id) = (b.node.screen.clone(), share.id.clone());
+            tokio::spawn(async move {
+                loop {
+                    screen.packets(&id, 0);
+                    sleep(Duration::from_millis(10)).await;
+                }
+            })
+        };
+        sleep(Duration::from_secs(1)).await;
+        let fast = rate(2).await;
+        poll.abort();
+        // The window stops taking frames: the sharer slows to a crawl (it waits up to
+        // 250 ms per frame for the viewer).
+        sleep(Duration::from_millis(500)).await;
+        let slow = rate(2).await;
+        assert!(fast >= 12.0, "keeping up: {fast} fps");
+        assert!(slow <= 5.0, "held back: {slow} fps (was {fast})");
+        let waited = a.node.screen.share_stats().unwrap().wait_us;
+        assert!(waited > 1_000_000, "waiting counted ({waited} µs)");
+
+        // It catches up: full speed again, without starting over at a keyframe.
+        let restarts = b.node.screen.watch_stats(&share.id).unwrap().restarts;
+        let poll = {
+            let (screen, id) = (b.node.screen.clone(), share.id.clone());
+            tokio::spawn(async move {
+                loop {
+                    screen.packets(&id, 0);
+                    sleep(Duration::from_millis(10)).await;
+                }
+            })
+        };
+        sleep(Duration::from_millis(500)).await;
+        let again = rate(2).await;
+        poll.abort();
+        assert!(again >= 12.0, "recovered: {again} fps");
+        assert_eq!(b.node.screen.watch_stats(&share.id).unwrap().restarts, restarts, "no restarts");
+        b.node.screen.unwatch(&share.id);
+
+        // A viewer from before acknowledgements (0.3.3) reads frames and never acks: it
+        // must not hold the sharer back.
+        let (mut send, mut recv) = b.node.transport.open_stream(&ia.id, crate::transport::KIND_SCREEN).await.unwrap();
+        let h = format!(r#"{{"id":"{}"}}"#, share.id);
+        send.write_all(&(h.len() as u32).to_be_bytes()).await.unwrap();
+        send.write_all(h.as_bytes()).await.unwrap();
+        let reader = tokio::spawn(async move {
+            let mut buf = vec![0u8; 1 << 16];
+            while let Ok(Some(_)) = recv.read(&mut buf).await {}
+        });
+        sleep(Duration::from_millis(500)).await;
+        let old = rate(2).await;
+        assert!(old >= 12.0, "old viewer doesn't pace: {old} fps");
+        reader.abort();
+        a.node.screen.stop_share();
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn screen_share_end_to_end() {
         use crate::screen::Status;
@@ -595,7 +672,7 @@ mod tests {
         let buf = Mutex::new(Vec::new());
         until("packets", || {
             let mut got = buf.lock().unwrap();
-            got.extend(b.node.screen.packets(&share.id));
+            got.extend(b.node.screen.packets(&share.id, 0));
             // At least two whole packets.
             got.len() > 9 && got.len() > 9 + u32::from_le_bytes(got[5..9].try_into().unwrap()) as usize + 9
         })

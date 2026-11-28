@@ -50,8 +50,8 @@
 
 {#snippet stats()}
   {#if rates && share.viewers}
-    <span class="stats" title="Captured: frames the screen capture delivered. Sent: frames encoded and sent. Dropped: frames left out to stay within the bitrate limit. ms: time to convert and encode one frame.">
-      captured {rates.fpsIn} fps · sent {rates.fpsOut} fps · {fmtMbps(rates.mbps)} Mbit/s · {rates.busyMs.toFixed(0)} ms/frame{#if rates.dropped} · {rates.dropped} dropped/s (bitrate limit){/if}
+    <span class="stats" title="Captured: frames the screen capture delivered. Sent: frames encoded and sent. Dropped: frames left out to stay within the bitrate limit. ms: time to convert and encode one frame. Waiting for viewers: time per second the sharer held back for a viewer's network or decoder (a slow viewer lowers the frame rate instead of freezing).">
+      captured {rates.fpsIn} fps · sent {rates.fpsOut} fps · {fmtMbps(rates.mbps)} Mbit/s · {rates.busyMs.toFixed(0)} ms/frame{#if rates.waitMs >= 50} · waiting for viewers {rates.waitMs} ms/s{/if}{#if rates.keys} · {rates.keys} key/s{/if}{#if rates.dropped} · {rates.dropped} dropped/s (bitrate limit){/if}
     </span>
   {/if}
 {/snippet}

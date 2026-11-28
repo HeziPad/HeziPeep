@@ -31,6 +31,37 @@ pub struct RawFrame {
     pub data: Vec<u8>,
 }
 
+impl RawFrame {
+    /// Copy a frame out of the capture's buffer (`src`: rows `stride` bytes apart; the last
+    /// one may be shorter). Very wide frames (4K) are halved here, averaging 2×2 blocks:
+    /// copying all 33 MB of a 4K frame and halving it later capped 4K capture at ~35 fps.
+    pub fn from_mapped(src: &[u8], width: usize, height: usize, stride: usize, format: PixFmt) -> Option<RawFrame> {
+        use rayon::prelude::*;
+        if width == 0 || height == 0 || stride < width * 4 || src.len() < stride * (height - 1) + width * 4 {
+            return None;
+        }
+        if width <= crate::video::MAX_WIDTH {
+            let need = stride * (height - 1) + width * 4;
+            return Some(RawFrame { width, height, stride, format, data: src[..need].to_vec() });
+        }
+        // Averaging each byte works for any channel order.
+        let (w, h) = (width / 2, height / 2);
+        let mut data = vec![0u8; w * h * 4];
+        crate::video::convert_pool().install(|| {
+            data.par_chunks_mut(w * 4).enumerate().with_min_len(8).for_each(|(y, row)| {
+                let (a, b) = (&src[2 * y * stride..], &src[(2 * y + 1) * stride..]);
+                for x in 0..w {
+                    for c in 0..4 {
+                        let i = x * 8 + c;
+                        row[x * 4 + c] = ((a[i] as u16 + a[i + 4] as u16 + b[i] as u16 + b[i + 4] as u16 + 2) / 4) as u8;
+                    }
+                }
+            });
+        });
+        Some(RawFrame { width: w, height: h, stride: w * 4, format, data })
+    }
+}
+
 /// A running capture. Dropping it stops capturing.
 pub struct Capture {
     /// The latest frame (older ones are dropped automatically).
@@ -216,11 +247,8 @@ mod linux {
                 let (width, height) = (ud.format.size().width as usize, ud.format.size().height as usize);
                 let stride = if stride > 0 { stride as usize } else { width * 4 };
                 let Some(bytes) = d.data() else { return };
-                let need = stride * height;
-                if width == 0 || height == 0 || offset + need > bytes.len() {
-                    return;
-                }
-                let frame = RawFrame { width, height, stride, format, data: bytes[offset..offset + need].to_vec() };
+                let Some(src) = bytes.get(offset..) else { return };
+                let Some(frame) = RawFrame::from_mapped(src, width, height, stride, format) else { return };
                 let _ = ud.tx.send(Some(Arc::new(frame)));
             })
             .register()?;
@@ -323,17 +351,10 @@ mod windows_impl {
             }
             let mut buf = frame.buffer()?;
             let (width, height, stride) = (buf.width() as usize, buf.height() as usize, buf.row_pitch() as usize);
-            if width == 0 || height == 0 || stride < width * 4 {
-                return Ok(());
-            }
-            // The last row may be shorter than the pitch.
-            let need = stride * (height - 1) + width * 4;
             let raw = buf.as_raw_buffer();
-            if raw.len() < need {
-                return Ok(());
+            if let Some(frame) = RawFrame::from_mapped(raw, width, height, stride, PixFmt::Bgrx) {
+                let _ = self.0.tx.send(Some(Arc::new(frame)));
             }
-            let frame = RawFrame { width, height, stride, format: PixFmt::Bgrx, data: raw[..need].to_vec() };
-            let _ = self.0.tx.send(Some(Arc::new(frame)));
             Ok(())
         }
 
@@ -472,5 +493,34 @@ mod real_tests {
         println!("frames: {n} in 3 s ({info}); encode {:.1} ms/frame; {:.2} Mbit/s",
             enc_ms / n.max(1) as f64, encoded as f64 * 8.0 / 3.0 / 1e6);
         assert!(n > 0, "got frames");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn halves_4k_while_copying() {
+        let (w, h, stride) = (3840, 2160, 3840 * 4 + 64);
+        let mut src = vec![0u8; stride * h];
+        for y in 0..h {
+            for x in 0..w {
+                // A 2×2 checker of two shades averages to the middle one.
+                let v = if (x + y) % 2 == 0 { 100 } else { 50 };
+                src[y * stride + x * 4..y * stride + x * 4 + 4].copy_from_slice(&[v, 200, 10, 255]);
+            }
+        }
+        let t = std::time::Instant::now();
+        let f = RawFrame::from_mapped(&src, w, h, stride, PixFmt::Bgrx).unwrap();
+        println!("4K halved in {:.1} ms", t.elapsed().as_secs_f64() * 1000.0);
+        assert_eq!((f.width, f.height, f.stride, f.data.len()), (1920, 1080, 1920 * 4, 1920 * 1080 * 4));
+        assert!(f.data.chunks(4).all(|p| p == [75, 200, 10, 255]), "averaged");
+
+        // Narrower frames are copied as they are; a short last row is fine.
+        let small = vec![7u8; 1920 * 4 * 1079 + 1920 * 4];
+        let f = RawFrame::from_mapped(&small, 1920, 1080, 1920 * 4, PixFmt::Rgbx).unwrap();
+        assert_eq!((f.width, f.height, f.data.len()), (1920, 1080, small.len()));
+        assert!(RawFrame::from_mapped(&small[..100], 1920, 1080, 1920 * 4, PixFmt::Rgbx).is_none(), "too short");
     }
 }

@@ -31,6 +31,16 @@ use tokio::sync::watch;
 const MAX_FRAME_BYTES: usize = 16 << 20;
 const MAX_HEADER: usize = 1024;
 const KEYFRAME_REQUEST: u8 = 1;
+/// Viewer → sharer: one more frame finished (decoded, or skipped). Sharers before 0.3.4
+/// ignore it.
+const FRAME_DONE: u8 = 2;
+/// A viewer that acknowledges frames holds the encoder back while more than this many
+/// frames it was sent are not decoded yet: a slow decoder lowers the frame rate instead
+/// of falling behind and freezing.
+const MAX_UNDECODED: u64 = 3;
+/// In a group, a viewer that stays behind this long stops holding everyone back (and
+/// skips to keyframes instead) until it has kept up this long again.
+const SLOW_VIEWER: Duration = Duration::from_secs(2);
 const FLAG_KEY: u8 = 1;
 /// How often a viewer checks that a share it was offered still exists (and a group
 /// sharer offers its share to members who came online).
@@ -48,7 +58,7 @@ const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 /// The encoder waits at most this long for slow viewers before encoding the next frame.
 const MAX_WAIT_FOR_VIEWERS: Duration = Duration::from_millis(250);
 /// Keyframes asked for by viewers are made at most this often (they are large).
-const MIN_KEY_GAP: Duration = Duration::from_secs(1);
+const MIN_KEY_GAP: Duration = Duration::from_millis(500);
 /// Two members who start presenting within this time: the larger share id stays.
 const TAKEOVER_GRACE: Duration = Duration::from_secs(2);
 
@@ -96,6 +106,12 @@ struct Stats {
     /// Time spent converting + encoding (sharer) or decoding (viewer), and how many times.
     busy_us: AtomicU64,
     busy_n: AtomicU64,
+    /// Keyframes made (sharer) or received (viewer).
+    keys: AtomicU64,
+    /// Viewer: times it dropped frames to start over at a keyframe.
+    restarts: AtomicU64,
+    /// Sharer: time the encoder waited for viewers (network or decoding).
+    wait_us: AtomicU64,
 }
 
 impl Stats {
@@ -113,6 +129,11 @@ impl Stats {
             bytes: l(&self.bytes),
             busy_us: l(&self.busy_us),
             busy_n: l(&self.busy_n),
+            keys: l(&self.keys),
+            restarts: l(&self.restarts),
+            wait_us: l(&self.wait_us),
+            lost_packets: 0,
+            rtt_ms: 0.0,
         }
     }
 }
@@ -126,6 +147,12 @@ pub struct StatsView {
     pub bytes: u64,
     pub busy_us: u64,
     pub busy_n: u64,
+    pub keys: u64,
+    pub restarts: u64,
+    pub wait_us: u64,
+    /// Viewer: packets the connection lost so far, and its round-trip time.
+    pub lost_packets: u64,
+    pub rtt_ms: f64,
 }
 
 pub type OnShare = Arc<dyn Fn(&ShareView) + Send + Sync>;
@@ -133,6 +160,9 @@ pub type OnShare = Arc<dyn Fn(&ShareView) + Send + Sync>;
 #[derive(Serialize, Deserialize)]
 struct Header {
     id: String,
+    /// The viewer sends `FRAME_DONE` for every frame (0.3.4 on).
+    #[serde(default)]
+    acks: bool,
 }
 
 /// One encoded frame, shared by every viewer.
@@ -149,8 +179,10 @@ struct Shared {
     want_key: AtomicBool,
     /// Viewers in the middle of sending a frame.
     in_flight: AtomicUsize,
-    /// Signalled whenever a viewer finished sending a frame.
+    /// Signalled whenever a viewer finished sending a frame or decoding one.
     sent: tokio::sync::Notify,
+    /// Viewers that acknowledge decoded frames.
+    paced: Mutex<Vec<Arc<Pace>>>,
     viewers: AtomicUsize,
     /// Frames encoded so far.
     frames: AtomicU64,
@@ -201,8 +233,35 @@ struct Packets {
     /// The window started over: wait for a keyframe before queueing again.
     restart: AtomicBool,
     queue: Mutex<PacketQueue>,
-    /// Asks the sharer for a keyframe (set while receiving).
-    key_req: Mutex<Option<tokio::sync::mpsc::Sender<()>>>,
+    /// Messages to the sharer (set while receiving).
+    up: Mutex<Option<Arc<Upstream>>>,
+    /// Frames handed to the window, and how many of those were acknowledged to the sharer
+    /// (both since receiving started).
+    handed: AtomicU64,
+    acked: AtomicU64,
+}
+
+/// Messages from a viewer to the sharer, written by one task: a keyframe request and
+/// acknowledgements of finished frames.
+#[derive(Default)]
+struct Upstream {
+    key: AtomicBool,
+    done: AtomicU64,
+    wake: tokio::sync::Notify,
+}
+
+impl Upstream {
+    fn request_key(&self) {
+        self.key.store(true, Ordering::SeqCst);
+        self.wake.notify_one();
+    }
+
+    fn done(&self, n: u64) {
+        if n > 0 {
+            self.done.fetch_add(n, Ordering::SeqCst);
+            self.wake.notify_one();
+        }
+    }
 }
 
 #[derive(Default)]
@@ -215,10 +274,19 @@ struct PacketQueue {
 }
 
 impl Packets {
+    fn upstream(&self) -> Option<Arc<Upstream>> {
+        self.up.lock().unwrap().clone()
+    }
+
     fn request_key(&self) {
-        let tx = self.key_req.lock().unwrap().clone();
-        if let Some(tx) = tx {
-            let _ = tx.try_send(());
+        if let Some(up) = self.upstream() {
+            up.request_key();
+        }
+    }
+
+    fn done(&self, n: u64) {
+        if let Some(up) = self.upstream() {
+            up.done(n);
         }
     }
 }
@@ -266,20 +334,68 @@ impl Drop for InFlight<'_> {
     }
 }
 
-/// Wait until no viewer is still sending the previous frame, at most `MAX_WAIT_FOR_VIEWERS`.
+/// How far a viewer that acknowledges frames is behind.
+#[derive(Default)]
+struct Pace {
+    sent: AtomicU64,
+    done: AtomicU64,
+    state: Mutex<PaceState>,
+}
+
+struct PaceState {
+    /// Whether this viewer currently holds the encoder back.
+    pacing: bool,
+    /// Start of the current run of being behind (while pacing) or keeping up (while not).
+    since: Option<Instant>,
+}
+
+impl Default for PaceState {
+    fn default() -> Self {
+        Self { pacing: true, since: None }
+    }
+}
+
+impl Pace {
+    /// Whether the encoder should wait for this viewer. With other viewers watching, one
+    /// that stays behind for `SLOW_VIEWER` stops counting until it keeps up again.
+    fn holds_back(&self, others: bool) -> bool {
+        let behind = self.sent.load(Ordering::SeqCst).saturating_sub(self.done.load(Ordering::SeqCst)) > MAX_UNDECODED;
+        let mut s = self.state.lock().unwrap();
+        if !others {
+            *s = PaceState::default();
+            return behind;
+        }
+        // A change of streak: behind while pacing, or keeping up while not.
+        let streak = if s.pacing { behind } else { !behind };
+        if !streak {
+            s.since = None;
+        } else if s.since.get_or_insert_with(Instant::now).elapsed() >= SLOW_VIEWER {
+            s.pacing = !s.pacing;
+            s.since = None;
+        }
+        s.pacing && behind
+    }
+}
+
+/// Wait until no viewer is still sending the previous frame or has too many frames left to
+/// decode, at most `MAX_WAIT_FOR_VIEWERS`.
 async fn wait_for_viewers(shared: &Shared) {
+    let t = Instant::now();
     let deadline = tokio::time::Instant::now() + MAX_WAIT_FOR_VIEWERS;
     loop {
         let sent = shared.sent.notified();
         tokio::pin!(sent);
         sent.as_mut().enable(); // registered before checking, so no wake-up is missed
-        if shared.in_flight.load(Ordering::SeqCst) == 0 {
-            return;
-        }
-        if tokio::time::timeout_at(deadline, sent).await.is_err() {
-            return;
+        let busy = shared.in_flight.load(Ordering::SeqCst) > 0 || {
+            let paced = shared.paced.lock().unwrap();
+            let others = shared.viewers.load(Ordering::SeqCst) > 1;
+            paced.iter().any(|p| p.holds_back(others))
+        };
+        if !busy || tokio::time::timeout_at(deadline, sent).await.is_err() {
+            break;
         }
     }
+    shared.stats.wait_us.fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
 }
 
 /// Windows' timer ticks every 15.6 ms by default, so short sleeps (pacing 60 fps) overshoot
@@ -364,6 +480,9 @@ async fn encode_loop(shared: Arc<Shared>, mut frames: watch::Receiver<Option<Arc
         shared.frames.fetch_add(1, Ordering::Relaxed);
         shared.stats.frames_out.fetch_add(1, Ordering::Relaxed);
         shared.stats.bytes.fetch_add(e.data.len() as u64, Ordering::Relaxed);
+        if e.keyframe {
+            shared.stats.keys.fetch_add(1, Ordering::Relaxed);
+        }
         let mut head = [0u8; 9];
         head[0..4].copy_from_slice(&(e.data.len() as u32).to_be_bytes());
         head[4] = if e.keyframe { FLAG_KEY } else { 0 };
@@ -587,6 +706,7 @@ impl Screen {
             want_key: AtomicBool::new(true),
             in_flight: AtomicUsize::new(0),
             sent: tokio::sync::Notify::new(),
+            paced: Mutex::default(),
             viewers: AtomicUsize::new(0),
             frames: AtomicU64::new(0),
             smooth: AtomicBool::new(mode == ShareMode::Smooth),
@@ -770,15 +890,41 @@ impl Screen {
             self.emit(v);
         }
 
-        // Keyframe requests from the viewer; EOF means it left.
-        let (gone_tx, mut gone) = watch::channel(false);
-        let sh = shared.clone();
-        tokio::spawn(async move {
-            let mut b = [0u8; 1];
-            while recv.read_exact(&mut b).await.is_ok() {
-                if b[0] == KEYFRAME_REQUEST {
-                    sh.want_key.store(true, Ordering::SeqCst);
+        // A viewer that acknowledges frames sets the pace (see `wait_for_viewers`).
+        let pace = h.acks.then(|| {
+            let p = Arc::new(Pace::default());
+            shared.paced.lock().unwrap().push(p.clone());
+            p
+        });
+        struct Unpace(Arc<Shared>, Option<Arc<Pace>>);
+        impl Drop for Unpace {
+            fn drop(&mut self) {
+                if let Some(p) = &self.1 {
+                    self.0.paced.lock().unwrap().retain(|x| !Arc::ptr_eq(x, p));
+                    self.0.sent.notify_waiters();
                 }
+            }
+        }
+        let _unpace = Unpace(shared.clone(), pace.clone());
+
+        // Keyframe requests and acknowledgements from the viewer; EOF means it left.
+        let (gone_tx, mut gone) = watch::channel(false);
+        let (sh, pc) = (shared.clone(), pace.clone());
+        tokio::spawn(async move {
+            let mut b = [0u8; 256];
+            while let Ok(Some(n)) = recv.read(&mut b).await {
+                for &m in &b[..n] {
+                    match m {
+                        KEYFRAME_REQUEST => sh.want_key.store(true, Ordering::SeqCst),
+                        FRAME_DONE => {
+                            if let Some(p) = &pc {
+                                p.done.fetch_add(1, Ordering::SeqCst);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                sh.sent.notify_waiters();
             }
             let _ = gone_tx.send(true);
         });
@@ -802,6 +948,9 @@ impl Screen {
                 }
                 need_key = false;
                 last_seq = f.seq;
+                if let Some(p) = &pace {
+                    p.sent.fetch_add(1, Ordering::SeqCst);
+                }
                 let _sending = InFlight::new(&shared);
                 send.write_all(&f.head).await?;
                 send.write_all(&f.data).await?;
@@ -930,29 +1079,41 @@ impl Screen {
 
     async fn receive(&self, id: &str, peer: &str, latest: Arc<Mutex<Option<Arc<Vec<u8>>>>>, stats: Arc<Stats>, packets: Arc<Packets>) -> Result<()> {
         let (mut send, mut recv) = self.0.transport.open_stream(peer, KIND_SCREEN).await?;
-        let h = serde_json::to_vec(&Header { id: id.to_string() })?;
+        let h = serde_json::to_vec(&Header { id: id.to_string(), acks: true })?;
         send.write_all(&(h.len() as u32).to_be_bytes()).await?;
         send.write_all(&h).await?;
 
-        // Keyframe requests go out on their own task. Reading and writing in one
-        // `select!` would cancel half-finished reads (quinn's `read_exact` is not
-        // cancel-safe) and desynchronize the frame stream.
-        let (key_tx, mut key_rx) = tokio::sync::mpsc::channel::<()>(1);
+        // Keyframe requests and acknowledgements go out on their own task. Reading and
+        // writing in one `select!` would cancel half-finished reads (quinn's `read_exact`
+        // is not cancel-safe) and desynchronize the frame stream.
+        let up = Arc::new(Upstream::default());
+        let up2 = up.clone();
         let writer = tokio::spawn(async move {
-            while key_rx.recv().await.is_some() {
-                if send.write_all(&[KEYFRAME_REQUEST]).await.is_err() {
+            loop {
+                up2.wake.notified().await;
+                if up2.key.swap(false, Ordering::SeqCst) && send.write_all(&[KEYFRAME_REQUEST]).await.is_err() {
                     break;
+                }
+                let mut n = up2.done.swap(0, Ordering::SeqCst);
+                while n > 0 {
+                    let k = n.min(256);
+                    if send.write_all(&vec![FRAME_DONE; k as usize]).await.is_err() {
+                        return;
+                    }
+                    n -= k;
                 }
             }
             let _ = send.finish();
         });
         let _writer = AbortOnDrop(writer);
-        *packets.key_req.lock().unwrap() = Some(key_tx.clone());
+        *packets.up.lock().unwrap() = Some(up.clone());
+        packets.handed.store(0, Ordering::SeqCst);
+        packets.acked.store(0, Ordering::SeqCst);
 
         // Decode on a dedicated thread with a small queue; ask for a keyframe if
         // decoding fails or the decoder falls behind.
         let (pkt_tx, pkt_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(DECODE_QUEUE);
-        let key2 = key_tx.clone();
+        let up3 = up.clone();
         let st = stats.clone();
         std::thread::Builder::new().name("hezipeep-decoder".into()).spawn(move || {
             let mut dec = match VideoDecoder::new() {
@@ -964,6 +1125,7 @@ impl Screen {
                 let t = Instant::now();
                 let r = dec.decode(&p, seq.wrapping_add(1));
                 st.busy(t);
+                up3.done(1);
                 match r {
                     Ok(Some(frame)) => {
                         seq = seq.wrapping_add(1);
@@ -973,7 +1135,7 @@ impl Screen {
                     Ok(None) => {}
                     Err(e) => {
                         log::debug!("{e:#}");
-                        let _ = key2.try_send(());
+                        up3.request_key();
                     }
                 }
             }
@@ -987,10 +1149,14 @@ impl Screen {
             recv.read_exact(&mut data).await?;
             stats.bytes.fetch_add(9 + len as u64, Ordering::Relaxed);
             stats.frames_in.fetch_add(1, Ordering::Relaxed);
+            if flags & FLAG_KEY != 0 {
+                stats.keys.fetch_add(1, Ordering::Relaxed);
+            }
             if packets.restart.swap(false, Ordering::SeqCst) {
                 need_key = true;
             }
             if need_key && flags & FLAG_KEY == 0 {
+                up.done(1); // skipped
                 continue;
             }
             need_key = false;
@@ -998,10 +1164,12 @@ impl Screen {
                 let mut q = packets.queue.lock().unwrap();
                 if q.items.len() >= PACKET_QUEUE || q.bytes + len > PACKET_QUEUE_BYTES {
                     // The window isn't keeping up (or is hidden): start over at a keyframe.
+                    up.done(q.items.len() as u64 + 1);
                     q.items.clear();
                     q.bytes = 0;
                     q.stale = true;
                     stats.dropped.fetch_add(1, Ordering::Relaxed);
+                    stats.restarts.fetch_add(1, Ordering::Relaxed);
                     need_key = true;
                     continue;
                 }
@@ -1014,9 +1182,11 @@ impl Screen {
             match pkt_tx.try_send(data) {
                 Ok(()) => {}
                 Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                    up.done(1);
                     stats.dropped.fetch_add(1, Ordering::Relaxed);
+                    stats.restarts.fetch_add(1, Ordering::Relaxed);
                     need_key = true;
-                    let _ = key_tx.try_send(());
+                    up.request_key();
                 }
                 Err(std::sync::mpsc::TrySendError::Disconnected(_)) => bail!("decoder stopped"),
             }
@@ -1029,22 +1199,30 @@ impl Screen {
         let p = self.0.incoming.lock().unwrap().get(id).map(|i| i.packets.clone());
         let Some(p) = p else { return };
         p.on.store(on, Ordering::SeqCst);
-        {
+        let dropped = {
             let mut q = p.queue.lock().unwrap();
+            let n = q.items.len() as u64;
             q.items.clear();
             q.bytes = 0;
             q.stale = false;
-        }
+            n
+        };
+        p.done(dropped);
         p.restart.store(true, Ordering::SeqCst);
         p.request_key();
     }
 
     /// Encoded frames received since the last call, for a window that decodes them
     /// itself: `[seq u32 LE][flags u8][len u32 LE][H.264 data]` each, in order. After a gap
-    /// the first one is a keyframe.
-    pub fn packets(&self, id: &str) -> Vec<u8> {
+    /// the first one is a keyframe. `backlog`: frames the window was given but hasn't
+    /// shown yet; everything else it was given counts as done (acknowledged to the sharer).
+    /// Reporting the backlog rather than a count can't drift, and it resets with the decoder.
+    pub fn packets(&self, id: &str, backlog: u64) -> Vec<u8> {
         let p = self.0.incoming.lock().unwrap().get(id).map(|i| i.packets.clone());
         let Some(p) = p else { return Vec::new() };
+        let done = p.handed.load(Ordering::SeqCst).saturating_sub(backlog);
+        let before = p.acked.fetch_max(done, Ordering::SeqCst);
+        p.done(done.saturating_sub(before));
         let (items, stale) = {
             let mut q = p.queue.lock().unwrap();
             q.bytes = 0;
@@ -1053,6 +1231,7 @@ impl Screen {
         if stale {
             p.request_key();
         }
+        p.handed.fetch_add(items.len() as u64, Ordering::SeqCst);
         let mut out = Vec::with_capacity(items.iter().map(|i| 9 + i.2.len()).sum());
         for (seq, flags, data) in items {
             out.extend_from_slice(&seq.to_le_bytes());
@@ -1065,7 +1244,16 @@ impl Screen {
 
     /// Totals for a watched share's stats line.
     pub fn watch_stats(&self, id: &str) -> Option<StatsView> {
-        self.0.incoming.lock().unwrap().get(id).map(|i| i.stats.view())
+        let (mut v, peer) = {
+            let inc = self.0.incoming.lock().unwrap();
+            let i = inc.get(id)?;
+            (i.stats.view(), i.peer_id.clone())
+        };
+        if let Some((lost, rtt)) = self.0.transport.path_stats(&peer) {
+            v.lost_packets = lost;
+            v.rtt_ms = rtt.as_secs_f64() * 1000.0;
+        }
+        Some(v)
     }
 
     /// The newest decoded frame if it is newer than `after` (packed, see `video::pack`).
@@ -1098,4 +1286,36 @@ async fn read_head(recv: &mut quinn::RecvStream) -> Result<Option<(usize, u8)>> 
         bail!("frame too large");
     }
     Ok(Some((len, head[4])))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stuck_viewer_stops_holding_a_group_back() {
+        let p = Pace::default();
+        p.sent.store(10, Ordering::SeqCst);
+        p.done.store(10 - MAX_UNDECODED, Ordering::SeqCst);
+        assert!(!p.holds_back(true), "a few frames in flight are fine");
+        p.done.store(0, Ordering::SeqCst);
+        assert!(p.holds_back(false) && p.holds_back(true), "behind: holds back");
+        std::thread::sleep(SLOW_VIEWER + Duration::from_millis(50));
+        assert!(!p.holds_back(true), "behind too long in a group: no longer");
+        assert!(p.holds_back(false), "alone, it always sets the pace");
+        assert!(p.holds_back(true), "...which also resets the group rule");
+        std::thread::sleep(SLOW_VIEWER + Duration::from_millis(50));
+        assert!(!p.holds_back(true));
+        // Caught up: it counts again only after keeping up for a while.
+        p.done.store(10, Ordering::SeqCst);
+        assert!(!p.holds_back(true));
+        p.done.store(0, Ordering::SeqCst);
+        assert!(!p.holds_back(true), "not yet pacing again");
+        p.done.store(10, Ordering::SeqCst);
+        assert!(!p.holds_back(true)); // the encoder checks every frame; this starts the run
+        std::thread::sleep(SLOW_VIEWER + Duration::from_millis(50));
+        assert!(!p.holds_back(true));
+        p.done.store(0, Ordering::SeqCst);
+        assert!(p.holds_back(true), "pacing again after keeping up");
+    }
 }

@@ -401,8 +401,8 @@ async fn set_watch_packets(state: State<'_, AppState>, id: String, on: bool) -> 
 
 /// Encoded frames received since the last call (see `Screen::packets`), as raw bytes.
 #[tauri::command]
-async fn screen_packets(state: State<'_, AppState>, id: String) -> Result<tauri::ipc::Response, String> {
-    Ok(tauri::ipc::Response::new(state.node.screen.packets(&id)))
+async fn screen_packets(state: State<'_, AppState>, id: String, backlog: Option<u64>) -> Result<tauri::ipc::Response, String> {
+    Ok(tauri::ipc::Response::new(state.node.screen.packets(&id, backlog.unwrap_or(0))))
 }
 
 /// Running totals for the viewer window's stats line.

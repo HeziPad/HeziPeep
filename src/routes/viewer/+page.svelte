@@ -176,6 +176,9 @@
     // the web view. Falls back to decoded pictures from the app (slow on Windows).
     let decoder: VideoDecoder | null = null;
     let waitKey = true;
+    /** Frames given to the decoder and not shown yet; reported to the app as the backlog. */
+    let inDecoder = 0;
+    let windowRestarts = 0;
     let failures = 0;
     let decoded = 0;
     let decodeMs = 0;
@@ -195,6 +198,7 @@
             started.delete(f.timestamp);
           }
           decoded++;
+          inDecoder = Math.max(0, inDecoder - 1);
           if (alive) drawVideoFrame(f);
           f.close();
           shown();
@@ -208,6 +212,7 @@
       decoder.configure({ codec: CODEC, optimizeForLatency: true });
       waitKey = true;
       started.clear();
+      inDecoder = 0; // a new decoder: whatever the old one held is gone
     };
     /** Start over at the next keyframe (also asks the sharer for one). */
     const restart = () => {
@@ -234,8 +239,10 @@
         at += 9 + len;
         if (!decoder || decoder.state !== "configured") return;
         if (waitKey && !key) continue;
-        if (!key && decoder.decodeQueueSize > 4) {
-          // Decoding can't keep up: drop to the next keyframe rather than lag behind.
+        if (!key && decoder.decodeQueueSize > 8) {
+          // Far behind despite the sharer waiting for us (it stops waiting for a viewer
+          // that is slow for long in a group): drop to the next keyframe.
+          windowRestarts++;
           waitKey = true;
           setWatchPackets(id, true).catch(() => {});
           return;
@@ -245,6 +252,7 @@
         started.set(s * 1000, performance.now());
         fed++;
         decoder.decode(new EncodedVideoChunk({ type: key ? "key" : "delta", timestamp: s * 1000, data }));
+        inDecoder++;
       }
     };
 
@@ -254,8 +262,10 @@
         busy = true;
         try {
           const t0 = performance.now();
-          if (decoder) {
-            const buf = await screenPackets(id);
+          if (decoder && decoder.decodeQueueSize > 2) {
+            // Still busy: leave new frames with the app for now (it tells the sharer).
+          } else if (decoder) {
+            const buf = await screenPackets(id, inDecoder);
             if (buf.byteLength > 0) {
               fetchMs += performance.now() - t0;
               fetches++;
@@ -310,8 +320,12 @@
           const decoding = windowDecodes
             ? `decoded ${dec} fps in this window (${decMs.toFixed(0)} ms)`
             : `decoded ${r.fpsOut} fps by the app (${r.busyMs.toFixed(0)} ms)`;
+          const restarts = r.restarts + windowRestarts;
+          windowRestarts = 0;
           detail = `received ${r.fpsIn} fps · ${decoding} · shown ${shownNow} fps (fetch ${fetch.toFixed(0)} ms)`
-            + (r.dropped ? ` · ${r.dropped} dropped/s (not keeping up)` : "");
+            + ` · ${r.keys} key/s · network: lost ${r.lost}/s, ${r.rttMs.toFixed(1)} ms round trip`
+            + (restarts ? ` · ${restarts} restart${restarts > 1 ? "s" : ""} (skipped to a keyframe)` : "")
+            + (r.dropped ? ` · ${r.dropped} dropped/s` : "");
         }
         prev = s;
         prevAt = now;

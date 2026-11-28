@@ -127,6 +127,26 @@ fn transport_config() -> Arc<quinn::TransportConfig> {
     Arc::new(t)
 }
 
+/// Kernel buffer for the connection socket. Defaults (~64 KB on Windows) overflow when a
+/// large video frame arrives in one burst; QUIC then loses packets and slows down.
+const UDP_BUFFER: usize = 8 << 20;
+
+/// A QUIC endpoint on `port` with large socket buffers.
+fn endpoint_on(server: &quinn::ServerConfig, port: u16) -> std::io::Result<Endpoint> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+    // Best effort: the system may cap it (Linux: net.core.rmem_max).
+    let _ = socket.set_recv_buffer_size(UDP_BUFFER);
+    let _ = socket.set_send_buffer_size(UDP_BUFFER);
+    socket.bind(&SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port).into())?;
+    log::debug!(
+        "UDP {port} buffers: receive {:?}, send {:?}",
+        socket.recv_buffer_size().ok(),
+        socket.send_buffer_size().ok()
+    );
+    Endpoint::new(quinn::EndpointConfig::default(), Some(server.clone()), socket.into(), Arc::new(quinn::TokioRuntime))
+}
+
 impl Transport {
     /// Bind the first free UDP port in `base..base+span`. Must run inside a tokio runtime.
     pub fn bind(base: u16, span: u16, my_id: String, creds: tls::Credentials, store: Arc<Store>) -> Result<Self> {
@@ -135,7 +155,7 @@ impl Transport {
         let mut last_err = None;
         let mut bound = None;
         for port in base..base + span {
-            match Endpoint::server(server.clone(), SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port)) {
+            match endpoint_on(&server, port) {
                 Ok(endpoint) => {
                     bound = Some((endpoint, port));
                     break;
@@ -147,7 +167,7 @@ impl Transport {
         // to any free port (peers learn it from discovery beacons).
         #[cfg(test)]
         if bound.is_none() {
-            let endpoint = Endpoint::server(server.clone(), SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0))?;
+            let endpoint = endpoint_on(&server, 0)?;
             let port = endpoint.local_addr()?.port();
             bound = Some((endpoint, port));
         }
@@ -202,6 +222,14 @@ impl Transport {
     #[cfg_attr(not(test), allow(dead_code))] // used by tests; the UI will show it later
     pub fn is_connected(&self, peer_id: &str) -> bool {
         self.0.live(peer_id).is_some()
+    }
+
+    /// Packets lost so far on the connection to this peer, and its round-trip time.
+    pub fn path_stats(&self, peer_id: &str) -> Option<(u64, Duration)> {
+        self.0.live(peer_id).map(|c| {
+            let p = c.stats().path;
+            (p.lost_packets, p.rtt)
+        })
     }
 
     async fn accept(&self, incoming: quinn::Incoming) -> Result<()> {

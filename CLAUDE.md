@@ -78,7 +78,8 @@ not `tauri.conf.json`, and only after `AppState` is managed, because the page ca
   Discovery data is unauthenticated; identity is enforced later by TLS.
   NAT/hotspot clients are not supported (decided 2026-11-27: no hotspots in real use): a Hello
   through NAT is recorded at the NAT host's address, so peers on both sides see each other offline.
-- `transport.rs` + `tls.rs`: QUIC (quinn) on first free port 45460–45463, one connection per peer
+- `transport.rs` + `tls.rs`: QUIC (quinn) on first free port 45460–45463 (socket bound via socket2
+  with 8 MB buffers: Windows' ~64 KB default overflowed on video bursts), one connection per peer
   (duplicate dials resolved: the connection dialed by the smaller device id wins). Mutual TLS with
   self-signed Ed25519 certs; device id = first 8 bytes of SHA-256 of the public key; the full key is
   pinned in SQLite on first contact (TOFU). Three channels on a connection:
@@ -121,7 +122,9 @@ not `tauri.conf.json`, and only after `AppState` is managed, because the page ca
   Group calls ring each member once (`dismissed`); `CallRing` re-rings on purpose. Every ended call
   goes into `call_log` (shown in chats; missed = unread). Settings `invisible` (beacons carry
   `hidden`, peer stays reachable but shows offline) and `do_not_disturb` (UI-only: no ring/flash).
-- Screen: `capture.rs` → latest frame in a `tokio::sync::watch` (old frames dropped). Linux = own
+- Screen: `capture.rs` → latest frame in a `tokio::sync::watch` (old frames dropped); frames wider
+  than `video::MAX_WIDTH` are halved while copying out of the capture buffer (`RawFrame::from_mapped`;
+  copying 4K and halving later capped capture at ~35 fps). Linux = own
   xdg-desktop-portal (ashpd) + PipeWire implementation (`scap` was rejected: panics on cancel and
   its pipewire version conflicts); Windows = `windows-capture` with the system picker, stopped by
   posting `WM_QUIT` to the capture thread; macOS unsupported. `video.rs` does BGRx→I420 (BT.601
@@ -136,7 +139,13 @@ not `tauri.conf.json`, and only after `AppState` is managed, because the page ca
   skipping keep motion within the limit. Stats lines: sharing bar (`share_stats`) and viewer
   (`watch_stats` + its own fetch time). `bench_1080p` prints ms, fps, Mbit/s and PSNR per mode and
   bitrate; run it under `taskset -c 0-3` to mimic a 4-core office PC. `screen.rs`: viewer opens `KIND_SCREEN`; sharer encodes a frame only after
-  the previous write finished (backpressure lowers fps instead of adding latency); viewers ping
+  the previous write finished (backpressure lowers fps instead of adding latency) and, for viewers
+  whose header says `acks` (0.3.4+), until they have at most `MAX_UNDECODED` frames not yet decoded:
+  viewers send `FRAME_DONE` (byte 2) per finished frame (old sharers ignore it). A window that decodes
+  itself reports its backlog with each `screen_packets` poll, and acks are derived from it (backlog, not
+  counts, so they can't drift). In a group, a viewer behind for `SLOW_VIEWER` (2 s) stops pacing until
+  it keeps up for 2 s, so one weak PC can't slow everyone. Before this, a slow decoder fell behind,
+  skipped to a keyframe and froze ~1 s every ~2 s. Viewers ping
   every 4 s to drop shares whose sharer vanished. Pacing measures from the start of the previous
   encode (from its end added the encode time to every frame: 60 fps became 30); on Windows the encoder
   holds `timeBeginPeriod(1)` while sharing, because 15.6 ms timer ticks wreck 60 fps sleeps.

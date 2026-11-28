@@ -10,7 +10,7 @@ use openh264::{OpenH264API, Timestamp};
 use serde::{Deserialize, Serialize};
 
 /// Frames wider than this are halved before encoding (4K → 1080p-ish).
-const MAX_WIDTH: usize = 2560;
+pub(crate) const MAX_WIDTH: usize = 2560;
 
 /// How a share trades detail against motion. Both use the same bitrate, so
 /// "smooth" costs the network no more: it spreads the bits over more frames.
@@ -58,7 +58,7 @@ fn luma(r: i32, g: i32, b: i32) -> u8 {
 
 /// Threads for colour conversion: a few, so the encoder and the rest of the PC
 /// (a call's audio, the UI) keep a core of their own.
-fn convert_pool() -> &'static rayon::ThreadPool {
+pub(crate) fn convert_pool() -> &'static rayon::ThreadPool {
     static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
     POOL.get_or_init(|| {
         let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
