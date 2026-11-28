@@ -392,6 +392,19 @@ async fn share_stats(state: State<'_, AppState>) -> CmdResult<Option<screen::Sta
     Ok(state.node.screen.share_stats())
 }
 
+/// The viewer window decodes the video itself (WebCodecs) instead of getting pictures.
+#[tauri::command]
+async fn set_watch_packets(state: State<'_, AppState>, id: String, on: bool) -> CmdResult<()> {
+    state.node.screen.set_packets(&id, on);
+    Ok(())
+}
+
+/// Encoded frames received since the last call (see `Screen::packets`), as raw bytes.
+#[tauri::command]
+async fn screen_packets(state: State<'_, AppState>, id: String) -> Result<tauri::ipc::Response, String> {
+    Ok(tauri::ipc::Response::new(state.node.screen.packets(&id)))
+}
+
 /// Running totals for the viewer window's stats line.
 #[tauri::command]
 async fn watch_stats(state: State<'_, AppState>, id: String) -> CmdResult<Option<screen::StatsView>> {
@@ -515,6 +528,8 @@ pub fn run() {
             set_share_bitrate,
             share_stats,
             watch_stats,
+            set_watch_packets,
+            screen_packets,
             stop_share,
             get_shares,
             watch_share,

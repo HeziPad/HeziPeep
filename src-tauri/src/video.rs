@@ -331,6 +331,38 @@ mod tests {
 mod bench {
     use super::*;
 
+    /// Writes a scrolling 1920×1200 share in the viewer's packet format (see
+    /// `Screen::packets`), to check that a browser's WebCodecs decodes our H.264:
+    /// HEZIPEEP_DUMP=out.bin cargo test dump_packets -- --ignored
+    #[test]
+    #[ignore]
+    fn dump_packets() {
+        let path = std::env::var("HEZIPEEP_DUMP").expect("set HEZIPEEP_DUMP to the output file");
+        let (w, h) = (1920, 1200);
+        let page: Vec<u8> = (0..h * 2)
+            .flat_map(|y| {
+                (0..w).flat_map(move |x| {
+                    let ink = y % 22 < 12 && (x / 9 + y / 22) % 7 != 0 && x % 9 < 6 && x > 100 && x < 1500;
+                    if ink { [30u8, 30, 30, 255] } else { [250, 240, 230, 255] }
+                })
+            })
+            .collect();
+        let (mut enc, mut out, mut seq) = (None, Vec::new(), 0u32);
+        for t in 0..90usize {
+            let off = (t * 6 % h) * w * 4;
+            let f = RawFrame { width: w, height: h, stride: w * 4, format: PixFmt::Bgrx, data: page[off..off + w * h * 4].to_vec() };
+            if let Some(e) = VideoEncoder::encode(&mut enc, &f, t == 0, ShareMode::Smooth, BITRATE_AUTO, t as u64 * 16).unwrap() {
+                seq += 1;
+                out.extend_from_slice(&seq.to_le_bytes());
+                out.push(e.keyframe as u8);
+                out.extend_from_slice(&(e.data.len() as u32).to_le_bytes());
+                out.extend_from_slice(&e.data);
+            }
+        }
+        std::fs::write(&path, &out).unwrap();
+        println!("{seq} packets, {} bytes", out.len());
+    }
+
     /// Encode speed at 1080p. Run with: cargo test bench_1080p -- --ignored --nocapture
     #[test]
     #[ignore]

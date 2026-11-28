@@ -21,7 +21,7 @@ use crate::transport::{Request, Response, Transport, KIND_SCREEN};
 use crate::video::{ShareMode, VideoDecoder, VideoEncoder};
 use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -39,6 +39,10 @@ const PING_EVERY: Duration = Duration::from_secs(4);
 const MAX_MISSED_PINGS: u32 = 2;
 /// Encoded frames waiting for the decoder; beyond this the viewer skips to the next keyframe.
 const DECODE_QUEUE: usize = 4;
+/// Encoded frames waiting for a viewer window that decodes them itself (about half a
+/// second at 60 fps); beyond this it skips to the next keyframe.
+const PACKET_QUEUE: usize = 30;
+const PACKET_QUEUE_BYTES: usize = 32 << 20;
 /// A viewer that sends no header within this time is dropped.
 const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 /// The encoder waits at most this long for slow viewers before encoding the next frame.
@@ -145,6 +149,8 @@ struct Shared {
     want_key: AtomicBool,
     /// Viewers in the middle of sending a frame.
     in_flight: AtomicUsize,
+    /// Signalled whenever a viewer finished sending a frame.
+    sent: tokio::sync::Notify,
     viewers: AtomicUsize,
     /// Frames encoded so far.
     frames: AtomicU64,
@@ -183,6 +189,38 @@ struct Incoming {
     watching: Option<tokio::task::AbortHandle>,
     latest: Arc<Mutex<Option<Arc<Vec<u8>>>>>,
     stats: Arc<Stats>,
+    packets: Arc<Packets>,
+}
+
+/// Encoded frames for a viewer window that decodes them itself (WebCodecs). Handing it a
+/// 100 KB packet instead of a 3 MB decoded picture is what lets it show 60 fps: on
+/// Windows, moving a decoded frame into the web view took ~50 ms.
+#[derive(Default)]
+struct Packets {
+    on: AtomicBool,
+    /// The window started over: wait for a keyframe before queueing again.
+    restart: AtomicBool,
+    queue: Mutex<PacketQueue>,
+    /// Asks the sharer for a keyframe (set while receiving).
+    key_req: Mutex<Option<tokio::sync::mpsc::Sender<()>>>,
+}
+
+#[derive(Default)]
+struct PacketQueue {
+    seq: u32,
+    items: VecDeque<(u32, u8, Vec<u8>)>,
+    bytes: usize,
+    /// Overflowed since the window last fetched: ask for a keyframe when it's back.
+    stale: bool,
+}
+
+impl Packets {
+    fn request_key(&self) {
+        let tx = self.key_req.lock().unwrap().clone();
+        if let Some(tx) = tx {
+            let _ = tx.try_send(());
+        }
+    }
 }
 
 struct Inner {
@@ -211,25 +249,66 @@ fn valid_id(id: &str) -> bool {
     id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Counts a viewer as sending until dropped (also on errors).
-struct InFlight<'a>(&'a AtomicUsize);
+/// Counts a viewer as sending until dropped (also on errors), and wakes the encoder.
+struct InFlight<'a>(&'a Shared);
 
 impl<'a> InFlight<'a> {
-    fn new(n: &'a AtomicUsize) -> Self {
-        n.fetch_add(1, Ordering::SeqCst);
-        Self(n)
+    fn new(s: &'a Shared) -> Self {
+        s.in_flight.fetch_add(1, Ordering::SeqCst);
+        Self(s)
     }
 }
 
 impl Drop for InFlight<'_> {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
+        self.0.in_flight.fetch_sub(1, Ordering::SeqCst);
+        self.0.sent.notify_waiters();
+    }
+}
+
+/// Wait until no viewer is still sending the previous frame, at most `MAX_WAIT_FOR_VIEWERS`.
+async fn wait_for_viewers(shared: &Shared) {
+    let deadline = tokio::time::Instant::now() + MAX_WAIT_FOR_VIEWERS;
+    loop {
+        let sent = shared.sent.notified();
+        tokio::pin!(sent);
+        sent.as_mut().enable(); // registered before checking, so no wake-up is missed
+        if shared.in_flight.load(Ordering::SeqCst) == 0 {
+            return;
+        }
+        if tokio::time::timeout_at(deadline, sent).await.is_err() {
+            return;
+        }
+    }
+}
+
+/// Windows' timer ticks every 15.6 ms by default, so short sleeps (pacing 60 fps) overshoot
+/// and halve the frame rate. Ask for 1 ms ticks while sharing, as media players do.
+struct FineTimer;
+
+impl FineTimer {
+    fn new() -> Self {
+        #[cfg(windows)]
+        unsafe {
+            windows::Win32::Media::timeBeginPeriod(1);
+        }
+        FineTimer
+    }
+}
+
+impl Drop for FineTimer {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        unsafe {
+            windows::Win32::Media::timeEndPeriod(1);
+        }
     }
 }
 
 /// Encode the newest captured frame whenever someone is watching.
 async fn encode_loop(shared: Arc<Shared>, mut frames: watch::Receiver<Option<Arc<RawFrame>>>, mut stop: watch::Receiver<bool>) {
     let mut encoder: Option<VideoEncoder> = None;
+    let _timer = FineTimer::new();
     let started = Instant::now();
     let mut last = started - Duration::from_secs(1);
     let mut last_key: Option<Instant> = None;
@@ -244,16 +323,15 @@ async fn encode_loop(shared: Arc<Shared>, mut frames: watch::Receiver<Option<Arc
             shared.want_key.store(true, Ordering::SeqCst);
             continue;
         }
+        // Frames start one frame time apart (measured from the start of the previous
+        // encode: measuring from its end added the encode time to every frame).
         let mode = shared.mode();
         let wait = Duration::from_secs_f32(1.0 / mode.fps()).saturating_sub(last.elapsed());
-        if !wait.is_zero() {
+        if wait > Duration::from_millis(1) {
             tokio::time::sleep(wait).await;
         }
         // Let viewers finish the previous frame: a slow link lowers the frame rate.
-        let deadline = Instant::now() + MAX_WAIT_FOR_VIEWERS;
-        while shared.in_flight.load(Ordering::SeqCst) > 0 && Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(2)).await;
-        }
+        wait_for_viewers(&shared).await;
         let Some(frame) = frames.borrow_and_update().clone() else { continue };
         let kbps = shared.kbps.load(Ordering::SeqCst);
         let key = shared.want_key.load(Ordering::SeqCst) && last_key.is_none_or(|t| t.elapsed() >= MIN_KEY_GAP);
@@ -261,6 +339,7 @@ async fn encode_loop(shared: Arc<Shared>, mut frames: watch::Receiver<Option<Arc
             shared.want_key.store(false, Ordering::SeqCst);
         }
         let t = Instant::now();
+        last = t;
         let r = tokio::task::block_in_place(|| {
             VideoEncoder::encode(&mut encoder, &frame, key, mode, kbps, started.elapsed().as_millis() as u64)
         });
@@ -278,9 +357,8 @@ async fn encode_loop(shared: Arc<Shared>, mut frames: watch::Receiver<Option<Arc
                 continue;
             }
         };
-        last = Instant::now();
         if e.keyframe {
-            last_key = Some(last);
+            last_key = Some(t);
         }
         seq += 1;
         shared.frames.fetch_add(1, Ordering::Relaxed);
@@ -508,6 +586,7 @@ impl Screen {
             encoded: watch::channel(None).0,
             want_key: AtomicBool::new(true),
             in_flight: AtomicUsize::new(0),
+            sent: tokio::sync::Notify::new(),
             viewers: AtomicUsize::new(0),
             frames: AtomicU64::new(0),
             smooth: AtomicBool::new(mode == ShareMode::Smooth),
@@ -723,7 +802,7 @@ impl Screen {
                 }
                 need_key = false;
                 last_seq = f.seq;
-                let _sending = InFlight::new(&shared.in_flight);
+                let _sending = InFlight::new(&shared);
                 send.write_all(&f.head).await?;
                 send.write_all(&f.data).await?;
             }
@@ -771,6 +850,7 @@ impl Screen {
             watching: None,
             latest: Arc::default(),
             stats: Arc::default(),
+            packets: Arc::default(),
         });
         if let Some(v) = self.incoming_view(&id) {
             self.emit(v);
@@ -784,13 +864,13 @@ impl Screen {
     }
 
     pub fn watch(&self, id: &str) -> Result<()> {
-        let (peer, latest, stats) = {
+        let (peer, latest, stats, packets) = {
             let inc = self.0.incoming.lock().unwrap();
             let i = inc.get(id).ok_or_else(|| anyhow!("They're no longer sharing."))?;
             if i.watching.is_some() {
                 return Ok(());
             }
-            (i.peer_id.clone(), i.latest.clone(), i.stats.clone())
+            (i.peer_id.clone(), i.latest.clone(), i.stats.clone(), i.packets.clone())
         };
         let s = self.clone();
         let id2 = id.to_string();
@@ -799,7 +879,7 @@ impl Screen {
         let (go_tx, go_rx) = tokio::sync::oneshot::channel::<()>();
         let task = tokio::spawn(async move {
             let _ = go_rx.await;
-            let r = s.receive(&id2, &peer, latest, stats).await;
+            let r = s.receive(&id2, &peer, latest, stats, packets).await;
             if let Err(e) = &r {
                 log::info!("watching {id2} stopped: {e:#}");
             }
@@ -848,7 +928,7 @@ impl Screen {
         }
     }
 
-    async fn receive(&self, id: &str, peer: &str, latest: Arc<Mutex<Option<Arc<Vec<u8>>>>>, stats: Arc<Stats>) -> Result<()> {
+    async fn receive(&self, id: &str, peer: &str, latest: Arc<Mutex<Option<Arc<Vec<u8>>>>>, stats: Arc<Stats>, packets: Arc<Packets>) -> Result<()> {
         let (mut send, mut recv) = self.0.transport.open_stream(peer, KIND_SCREEN).await?;
         let h = serde_json::to_vec(&Header { id: id.to_string() })?;
         send.write_all(&(h.len() as u32).to_be_bytes()).await?;
@@ -867,6 +947,7 @@ impl Screen {
             let _ = send.finish();
         });
         let _writer = AbortOnDrop(writer);
+        *packets.key_req.lock().unwrap() = Some(key_tx.clone());
 
         // Decode on a dedicated thread with a small queue; ask for a keyframe if
         // decoding fails or the decoder falls behind.
@@ -906,10 +987,30 @@ impl Screen {
             recv.read_exact(&mut data).await?;
             stats.bytes.fetch_add(9 + len as u64, Ordering::Relaxed);
             stats.frames_in.fetch_add(1, Ordering::Relaxed);
+            if packets.restart.swap(false, Ordering::SeqCst) {
+                need_key = true;
+            }
             if need_key && flags & FLAG_KEY == 0 {
                 continue;
             }
             need_key = false;
+            if packets.on.load(Ordering::SeqCst) {
+                let mut q = packets.queue.lock().unwrap();
+                if q.items.len() >= PACKET_QUEUE || q.bytes + len > PACKET_QUEUE_BYTES {
+                    // The window isn't keeping up (or is hidden): start over at a keyframe.
+                    q.items.clear();
+                    q.bytes = 0;
+                    q.stale = true;
+                    stats.dropped.fetch_add(1, Ordering::Relaxed);
+                    need_key = true;
+                    continue;
+                }
+                q.seq = q.seq.wrapping_add(1);
+                let seq = q.seq;
+                q.bytes += len;
+                q.items.push_back((seq, flags, data));
+                continue;
+            }
             match pkt_tx.try_send(data) {
                 Ok(()) => {}
                 Err(std::sync::mpsc::TrySendError::Full(_)) => {
@@ -920,6 +1021,46 @@ impl Screen {
                 Err(std::sync::mpsc::TrySendError::Disconnected(_)) => bail!("decoder stopped"),
             }
         }
+    }
+
+    /// Have the viewer window decode the video itself (`on`), or get decoded pictures
+    /// from `frame`. Either way it starts over at the next keyframe.
+    pub fn set_packets(&self, id: &str, on: bool) {
+        let p = self.0.incoming.lock().unwrap().get(id).map(|i| i.packets.clone());
+        let Some(p) = p else { return };
+        p.on.store(on, Ordering::SeqCst);
+        {
+            let mut q = p.queue.lock().unwrap();
+            q.items.clear();
+            q.bytes = 0;
+            q.stale = false;
+        }
+        p.restart.store(true, Ordering::SeqCst);
+        p.request_key();
+    }
+
+    /// Encoded frames received since the last call, for a window that decodes them
+    /// itself: `[seq u32 LE][flags u8][len u32 LE][H.264 data]` each, in order. After a gap
+    /// the first one is a keyframe.
+    pub fn packets(&self, id: &str) -> Vec<u8> {
+        let p = self.0.incoming.lock().unwrap().get(id).map(|i| i.packets.clone());
+        let Some(p) = p else { return Vec::new() };
+        let (items, stale) = {
+            let mut q = p.queue.lock().unwrap();
+            q.bytes = 0;
+            (std::mem::take(&mut q.items), std::mem::take(&mut q.stale))
+        };
+        if stale {
+            p.request_key();
+        }
+        let mut out = Vec::with_capacity(items.iter().map(|i| 9 + i.2.len()).sum());
+        for (seq, flags, data) in items {
+            out.extend_from_slice(&seq.to_le_bytes());
+            out.push(flags);
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&data);
+        }
+        out
     }
 
     /// Totals for a watched share's stats line.

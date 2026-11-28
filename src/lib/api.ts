@@ -272,6 +272,10 @@ export interface StreamStats {
 export const shareStats = () => invoke<StreamStats | null>("share_stats");
 export const watchStats = (id: string) => invoke<StreamStats | null>("watch_stats", { id });
 export const setShareBitrate = (kbps: number) => invoke<void>("set_share_bitrate", { kbps });
+/** The viewer window decodes the H.264 itself (WebCodecs) instead of getting pictures. */
+export const setWatchPackets = (id: string, on: boolean) => invoke<void>("set_watch_packets", { id, on });
+/** Encoded frames since the last call: `[seq u32 LE][flags u8][len u32 LE][data]` each. */
+export const screenPackets = (id: string) => invoke<ArrayBuffer>("screen_packets", { id });
 
 /** Per-second rates from two readings taken `secs` apart. */
 export function statRates(a: StreamStats, b: StreamStats, secs: number) {

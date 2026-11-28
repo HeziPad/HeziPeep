@@ -1,11 +1,15 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { getCurrentWindow } from "@tauri-apps/api/window";
-  import { fmtMbps, onShare, screenFrame, statRates, watchShare, watchStats, type StreamStats } from "$lib/api";
+  import { fmtMbps, onShare, screenFrame, screenPackets, setWatchPackets, statRates, watchShare, watchStats, type StreamStats } from "$lib/api";
 
   const id = new URLSearchParams(location.search).get("id") ?? "";
 
   let canvas: HTMLCanvasElement | undefined = $state();
+  /** Shows pictures the window decodes itself; `canvas` (WebGL) shows the app's. */
+  let canvas2d: HTMLCanvasElement | undefined = $state();
+  let ctx2d: CanvasRenderingContext2D | null = null;
+  let inWindow = $state(false);
   let status = $state<"connecting" | "live" | "interrupted" | "ended">("connecting");
   let message = $state("");
   let size = $state("");
@@ -31,7 +35,22 @@
       color = vec4(y + 1.596 * v, y - 0.392 * u - 0.813 * v, y + 2.017 * u, 1.0);
     }`;
 
-  function setup(gl: WebGL2RenderingContext) {
+  // Decoded by the window itself (WebCodecs): the sharer's H.264 is constrained baseline.
+  const CODEC = "avc1.42E033";
+
+  /** Whether this web view can decode the share itself (WebView2 can; WebKitGTK may not). */
+  async function canDecode(): Promise<boolean> {
+    if (typeof VideoDecoder === "undefined" || typeof EncodedVideoChunk === "undefined") return false;
+    try {
+      return !!(await VideoDecoder.isConfigSupported({ codec: CODEC, optimizeForLatency: true })).supported;
+    } catch {
+      return false;
+    }
+  }
+
+  type GL = { gl: WebGL2RenderingContext; yuv: WebGLProgram; tex: WebGLTexture[] };
+
+  function setup(gl: WebGL2RenderingContext): GL {
     const sh = (type: number, src: string) => {
       const s = gl.createShader(type)!;
       gl.shaderSource(s, src);
@@ -39,32 +58,57 @@
       if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s) ?? "shader");
       return s;
     };
-    const prog = gl.createProgram()!;
-    gl.attachShader(prog, sh(gl.VERTEX_SHADER, VS));
-    gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, FS));
-    gl.linkProgram(prog);
-    gl.useProgram(prog);
+    const program = (fs: string) => {
+      const p = gl.createProgram()!;
+      gl.attachShader(p, sh(gl.VERTEX_SHADER, VS));
+      gl.attachShader(p, sh(gl.FRAGMENT_SHADER, fs));
+      gl.bindAttribLocation(p, 0, "pos");
+      gl.linkProgram(p);
+      return p;
+    };
+    const yuv = program(FS);
     const buf = gl.createBuffer();
     gl.bindBuffer(gl.ARRAY_BUFFER, buf);
     gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
-    const loc = gl.getAttribLocation(prog, "pos");
-    gl.enableVertexAttribArray(loc);
-    gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-    const textures = ["ty", "tu", "tv"].map((name, i) => {
+    const texture = (unit: number) => {
       const t = gl.createTexture()!;
-      gl.activeTexture(gl.TEXTURE0 + i);
+      gl.activeTexture(gl.TEXTURE0 + unit);
       gl.bindTexture(gl.TEXTURE_2D, t);
       for (const p of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER]) gl.texParameteri(gl.TEXTURE_2D, p, gl.LINEAR);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-      gl.uniform1i(gl.getUniformLocation(prog, name), i);
+      return t;
+    };
+    gl.useProgram(yuv);
+    const tex = ["ty", "tu", "tv"].map((name, i) => {
+      const t = texture(i);
+      gl.uniform1i(gl.getUniformLocation(yuv, name), i);
       return t;
     });
-    return textures;
+    return { gl, yuv, tex };
   }
 
-  function draw(gl: WebGL2RenderingContext, tex: WebGLTexture[], buf: ArrayBuffer) {
+  function resize(c: HTMLCanvasElement, w: number, h: number) {
+    if (c.width !== w || c.height !== h) {
+      c.width = w;
+      c.height = h;
+      size = `${w}×${h}`;
+    }
+  }
+
+  /** Draw a picture decoded by the window. A 2D canvas takes any pixel format and is the
+   * fastest way even without a GPU (4 ms vs 29 ms for a WebGL upload at 1920×1200). */
+  function drawVideoFrame(f: VideoFrame) {
+    resize(canvas2d!, f.displayWidth, f.displayHeight);
+    ctx2d ??= canvas2d!.getContext("2d", { alpha: false });
+    ctx2d?.drawImage(f, 0, 0);
+  }
+
+  /** Draw a picture decoded by the app (packed I420, see `video::pack`). */
+  function draw({ gl, yuv, tex }: GL, buf: ArrayBuffer) {
     const head = new DataView(buf, 0, 12);
     const w = head.getUint32(4, true);
     const h = head.getUint32(8, true);
@@ -75,12 +119,9 @@
       new Uint8Array(buf, 12 + w * h, cw * ch),
       new Uint8Array(buf, 12 + w * h + cw * ch, cw * ch),
     ];
-    if (canvas!.width !== w || canvas!.height !== h) {
-      canvas!.width = w;
-      canvas!.height = h;
-      size = `${w}×${h}`;
-    }
+    resize(canvas!, w, h);
     gl.viewport(0, 0, w, h);
+    gl.useProgram(yuv);
     planes.forEach((p, i) => {
       gl.activeTexture(gl.TEXTURE0 + i);
       gl.bindTexture(gl.TEXTURE_2D, tex[i]);
@@ -119,12 +160,93 @@
       message = "This system can't display the shared screen (WebGL2 is unavailable).";
       return;
     }
-    const tex = setup(gl);
+    const g = setup(gl);
     let alive = true;
     let seq = 0;
     let frames = 0;
     let fetchMs = 0;
+    let fetches = 0;
     let busy = false;
+    const shown = () => {
+      frames++;
+      if (status !== "live") status = "live";
+    };
+
+    // Preferred: the window decodes the H.264 itself, so only small packets cross into
+    // the web view. Falls back to decoded pictures from the app (slow on Windows).
+    let decoder: VideoDecoder | null = null;
+    let waitKey = true;
+    let failures = 0;
+    let decoded = 0;
+    let decodeMs = 0;
+    let fed = 0;
+    let silentSecs = 0;
+    const started = new Map<number, number>();
+
+    const newDecoder = () => {
+      try {
+        if (decoder && decoder.state !== "closed") decoder.close();
+      } catch { /* already closed */ }
+      decoder = new VideoDecoder({
+        output: (f) => {
+          const t0 = started.get(f.timestamp);
+          if (t0 !== undefined) {
+            decodeMs += performance.now() - t0;
+            started.delete(f.timestamp);
+          }
+          decoded++;
+          if (alive) drawVideoFrame(f);
+          f.close();
+          shown();
+        },
+        error: (e) => {
+          console.warn("screen decoder:", e);
+          if (++failures >= 3) useAppDecoding();
+          else restart();
+        },
+      });
+      decoder.configure({ codec: CODEC, optimizeForLatency: true });
+      waitKey = true;
+      started.clear();
+    };
+    /** Start over at the next keyframe (also asks the sharer for one). */
+    const restart = () => {
+      inWindow = true;
+      newDecoder();
+      setWatchPackets(id, true).catch(() => {});
+    };
+    const useAppDecoding = () => {
+      try {
+        if (decoder && decoder.state !== "closed") decoder.close();
+      } catch { /* already closed */ }
+      decoder = null;
+      inWindow = false;
+      setWatchPackets(id, false).catch(() => {});
+    };
+
+    const feed = (buf: ArrayBuffer) => {
+      const view = new DataView(buf);
+      for (let at = 0; at + 9 <= buf.byteLength; ) {
+        const s = view.getUint32(at, true);
+        const key = (view.getUint8(at + 4) & 1) === 1;
+        const len = view.getUint32(at + 5, true);
+        const data = new Uint8Array(buf, at + 9, len);
+        at += 9 + len;
+        if (!decoder || decoder.state !== "configured") return;
+        if (waitKey && !key) continue;
+        if (!key && decoder.decodeQueueSize > 4) {
+          // Decoding can't keep up: drop to the next keyframe rather than lag behind.
+          waitKey = true;
+          setWatchPackets(id, true).catch(() => {});
+          return;
+        }
+        waitKey = false;
+        if (started.size > 120) started.clear();
+        started.set(s * 1000, performance.now());
+        fed++;
+        decoder.decode(new EncodedVideoChunk({ type: key ? "key" : "delta", timestamp: s * 1000, data }));
+      }
+    };
 
     const tick = async () => {
       if (!alive) return;
@@ -132,13 +254,22 @@
         busy = true;
         try {
           const t0 = performance.now();
-          const buf = await screenFrame(id, seq);
-          if (buf.byteLength > 12) {
-            fetchMs += performance.now() - t0;
-            seq = new DataView(buf, 0, 4).getUint32(0, true);
-            draw(gl, tex, buf);
-            frames++;
-            if (status !== "live") status = "live";
+          if (decoder) {
+            const buf = await screenPackets(id);
+            if (buf.byteLength > 0) {
+              fetchMs += performance.now() - t0;
+              fetches++;
+              feed(buf);
+            }
+          } else {
+            const buf = await screenFrame(id, seq);
+            if (buf.byteLength > 12) {
+              fetchMs += performance.now() - t0;
+              fetches++;
+              seq = new DataView(buf, 0, 4).getUint32(0, true);
+              draw(g, buf);
+              shown();
+            }
           }
         } catch {
           // window closing
@@ -147,22 +278,40 @@
       }
       requestAnimationFrame(tick);
     };
-    requestAnimationFrame(tick);
+    canDecode().then((ok) => {
+      if (!alive) return;
+      if (ok) restart();
+      requestAnimationFrame(tick);
+    });
     let prev: StreamStats | null = null;
     let prevAt = 0;
     const fpsTimer = setInterval(() => {
-      const shown = frames;
-      const fetch = shown ? fetchMs / shown : 0;
-      fps = shown;
-      frames = 0;
-      fetchMs = 0;
+      const shownNow = frames;
+      const fetch = fetches ? fetchMs / fetches : 0;
+      const windowDecodes = decoder !== null;
+      // Fed but nothing came out for 3 s: this web view can't really decode it.
+      silentSecs = windowDecodes && fed > 0 && decoded === 0 ? silentSecs + 1 : 0;
+      if (silentSecs >= 3) {
+        console.warn("screen decoder produced nothing; using the app's decoder");
+        useAppDecoding();
+        silentSecs = 0;
+      }
+      fed = 0;
+      const dec = decoded;
+      const decMs = dec ? decodeMs / dec : 0;
+      fps = shownNow;
+      frames = fetches = decoded = 0;
+      fetchMs = decodeMs = 0;
       watchStats(id).then((s) => {
         const now = performance.now();
         if (s && prev) {
           const r = statRates(prev, s, (now - prevAt) / 1000);
           mbps = r.mbps;
-          detail = `received ${r.fpsIn} fps · decoded ${r.fpsOut} fps (${r.busyMs.toFixed(0)} ms) · shown ${shown} fps (fetch ${fetch.toFixed(0)} ms)`
-            + (r.dropped ? ` · ${r.dropped} dropped/s (decoder behind)` : "");
+          const decoding = windowDecodes
+            ? `decoded ${dec} fps in this window (${decMs.toFixed(0)} ms)`
+            : `decoded ${r.fpsOut} fps by the app (${r.busyMs.toFixed(0)} ms)`;
+          detail = `received ${r.fpsIn} fps · ${decoding} · shown ${shownNow} fps (fetch ${fetch.toFixed(0)} ms)`
+            + (r.dropped ? ` · ${r.dropped} dropped/s (not keeping up)` : "");
         }
         prev = s;
         prevAt = now;
@@ -191,6 +340,9 @@
     window.addEventListener("keydown", onKey);
     return () => {
       alive = false;
+      try {
+        if (decoder && decoder.state !== "closed") decoder.close();
+      } catch { /* already closed */ }
       clearInterval(fpsTimer);
       unlisten?.();
       window.removeEventListener("keydown", onKey);
@@ -199,7 +351,8 @@
 </script>
 
 <div class="stage" role="presentation" onmousemove={poke} ondblclick={toggleFullscreen}>
-  <canvas bind:this={canvas} class:hidden={status !== "live"}></canvas>
+  <canvas bind:this={canvas} class:hidden={status !== "live" || inWindow}></canvas>
+  <canvas bind:this={canvas2d} class:hidden={status !== "live" || !inWindow}></canvas>
 
   {#if status !== "live"}
     <div class="overlay">

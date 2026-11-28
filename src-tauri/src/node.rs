@@ -589,6 +589,40 @@ mod tests {
         a.node.screen.set_mode(ShareMode::Sharp);
         a.node.screen.set_bitrate(BITRATE_AUTO);
 
+        // A window that decodes by itself gets encoded frames instead: in order, starting
+        // with a keyframe, and decodable.
+        b.node.screen.set_packets(&share.id, true);
+        let buf = Mutex::new(Vec::new());
+        until("packets", || {
+            let mut got = buf.lock().unwrap();
+            got.extend(b.node.screen.packets(&share.id));
+            // At least two whole packets.
+            got.len() > 9 && got.len() > 9 + u32::from_le_bytes(got[5..9].try_into().unwrap()) as usize + 9
+        })
+        .await;
+        let got = buf.into_inner().unwrap();
+        let mut dec = crate::video::VideoDecoder::new().unwrap();
+        let (mut at, mut decoded, mut prev_seq) = (0, 0, None);
+        while at + 9 <= got.len() {
+            let seq = u32::from_le_bytes(got[at..at + 4].try_into().unwrap());
+            let flags = got[at + 4];
+            let n = u32::from_le_bytes(got[at + 5..at + 9].try_into().unwrap()) as usize;
+            if prev_seq.is_none() {
+                assert_eq!(flags & 1, 1, "starts with a keyframe");
+            }
+            assert!(prev_seq.is_none_or(|p: u32| seq == p + 1), "in order");
+            prev_seq = Some(seq);
+            if dec.decode(&got[at + 9..at + 9 + n], seq).unwrap().is_some() {
+                decoded += 1;
+            }
+            at += 9 + n;
+        }
+        assert_eq!(at, got.len(), "whole packets");
+        assert!(decoded >= 2, "decodable ({decoded})");
+        b.node.screen.set_packets(&share.id, false);
+        let seq3 = u32::from_le_bytes(b.node.screen.frame(&share.id, 0).unwrap()[0..4].try_into().unwrap());
+        until("pictures again", || b.node.screen.frame(&share.id, seq3).is_some()).await;
+
         // Viewer leaves and comes back.
         b.node.screen.unwatch(&share.id);
         until("viewer left", || a.last_share().is_some_and(|s| s.viewers == 0)).await;

@@ -137,8 +137,16 @@ not `tauri.conf.json`, and only after `AppState` is managed, because the page ca
   (`watch_stats` + its own fetch time). `bench_1080p` prints ms, fps, Mbit/s and PSNR per mode and
   bitrate; run it under `taskset -c 0-3` to mimic a 4-core office PC. `screen.rs`: viewer opens `KIND_SCREEN`; sharer encodes a frame only after
   the previous write finished (backpressure lowers fps instead of adding latency); viewers ping
-  every 4 s to drop shares whose sharer vanished. The viewer window (`src/routes/viewer`) polls
-  `screen_frame`, which returns raw bytes `[seq,w,h u32 LE][Y][U][V]`, rendered with WebGL2.
+  every 4 s to drop shares whose sharer vanished. Pacing measures from the start of the previous
+  encode (from its end added the encode time to every frame: 60 fps became 30); on Windows the encoder
+  holds `timeBeginPeriod(1)` while sharing, because 15.6 ms timer ticks wreck 60 fps sleeps.
+  The viewer window (`src/routes/viewer`) prefers decoding itself with WebCodecs
+  (`set_watch_packets` + polling `screen_packets`: `[seq u32][flags u8][len u32][H.264]` each, bounded
+  queue that restarts at a keyframe) and draws on a 2D canvas (4 ms without a GPU; a WebGL upload of
+  a VideoFrame took 29 ms). Fallback, also after 3 decoder errors or 3 s of no output: polling
+  `screen_frame` (decoded in Rust, raw `[seq,w,h u32 LE][Y][U][V]`, WebGL2). That raw path costs ~50 ms
+  per 1920×1200 frame through WebView2's IPC, which capped viewers at ~18 fps. Headless Chrome
+  (`--disable-gpu`) decodes our stream: `dump_packets` test writes one.
 
 **UI** (`src/`): one SvelteKit SPA (adapter-static, `ssr = false`). `src/routes/+page.svelte` is the
 main window; `src/lib/api.ts` wraps every command/event and holds shared types and helpers.
