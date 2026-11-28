@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { getCurrentWindow } from "@tauri-apps/api/window";
-  import { fmtMbps, onShare, screenFrame, screenPackets, setWatchPackets, statRates, watchShare, watchStats, type StreamStats } from "$lib/api";
+  import { fmtMbps, onShare, screenFrame, screenPackets, setWatchPackets, setWatchVolume, statRates, watchShare, watchStats, type StreamStats } from "$lib/api";
 
   const id = new URLSearchParams(location.search).get("id") ?? "";
 
@@ -15,6 +15,15 @@
   let size = $state("");
   let fps = $state(0);
   let mbps = $state(0);
+  // The share's sound: shown when the sharer shares it. Volume is remembered.
+  let hasSound = $state(false);
+  let volume = $state(Number(localStorage.getItem("watchVolume") ?? "1"));
+  let soundMuted = $state(localStorage.getItem("watchMuted") === "1");
+  $effect(() => {
+    localStorage.setItem("watchVolume", String(volume));
+    localStorage.setItem("watchMuted", soundMuted ? "1" : "0");
+    setWatchVolume(id, soundMuted ? 0 : volume).catch(() => {});
+  });
   /** Where the time goes: received/decoded per second, decode and fetch times. */
   let detail = $state("");
   let showInfo = $state(false);
@@ -317,6 +326,7 @@
         if (s && prev) {
           const r = statRates(prev, s, (now - prevAt) / 1000);
           mbps = r.mbps;
+          hasSound = s.sound;
           const decoding = windowDecodes
             ? `decoded ${dec} fps in this window (${decMs.toFixed(0)} ms)`
             : `decoded ${r.fpsOut} fps by the app (${r.busyMs.toFixed(0)} ms)`;
@@ -386,6 +396,20 @@
   {#if status === "live"}
     <div class="bar" class:show={showInfo}>
       <span>{size} · {fps} fps · {fmtMbps(mbps)} Mbit/s{#if detail}<small class="detail">{detail}</small>{/if}</span>
+      {#if hasSound}
+        <span class="vol">
+          <button onclick={() => (soundMuted = !soundMuted)} aria-pressed={soundMuted} title={soundMuted ? "Unmute the shared sound" : "Mute the shared sound"}>
+            {#if soundMuted || volume === 0}
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M11 5 6 9H2v6h4l5 4V5zM23 9l-6 6M17 9l6 6" /></svg>
+            {:else}
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M11 5 6 9H2v6h4l5 4V5zM15.5 8.5a5 5 0 0 1 0 7M19 5a10 10 0 0 1 0 14" /></svg>
+            {/if}
+            <span class="sr">{soundMuted ? "Unmute" : "Mute"}</span>
+          </button>
+          <input type="range" min="0" max="1" step="0.05" bind:value={volume} aria-label="Volume of the shared sound"
+            oninput={() => (soundMuted = false)} />
+        </span>
+      {/if}
       <button onclick={toggleFullscreen} title="Full screen (F)">Full screen</button>
     </div>
   {/if}
@@ -394,6 +418,9 @@
 <style>
   :global(body) { margin: 0; background: #0d0f12; color: #e7e9ec; font-family: system-ui, -apple-system, "Segoe UI", Ubuntu, sans-serif; font-size: 14px; overflow: hidden; }
   .stage { position: fixed; inset: 0; display: grid; place-items: center; }
+  .vol { display: flex; align-items: center; gap: 6px; }
+  .vol input { width: 90px; }
+  .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
   .detail { display: block; opacity: 0.7; font-size: 12px; font-variant-numeric: tabular-nums; }
   canvas { width: 100%; height: 100%; object-fit: contain; display: block; }
   canvas.hidden { visibility: hidden; position: absolute; }

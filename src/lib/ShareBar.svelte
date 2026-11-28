@@ -1,6 +1,6 @@
 <script lang="ts">
   import {
-    BITRATE_OPTIONS, BITRATE_UNLIMITED, fmtMbps, setShareBitrate, setShareMode, shareStats, statRates, stopShare, watchShare,
+    BITRATE_OPTIONS, BITRATE_UNLIMITED, fmtMbps, setShareBitrate, setShareMode, setShareSound, shareStats, statRates, stopShare, watchShare,
     type ShareMode, type ShareView, type StreamStats,
   } from "$lib/api";
 
@@ -42,6 +42,15 @@
         onclick={() => run(() => setShareMode(m as ShareMode))}>{label}</button>
     {/each}
   </div>
+  <button class="sound" class:on={share.sound} aria-pressed={share.sound} onclick={() => run(() => setShareSound(!share.sound))}
+    title={share.sound ? "Your computer's sound is shared (everything it plays, also a call's voices). Click to stop." : "Share your computer's sound too (for a video, music…)"}>
+    {#if share.sound}
+      <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M11 5 6 9H2v6h4l5 4V5zM15.5 8.5a5 5 0 0 1 0 7M19 5a10 10 0 0 1 0 14" /></svg>
+    {:else}
+      <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M11 5 6 9H2v6h4l5 4V5zM23 9l-6 6M17 9l6 6" /></svg>
+    {/if}
+    Sound
+  </button>
   <select class="rate" value={share.bitrate_kbps} title="Bitrate limit for this share (the default is in Settings)"
     onchange={(e) => run(() => setShareBitrate(Number((e.currentTarget as HTMLSelectElement).value)))}>
     {#each BITRATE_OPTIONS as o (o.kbps)}<option value={o.kbps}>{shortLabel(o.kbps)}</option>{/each}
@@ -49,6 +58,7 @@
 {/snippet}
 
 {#snippet stats()}
+  {#if share.outgoing && share.reason}<span class="stats warn">{share.reason}</span>{/if}
   {#if rates && share.viewers}
     <span class="stats" title="Captured: frames the screen capture delivered. Sent: frames encoded and sent. Dropped: frames left out to stay within the bitrate limit. ms: time to convert and encode one frame. Waiting for viewers: time per second the sharer held back for a viewer's network or decoder (a slow viewer lowers the frame rate instead of freezing).">
       captured {rates.fpsIn} fps · sent {rates.fpsOut} fps · {fmtMbps(rates.mbps)} Mbit/s · {rates.busyMs.toFixed(0)} ms/frame{#if rates.waitMs >= 50} · waiting for viewers {rates.waitMs} ms/s{/if}{#if rates.keys} · {rates.keys} key/s{/if}{#if rates.dropped} · {rates.dropped} dropped/s (bitrate limit){/if}
@@ -102,4 +112,7 @@
   .modes button + button { border-left: 1px solid var(--line); }
   .modes button.on { background: var(--accent); color: #fff; font-weight: 600; }
   .rate { padding: 5px 6px; border-radius: 8px; }
+  .sound { display: flex; align-items: center; gap: 5px; padding: 5px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--panel); color: inherit; }
+  .sound.on { background: var(--accent); color: #fff; border-color: var(--accent); font-weight: 600; }
+  .warn { color: #d64545; opacity: 1; }
 </style>

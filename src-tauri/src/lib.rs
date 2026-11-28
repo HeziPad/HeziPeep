@@ -9,6 +9,7 @@ mod identity;
 mod node;
 mod protocol;
 mod screen;
+mod sound;
 mod ranges;
 mod settings;
 mod store;
@@ -48,6 +49,7 @@ struct SelfInfo {
     profile: Option<String>,
     download_dir: String,
     data_dir: String,
+    version: String,
 }
 
 type CmdResult<T> = Result<T, String>;
@@ -71,6 +73,7 @@ async fn get_self(state: State<'_, AppState>) -> CmdResult<SelfInfo> {
         profile: state.profile.clone(),
         download_dir: download_dir(&settings, &state.default_downloads).to_string_lossy().to_string(),
         data_dir: state.dir.to_string_lossy().to_string(),
+        version: env!("CARGO_PKG_VERSION").into(),
     })
 }
 
@@ -98,6 +101,7 @@ async fn save_settings(state: State<'_, AppState>, settings: Settings) -> CmdRes
     s.save(&state.dir).map_err(|e| format!("Couldn't save settings: {e}"))?;
     state.node.disc.update_settings(s.clone());
     state.node.files.set_download_dir(download_dir(&s, &state.default_downloads));
+    state.node.screen.set_speaker(&s.output_device);
     state.node.voice.set_devices(voice::Devices {
         input: s.input_device.clone(),
         output: s.output_device.clone(),
@@ -361,15 +365,36 @@ fn viewer_label(share_id: &str) -> String {
 }
 
 #[tauri::command]
-async fn start_share(state: State<'_, AppState>, peer_id: String, mode: Option<video::ShareMode>) -> CmdResult<screen::ShareView> {
+async fn start_share(state: State<'_, AppState>, peer_id: String, mode: Option<video::ShareMode>, sound: Option<bool>) -> CmdResult<screen::ShareView> {
     let kbps = state.settings.lock().unwrap().screen_bitrate_kbps;
-    state.node.screen.start_share(&peer_id, mode.unwrap_or_default(), kbps).await.map_err(err)
+    state.node.screen.start_share(&peer_id, mode.unwrap_or_default(), kbps, sound.unwrap_or(false)).await.map_err(err)
 }
 
 #[tauri::command]
-async fn start_group_share(state: State<'_, AppState>, group_id: String, mode: Option<video::ShareMode>) -> CmdResult<screen::ShareView> {
+async fn start_group_share(state: State<'_, AppState>, group_id: String, mode: Option<video::ShareMode>, sound: Option<bool>) -> CmdResult<screen::ShareView> {
     let kbps = state.settings.lock().unwrap().screen_bitrate_kbps;
-    state.node.screen.start_group_share(&group_id, mode.unwrap_or_default(), kbps).await.map_err(err)
+    state.node.screen.start_group_share(&group_id, mode.unwrap_or_default(), kbps, sound.unwrap_or(false)).await.map_err(err)
+}
+
+/// Share the PC's sound with the current screen share, or stop.
+#[tauri::command]
+async fn set_share_sound(state: State<'_, AppState>, on: bool) -> CmdResult<()> {
+    state.node.screen.set_sound(on);
+    Ok(())
+}
+
+/// Volume of a watched share's sound, 0..=1.
+#[tauri::command]
+async fn set_watch_volume(state: State<'_, AppState>, id: String, volume: f32) -> CmdResult<()> {
+    state.node.screen.set_volume(&id, volume);
+    Ok(())
+}
+
+/// Mute or unmute one person in the call, for us only.
+#[tauri::command]
+async fn set_peer_muted(state: State<'_, AppState>, peer_id: String, muted: bool) -> CmdResult<()> {
+    state.node.voice.set_peer_muted(&peer_id, muted);
+    Ok(())
 }
 
 /// Switch the current share between sharp (30 fps) and smooth (60 fps).
@@ -525,6 +550,9 @@ pub fn run() {
             list_audio_devices,
             start_share,
             set_share_mode,
+            set_peer_muted,
+            set_share_sound,
+            set_watch_volume,
             set_share_bitrate,
             share_stats,
             watch_stats,
@@ -634,7 +662,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         store,
         settings.clone(),
         download_dir(&settings, &default_downloads),
-        Media { audio: Arc::new(devices::CpalBackend), screen: Arc::new(capture::SystemSource) },
+        Media { audio: Arc::new(devices::CpalBackend), screen: Arc::new(capture::SystemSource), sound: Arc::new(sound::SystemSound) },
         events,
     ))?;
 
@@ -649,8 +677,8 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     // Create the window last: its page calls commands that need the state above.
     WebviewWindowBuilder::new(app, "main", WebviewUrl::default())
         .title(match &app.state::<AppState>().profile {
-            Some(p) => format!("HeziPeep ({p})"),
-            None => "HeziPeep".into(),
+            Some(p) => format!("HeziPeep {} ({p})", env!("CARGO_PKG_VERSION")),
+            None => format!("HeziPeep {}", env!("CARGO_PKG_VERSION")),
         })
         .inner_size(1100.0, 720.0)
         .min_inner_size(640.0, 420.0)

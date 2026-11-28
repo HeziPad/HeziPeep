@@ -16,6 +16,8 @@ export interface Peer {
   verified: boolean;
   fingerprint: string | null;
   unread: number;
+  /** The version they run, while online. */
+  version: string | null;
 }
 
 export interface SelfInfo {
@@ -29,6 +31,17 @@ export interface SelfInfo {
   profile: string | null;
   download_dir: string;
   data_dir: string;
+  version: string;
+}
+
+/** Whether version `a` (like "0.3.4") is older than `b`. */
+export function olderVersion(a: string, b: string): boolean {
+  const pa = a.split(".").map(Number);
+  const pb = b.split(".").map(Number);
+  for (let i = 0; i < 3; i++) {
+    if ((pa[i] ?? 0) !== (pb[i] ?? 0)) return (pa[i] ?? 0) < (pb[i] ?? 0);
+  }
+  return false;
 }
 
 export interface Settings {
@@ -56,7 +69,8 @@ export interface CallView {
   peer_id: string;
   group_id: string | null;
   /** Everyone else in the call, how loud they are right now (0..1), and whether they put it on hold. */
-  participants: { id: string; level: number; held: boolean }[];
+  /** `muted`: you muted them (only you stop hearing them). */
+  participants: { id: string; level: number; held: boolean; muted: boolean }[];
   outgoing: boolean;
   status: CallStatus;
   muted: boolean;
@@ -172,6 +186,8 @@ export const acceptCall = (mode: "hold" | "end" = "hold") => invoke<void>("accep
 export const declineCall = () => invoke<void>("decline_call");
 export const hangUp = () => invoke<void>("hang_up");
 export const setMuted = (muted: boolean) => invoke<void>("set_muted", { muted });
+/** Stop or start hearing one person in the call (only you; they and others are unaffected). */
+export const setPeerMuted = (peerId: string, muted: boolean) => invoke<void>("set_peer_muted", { peerId, muted });
 export const getCalls = () => invoke<Calls>("get_calls");
 /** Switch between the call you're in and the one on hold. */
 export const swapCalls = () => invoke<void>("swap_calls");
@@ -244,6 +260,8 @@ export interface ShareView {
   mode: ShareMode;
   /** Outgoing: bitrate limit in kbit/s (0 = automatic, BITRATE_UNLIMITED = none). */
   bitrate_kbps: number;
+  /** Outgoing: the PC's sound is shared too. */
+  sound: boolean;
 }
 
 export const BITRATE_UNLIMITED = 4294967295;
@@ -277,6 +295,8 @@ export interface StreamStats {
   /** Viewer: packets lost on the connection so far, and its round-trip time. */
   lost_packets: number;
   rtt_ms: number;
+  /** Viewer: the share's sound is playing. */
+  sound: boolean;
 }
 export const shareStats = () => invoke<StreamStats | null>("share_stats");
 export const watchStats = (id: string) => invoke<StreamStats | null>("watch_stats", { id });
@@ -308,8 +328,18 @@ export const fmtMbps = (m: number) => (m < 10 ? m.toFixed(1) : String(Math.round
 
 /** The mode new shares start in: the one last chosen on the sharing bar. */
 export const preferredShareMode = (): ShareMode => (localStorage.getItem("shareMode") === "smooth" ? "smooth" : "sharp");
-export const startShare = (peerId: string) => invoke<ShareView>("start_share", { peerId, mode: preferredShareMode() });
-export const startGroupShare = (groupId: string) => invoke<ShareView>("start_group_share", { groupId, mode: preferredShareMode() });
+/** Whether new shares include the PC's sound: the last choice on the sharing bar. */
+export const preferredShareSound = () => localStorage.getItem("shareSound") === "on";
+export const startShare = (peerId: string) =>
+  invoke<ShareView>("start_share", { peerId, mode: preferredShareMode(), sound: preferredShareSound() });
+export const startGroupShare = (groupId: string) =>
+  invoke<ShareView>("start_group_share", { groupId, mode: preferredShareMode(), sound: preferredShareSound() });
+export const setShareSound = (on: boolean) => {
+  localStorage.setItem("shareSound", on ? "on" : "off");
+  return invoke<void>("set_share_sound", { on });
+};
+/** Volume of a watched share's sound, 0..1. */
+export const setWatchVolume = (id: string, volume: number) => invoke<void>("set_watch_volume", { id, volume });
 export const setShareMode = (mode: ShareMode) => {
   localStorage.setItem("shareMode", mode);
   return invoke<void>("set_share_mode", { mode });

@@ -62,6 +62,8 @@ pub struct PeerView {
     pub verified: bool,
     pub fingerprint: Option<String>,
     pub unread: u32,
+    /// The version they run, while online (None when offline or invisible).
+    pub version: Option<String>,
 }
 
 #[derive(Clone)]
@@ -81,6 +83,8 @@ pub struct Node {
 pub struct Media {
     pub audio: Arc<dyn AudioBackend>,
     pub screen: Arc<dyn ScreenSource>,
+    /// The PC's sound, shared with a screen (and played when watching one).
+    pub sound: Arc<dyn crate::sound::SoundBackend>,
 }
 
 /// Callbacks into the UI.
@@ -123,6 +127,7 @@ pub fn peer_views(found: Vec<discovery::Peer>, store: &Store) -> Vec<PeerView> {
                 // Invisible peers stay reachable but look offline (last seen: when we
                 // last connected, not their beacons).
                 online: p.online && !p.hidden,
+                version: (p.online && !p.hidden).then_some(p.version),
                 last_seen_secs: match k {
                     Some(k) if p.hidden => ((now - k.last_seen).max(0) / 1000) as u64,
                     _ => p.last_seen_secs,
@@ -147,6 +152,7 @@ pub fn peer_views(found: Vec<discovery::Peer>, store: &Store) -> Vec<PeerView> {
             known: true,
             verified: k.verified,
             fingerprint: Some(k.fingerprint),
+            version: None,
         });
     }
     out.sort_by(|a, b| b.online.cmp(&a.online).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
@@ -177,7 +183,8 @@ impl Node {
             on_group,
             on_group_message,
         } = events;
-        let Media { audio, screen: screen_source } = media;
+        let Media { audio, screen: screen_source, sound } = media;
+        let speaker = settings.output_device.clone();
         let devices = Devices {
             input: settings.input_device.clone(),
             output: settings.output_device.clone(),
@@ -207,7 +214,16 @@ impl Node {
                 on_call_log: Arc::from(on_call_log),
             },
         );
-        let screen = Screen::new(transport.clone(), store.clone(), disc.clone(), identity.id.clone(), screen_source, Arc::from(on_share));
+        let screen = Screen::new(
+            transport.clone(),
+            store.clone(),
+            disc.clone(),
+            identity.id.clone(),
+            screen_source,
+            sound,
+            speaker,
+            Arc::from(on_share),
+        );
         let groups = Groups::new(
             store.clone(),
             transport.clone(),
@@ -220,8 +236,11 @@ impl Node {
         let (c, f, v, sc, g) = (chat.clone(), files.clone(), voice.clone(), screen.clone(), groups.clone());
         let sc2 = screen.clone();
         let screen_stream: StreamHandler = Arc::new(move |from, send, recv| Box::pin(sc2.clone().serve(from, send, recv)));
-        let v2 = voice.clone();
-        let datagrams: DatagramHandler = Arc::new(move |from, d| v2.on_datagram(from, d));
+        let (v2, sc3) = (voice.clone(), screen.clone());
+        let datagrams: DatagramHandler = Arc::new(move |from, d| match d.first() {
+            Some(&crate::screen::DGRAM_SOUND) => sc3.on_sound(from, &d),
+            _ => v2.on_datagram(from, d),
+        });
         let updates = Updates::new(cfg.update_dir.clone(), cfg.release_key.clone(), cfg.version.clone(), transport.clone(), disc.clone(), Arc::from(on_update));
         let u2 = updates.clone();
         let update_stream: StreamHandler = Arc::new(move |from, send, recv| Box::pin(u2.clone().serve(from, send, recv)));
@@ -313,6 +332,8 @@ mod tests {
         group_views: Arc<Mutex<Vec<GroupView>>>,
         group_msgs: Arc<Mutex<Vec<GroupMessage>>>,
         played: Arc<Mutex<Vec<f32>>>,
+        /// Loudness (left, right) of each 20 ms of a watched share's sound that was played.
+        sound_played: Arc<Mutex<Vec<(f32, f32)>>>,
         downloads: PathBuf,
     }
 
@@ -408,13 +429,18 @@ mod tests {
             on_group: Box::new(move |x| gr.lock().unwrap().push(x.clone())),
             on_group_message: Box::new(move |x| gm.lock().unwrap().push(x.clone())),
         };
-        let media = Media { audio: Arc::new(FakeAudio { played: played.clone(), mic }), screen: Arc::new(crate::capture::FakeSource) };
+        let sound_played = Arc::new(Mutex::new(Vec::new()));
+        let media = Media {
+            audio: Arc::new(FakeAudio { played: played.clone(), mic }),
+            screen: Arc::new(crate::capture::FakeSource),
+            sound: Arc::new(crate::sound::FakeSound { played: sound_played.clone() }),
+        };
         let mut c = c;
         c.update_dir = downloads.with_extension("updates");
         let _ = std::fs::remove_dir_all(&c.update_dir);
         c.release_key = crate::update::tests::TEST_KEY.to_string();
         let node = Node::start(c, id, Arc::new(Store::memory()), settings, downloads.clone(), media, events).await.unwrap();
-        TestNode { node, inbox, transfers, calls, logs, shares, group_views, group_msgs, played, downloads }
+        TestNode { node, inbox, transfers, calls, logs, shares, group_views, group_msgs, played, sound_played, downloads }
     }
 
     fn test_file(name: &str, len: usize) -> (PathBuf, Vec<u8>) {
@@ -545,6 +571,52 @@ mod tests {
         assert!(a.node.voice.current().is_none() && b.node.voice.current().is_none());
     }
 
+    /// The sharer's sound reaches a watching viewer only when switched on, in stereo.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn share_sound_on_request() {
+        use crate::screen::Status;
+        let (ia, ib) = (ident(70), ident(71));
+        let a = start(cfg(26454, 26460), &ia, "A").await;
+        let b = start(cfg(26454, 26460), &ib, "B").await;
+        until("discovery", || a.node.disc.is_online(&ib.id) && b.node.disc.is_online(&ia.id)).await;
+        let share = a.node.screen.start_share(&ib.id, ShareMode::Sharp, BITRATE_AUTO, false).await.unwrap();
+        assert!(!share.sound);
+        until("offer", || b.last_share().is_some_and(|s| s.id == share.id && s.status == Status::Offered)).await;
+        let loud = |n: &TestNode| n.sound_played.lock().unwrap().iter().filter(|(l, r)| *l > 0.1 && *r > 0.1).count();
+
+        // On, but B isn't watching: nothing plays.
+        a.node.screen.set_sound(true);
+        until("sound shown", || a.last_share().is_some_and(|s| s.sound)).await;
+        sleep(Duration::from_millis(600)).await;
+        assert_eq!(loud(&b), 0, "not watching: not played");
+
+        // Watching: the stereo tone plays.
+        b.node.screen.watch(&share.id).unwrap();
+        until("sound plays", || loud(&b) > 10).await;
+        assert!(b.node.screen.watch_stats(&share.id).unwrap().sound, "the viewer knows sound is on");
+
+        // Off: it stops (silence is played until the speakers are freed).
+        a.node.screen.set_sound(false);
+        sleep(Duration::from_millis(500)).await;
+        let n = loud(&b);
+        sleep(Duration::from_millis(500)).await;
+        assert!(loud(&b) <= n + 2, "stopped after switching off");
+
+        // Volume 0, and stopping watching.
+        a.node.screen.set_sound(true);
+        until("again", || loud(&b) > n + 10).await;
+        b.node.screen.set_volume(&share.id, 0.0);
+        sleep(Duration::from_millis(300)).await;
+        let m = loud(&b);
+        sleep(Duration::from_millis(400)).await;
+        assert!(loud(&b) <= m + 2, "volume 0 is silent");
+        b.node.screen.unwatch(&share.id);
+        let len = b.sound_played.lock().unwrap().len();
+        sleep(Duration::from_millis(300)).await;
+        assert!(b.sound_played.lock().unwrap().len() <= len + 2, "the player stops with watching");
+        a.node.screen.stop_share();
+    }
+
     /// A viewer whose window doesn't keep up holds the sharer back (fewer frames encoded)
     /// instead of falling behind, and the pace recovers when it catches up.
     #[tokio::test(flavor = "multi_thread")]
@@ -554,7 +626,7 @@ mod tests {
         let a = start(cfg(45454, 45460), &ia, "A").await;
         let b = start(cfg(45454, 45460), &ib, "B").await;
         until("discovery", || a.node.disc.is_online(&ib.id) && b.node.disc.is_online(&ia.id)).await;
-        let share = a.node.screen.start_share(&ib.id, ShareMode::Sharp, BITRATE_AUTO).await.unwrap();
+        let share = a.node.screen.start_share(&ib.id, ShareMode::Sharp, BITRATE_AUTO, false).await.unwrap();
         until("offer", || b.last_share().is_some_and(|s| s.id == share.id && s.status == Status::Offered)).await;
         b.node.screen.watch(&share.id).unwrap();
         b.node.screen.set_packets(&share.id, true);
@@ -630,9 +702,9 @@ mod tests {
         let b = start(cfg(33454, 33460), &ib, "B").await;
         until("discovery", || a.node.disc.is_online(&ib.id) && b.node.disc.is_online(&ia.id)).await;
 
-        let share = a.node.screen.start_share(&ib.id, ShareMode::Sharp, BITRATE_AUTO).await.unwrap();
+        let share = a.node.screen.start_share(&ib.id, ShareMode::Sharp, BITRATE_AUTO, false).await.unwrap();
         assert_eq!(share.status, Status::Sharing);
-        assert!(a.node.screen.start_share(&ib.id, ShareMode::Sharp, BITRATE_AUTO).await.is_err(), "one share at a time");
+        assert!(a.node.screen.start_share(&ib.id, ShareMode::Sharp, BITRATE_AUTO, false).await.is_err(), "one share at a time");
         until("offer at B", || b.last_share().is_some_and(|s| s.id == share.id && s.status == Status::Offered)).await;
 
         b.node.screen.watch(&share.id).unwrap();
@@ -712,7 +784,7 @@ mod tests {
         assert!(a.node.screen.list().is_empty() && b.node.screen.list().is_empty());
 
         // The sharer vanishes without saying so (crash): the viewer notices and drops it.
-        let share2 = a.node.screen.start_share(&ib.id, ShareMode::Sharp, BITRATE_AUTO).await.unwrap();
+        let share2 = a.node.screen.start_share(&ib.id, ShareMode::Sharp, BITRATE_AUTO, false).await.unwrap();
         until("offer 2", || b.last_share().is_some_and(|s| s.id == share2.id && s.status == Status::Offered)).await;
         a.node.screen.forget_share_silently();
         until("stale share dropped", || {
@@ -742,7 +814,7 @@ mod tests {
         until("ringing", || b.call_status(VS::Ringing)).await;
         b.node.voice.accept(crate::voice::AcceptMode::Hold).await.unwrap();
         until("call active", || a.call_status(VS::Active) && b.call_status(VS::Active)).await;
-        let share = a.node.screen.start_share(&ib.id, ShareMode::Sharp, BITRATE_AUTO).await.unwrap();
+        let share = a.node.screen.start_share(&ib.id, ShareMode::Sharp, BITRATE_AUTO, false).await.unwrap();
         until("offer", || b.last_share().is_some_and(|s| s.status == SS::Offered)).await;
         b.node.screen.watch(&share.id).unwrap();
 
@@ -857,7 +929,7 @@ mod tests {
         a.node.voice.call(&ib.id).unwrap();
         until("ringing", || b.call_status(VS::Ringing)).await;
         b.node.voice.accept(crate::voice::AcceptMode::Hold).await.unwrap();
-        let share = a.node.screen.start_share(&ib.id, ShareMode::Sharp, BITRATE_AUTO).await.unwrap();
+        let share = a.node.screen.start_share(&ib.id, ShareMode::Sharp, BITRATE_AUTO, false).await.unwrap();
         until("offer", || b.node.screen.list().iter().any(|s| s.id == share.id)).await;
         b.node.screen.watch(&share.id).unwrap();
 
@@ -1148,7 +1220,7 @@ mod tests {
         until("group synced", || b.node.groups.list().unwrap().len() == 1 && c.node.groups.list().unwrap().len() == 1).await;
 
         // A presents to the group; B and C both watch the same encoded stream.
-        let share = a.node.screen.start_group_share(&g.id, ShareMode::Sharp, BITRATE_AUTO).await.unwrap();
+        let share = a.node.screen.start_group_share(&g.id, ShareMode::Sharp, BITRATE_AUTO, false).await.unwrap();
         assert_eq!(share.group_id.as_deref(), Some(g.id.as_str()));
         for n in [&b, &c] {
             until("offered", || n.last_share().is_some_and(|s| s.id == share.id && s.status == Status::Offered && s.group_id.is_some())).await;
@@ -1161,7 +1233,7 @@ mod tests {
         assert!(fb + fc > encoded, "one encoder feeds both viewers (encoded {encoded}, B got {fb}, C got {fc})");
 
         // B takes over: A's share stops for everyone, B's is offered to A and C.
-        let share_b = b.node.screen.start_group_share(&g.id, ShareMode::Sharp, BITRATE_AUTO).await.unwrap();
+        let share_b = b.node.screen.start_group_share(&g.id, ShareMode::Sharp, BITRATE_AUTO, false).await.unwrap();
         until("A stopped", || {
             a.shares.lock().unwrap().iter().any(|s| s.id == share.id && s.status == Status::Ended && s.reason.as_deref() == Some("Someone else started presenting."))
         })
@@ -1358,7 +1430,10 @@ mod tests {
         until("discovery", || all_online(&[(&a, &ia), (&b, &ib)])).await;
         let shown = a.node.peers().into_iter().find(|p| p.id == ib.id).expect("B is listed");
         assert!(!shown.online, "B looks offline");
-        assert!(b.node.peers().into_iter().find(|p| p.id == ia.id).is_some_and(|p| p.online), "B sees A");
+        assert_eq!(shown.version, None, "an invisible peer's version doesn't give it away");
+        let seen = b.node.peers().into_iter().find(|p| p.id == ia.id).expect("B sees A");
+        assert!(seen.online, "B sees A");
+        assert_eq!(seen.version.as_deref(), Some(env!("CARGO_PKG_VERSION")), "A's version is shown");
 
         a.node.chat.send(&ib.id, "hello").unwrap();
         until("message delivered", || b.inbox.lock().unwrap().iter().any(|m| m.text == "hello")).await;

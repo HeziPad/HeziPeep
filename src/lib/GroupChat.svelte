@@ -5,7 +5,7 @@
   import FileCard from "$lib/FileCard.svelte";
   import CallLogLine from "$lib/CallLogLine.svelte";
   import {
-    getCallLog, onCallLog, type CallLogEntry, getMessageWaiting, removeGroupMember, seen, cancelTransfer, joinGroupCall, startGroupShare, type CallView, type GroupCall, clock, day, getGroupMessages, getGroupTransfers, leaveGroup, markGroupRead, mergeGroupMessage,
+    olderVersion, getCallLog, onCallLog, type CallLogEntry, getMessageWaiting, removeGroupMember, seen, cancelTransfer, joinGroupCall, startGroupShare, type CallView, type GroupCall, clock, day, getGroupMessages, getGroupTransfers, leaveGroup, markGroupRead, mergeGroupMessage,
     mergeTransfer, onGroupMessage, onTransfer, renameGroup, sendGroupFiles, sendGroupMessage, size, type Group,
     type GroupMessage, type Peer, type SelfInfo, type Transfer,
   } from "$lib/api";
@@ -384,6 +384,11 @@
             <span class="avatar sm">{nameOf(m.id).slice(0, 1).toUpperCase()}<span class="dot" class:on={m.id === me?.id || p?.online}></span></span>
             <span>{nameOf(m.id)}</span>
             <span class="muted small">{m.id === me?.id ? "You" : presence(m.id)}</span>
+            {#if m.id === me?.id ? me?.version : p?.version}
+              {@const v = (m.id === me?.id ? me?.version : p?.version) ?? ""}
+              {@const old = !!me && m.id !== me.id && olderVersion(v, me.version)}
+              <span class="muted small" class:old title={old ? "An older version than yours: they haven't updated yet" : "HeziPeep version"}>v{v}</span>
+            {/if}
             {#if group.joined && m.id !== me?.id}
               <button class="link small danger remove" onclick={() => remove(m.id)}>Remove</button>
             {/if}
@@ -489,6 +494,7 @@
   .who { flex: 1; min-width: 0; }
   .name { font-weight: 600; font-size: 15px; }
   .members { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .old { color: #c77d00; font-weight: 600; }
   .avatar.group { border-radius: 10px; }
   .call { display: flex; align-items: center; gap: 6px; }
   .call:disabled { opacity: 0.5; }

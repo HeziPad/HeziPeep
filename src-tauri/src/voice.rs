@@ -94,6 +94,8 @@ pub struct ParticipantView {
     pub level: f32,
     /// They put this call on hold.
     pub held: bool,
+    /// We muted them (for us only).
+    pub muted: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -162,6 +164,8 @@ struct Call {
     /// Who the audio goes to: participants not holding the call.
     targets: Arc<Mutex<Vec<String>>>,
     muted: bool,
+    /// People we muted for ourselves.
+    silenced: HashSet<String>,
 }
 
 impl Call {
@@ -182,6 +186,7 @@ impl Call {
             left: HashMap::new(),
             targets: Arc::default(),
             muted: false,
+            silenced: HashSet::new(),
         };
         if !peer_id.is_empty() {
             c.add(peer_id);
@@ -198,6 +203,7 @@ impl Call {
                 id: id.clone(),
                 level: levels.get(id).copied().unwrap_or(0.0),
                 held: self.held_by.contains(id),
+                muted: self.silenced.contains(id),
             })
             .collect();
         participants.sort_by(|a, b| a.id.cmp(&b.id));
@@ -1093,6 +1099,27 @@ impl Voice {
         self.emit();
     }
 
+    /// Mute or unmute one person, for us only (they still hear us; others still hear them).
+    pub fn set_peer_muted(&self, peer: &str, muted: bool) {
+        let mut calls = self.0.calls.lock().unwrap();
+        for s in [Slot::Active, Slot::Held] {
+            let Some(c) = calls.slot(s).as_mut() else { continue };
+            if !c.participants.contains_key(peer) {
+                continue;
+            }
+            if muted {
+                c.silenced.insert(peer.to_string());
+            } else {
+                c.silenced.remove(peer);
+            }
+            if let Some(e) = &c.engine {
+                e.set_silenced(peer, muted);
+            }
+        }
+        drop(calls);
+        self.emit();
+    }
+
     /// Open the sound devices for the active call `id`.
     async fn start_audio(&self, id: &str) -> Result<()> {
         let (tag, targets, muted) = match self.0.calls.lock().unwrap().active.as_ref() {
@@ -1141,6 +1168,9 @@ impl Voice {
             let mut calls = self.0.calls.lock().unwrap();
             match calls.active.as_mut() {
                 Some(c) if Arc::ptr_eq(&c.tag, &this_call) && c.status != Status::Ended && c.engine.is_none() => {
+                    for p in &c.silenced {
+                        engine.set_silenced(p, true);
+                    }
                     c.engine = Some(engine);
                     c.audio = Some(guard);
                     c.status = Status::Active;

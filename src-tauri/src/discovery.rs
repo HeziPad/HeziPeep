@@ -89,6 +89,8 @@ pub struct Peer {
     pub hidden: bool,
     /// The newer installer they can pass on, if any.
     pub update: Option<String>,
+    /// The version they run.
+    pub version: String,
     pub via: Via,
     pub last_seen_secs: u64,
 }
@@ -410,6 +412,7 @@ impl Inner {
             online: e.online,
             hidden: e.info.hidden,
             update: e.info.update.clone(),
+            version: e.info.version.clone(),
             via: e.via,
             last_seen_secs: (now - e.last_seen).as_secs(),
         }

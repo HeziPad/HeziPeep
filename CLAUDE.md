@@ -87,7 +87,8 @@ not `tauri.conf.json`, and only after `AppState` is managed, because the page ca
     `node.rs` (handlers must not block).
   - Raw streams: kind byte then a custom protocol — `KIND_FILE = 2` (`files.rs`), `KIND_SCREEN = 3`
     (`screen.rs`), registered as `StreamHandler`s in `node.rs`.
-  - Datagrams: voice only, `[1][call tag u32][seq u32][opus]`.
+  - Datagrams: voice `[1][call tag u32][seq u32][opus]` (+ keepalive `[2][tag]`), and a screen
+    share's sound `[3][share tag u32][seq u32][stereo opus]` (routed in `node.rs`; old versions drop 3).
   Adding a feature = new `Request` variants and/or a new stream kind + handler registration in `node.rs`.
 - `store.rs`: SQLite (`known_peers`, `messages`, `transfers`); state changes go through
   conditional `transition(from → to)` so concurrent tasks can't overwrite final states.
@@ -156,6 +157,18 @@ not `tauri.conf.json`, and only after `AppState` is managed, because the page ca
   `screen_frame` (decoded in Rust, raw `[seq,w,h u32 LE][Y][U][V]`, WebGL2). That raw path costs ~50 ms
   per 1920×1200 frame through WebView2's IPC, which capped viewers at ~18 fps. Headless Chrome
   (`--disable-gpu`) decodes our stream: `dump_packets` test writes one.
+
+- Share sound (`sound.rs`, optional, off by default, toggled on the sharing bar): everything the
+  sharer's PC plays (the user chose that over excluding HeziPeep's own sounds, so a call's voices
+  are included). Windows = cpal opening the default output device as an input stream (WASAPI
+  loopback); Linux = PipeWire stream with `stream.capture.sink=true`. Stereo Opus 128 kbit/s, 20 ms,
+  sent to each watcher (`Shared.watchers`) only while on and watched. Viewer: `Player` (reuses
+  `audio::JitterBuffer`) on a cpal output stream for the Settings speaker, opened on the first
+  packet and closed after 3 s without packets. Volume/mute in the viewer window. `SoundBackend` is
+  injected via `Media.sound` (`FakeSound` in tests). Calls: you can mute a person for yourself
+  (`Engine::set_silenced`; they are still decoded so they stay in step).
+- Versions: the window title has ours; beacons carry `PeerInfo.version`, shown in chat headers and
+  group member lists (highlighted when older; hidden for invisible peers).
 
 **UI** (`src/`): one SvelteKit SPA (adapter-static, `ssr = false`). `src/routes/+page.svelte` is the
 main window; `src/lib/api.ts` wraps every command/event and holds shared types and helpers.

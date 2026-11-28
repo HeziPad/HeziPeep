@@ -6,7 +6,7 @@
   import CallLogLine from "$lib/CallLogLine.svelte";
   import {
     clock, day, getCallLog, onCallLog, type CallLogEntry, getMessages, mergeMessage, mergeTransfer, getTransfers, markRead, onMessage, onTransfer, osLabel, seen, sendFiles, sendMessage,
-    setVerified, startCall, startShare, viaLabel, type Message, type Peer, type SelfInfo, type Transfer,
+    olderVersion, setVerified, startCall, startShare, viaLabel, type Message, type Peer, type SelfInfo, type Transfer,
   } from "$lib/api";
 
   /** `canCall`: false while you already have a call going and another on hold. */
@@ -244,6 +244,10 @@
       </div>
       <div class="status muted small" class:on={peer.online}>
         {peer.online ? "Online" : `Offline · last seen ${seen(peer.last_seen_secs)}`}
+        {#if peer.version}
+          {@const old = me ? olderVersion(peer.version, me.version) : false}
+          · <span class:old title={old ? `They run an older version than yours (${me?.version}): they haven't updated yet` : "The HeziPeep version they run"}>v{peer.version}{old ? " (older)" : ""}</span>
+        {/if}
       </div>
     </div>
     <button class="ghost call" disabled={!canCall} onclick={callPeer}
@@ -264,6 +268,7 @@
       <dl>
         <dt>Address</dt><dd class="mono">{peer.addr || "Not currently on the network"}</dd>
         <dt>System</dt><dd>{osLabel(peer.os)}</dd>
+        <dt>Version</dt><dd>{peer.version ?? "Known while they're online"}</dd>
         {#if peer.via}<dt>Found by</dt><dd>{viaLabel[peer.via]}</dd>{/if}
         <dt>Device ID</dt><dd class="mono">{peer.id}</dd>
         <dt>Their fingerprint</dt>
@@ -362,6 +367,7 @@
   .status.on { color: var(--ok); }
   .badge { font-size: 11px; font-weight: 600; padding: 1px 7px; border-radius: 999px; }
   .badge.ok { background: color-mix(in srgb, var(--ok) 15%, transparent); color: var(--ok); }
+  .old { color: #c77d00; font-weight: 600; }
 
   .info { padding: 14px 20px; border-bottom: 1px solid var(--line); background: var(--panel); }
   .info dl { margin: 0 0 10px; }

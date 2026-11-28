@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { elapsed, endHeldCall, hangUp, ringGroupMember, setMuted, swapCalls, type CallView } from "$lib/api";
+  import { elapsed, endHeldCall, hangUp, ringGroupMember, setMuted, setPeerMuted, swapCalls, type CallView } from "$lib/api";
 
   /**
    * `call`: the call you're talking in (may be null while only a held call is left).
@@ -97,10 +97,16 @@
     {#if call.group_id && call.participants.length}
       <ul class="people" aria-label="In the call">
         {#each call.participants as p (p.id)}
-          <li class:speaking={p.level > 0.05 && !p.held} class:onhold={p.held} title={p.held ? `${nameOf(p.id)} (on hold)` : nameOf(p.id)}>
-            <span class="avatar sm">{nameOf(p.id).slice(0, 1).toUpperCase()}</span>
-            <span class="pname">{nameOf(p.id)}</span>
-            {#if p.held}<span class="badge" aria-label="on hold">❚❚</span>{/if}
+          <li class:speaking={p.level > 0.05 && !p.held && !p.muted} class:onhold={p.held} class:silenced={p.muted}>
+            <button class="chip" onclick={() => run(() => setPeerMuted(p.id, !p.muted))} aria-pressed={p.muted}
+              title={`${nameOf(p.id)}${p.held ? " (on hold)" : ""} · ${p.muted ? "muted for you: click to hear them again" : "click to mute them (only for you)"}`}>
+              <span class="avatar sm">{nameOf(p.id).slice(0, 1).toUpperCase()}</span>
+              <span class="pname">{nameOf(p.id)}</span>
+              {#if p.held}<span class="badge" aria-label="on hold">❚❚</span>{/if}
+              {#if p.muted}
+                <svg class="mutedicon" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" aria-label="muted for you"><path d="M11 5 6 9H2v6h4l5 4V5zM23 9l-6 6M17 9l6 6" /></svg>
+              {/if}
+            </button>
           </li>
         {/each}
       </ul>
@@ -142,6 +148,18 @@
             </div>
           {/if}
         </div>
+      {/if}
+      {#if !call.group_id && call.participants.length === 1 && call.status === "active"}
+        {@const p = call.participants[0]}
+        <button class="round" class:on={p.muted} onclick={() => run(() => setPeerMuted(p.id, !p.muted))} aria-pressed={p.muted}
+          title={p.muted ? `Hear ${nameOf(p.id)} again` : `Mute ${nameOf(p.id)} (only for you; they still hear you)`}>
+          {#if p.muted}
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><path d="M11 5 6 9H2v6h4l5 4V5zM23 9l-6 6M17 9l6 6" /></svg>
+          {:else}
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><path d="M11 5 6 9H2v6h4l5 4V5zM15.5 8.5a5 5 0 0 1 0 7M19 5a10 10 0 0 1 0 14" /></svg>
+          {/if}
+          <span class="sr">{p.muted ? `Hear ${nameOf(p.id)} again` : `Mute ${nameOf(p.id)}`}</span>
+        </button>
       {/if}
       {#if !noMic && (call.status === "active" || call.status === "connecting")}
         <button class="round" class:on={call.muted} onclick={() => setMuted(!call.muted)}
@@ -197,6 +215,9 @@
   .people { list-style: none; display: flex; gap: 10px; margin: 0; padding: 0; overflow-x: auto; max-width: 45%; }
   .people li { display: flex; align-items: center; gap: 5px; font-size: 12.5px; }
   .people li.onhold { opacity: 0.55; }
+  .people .chip { display: flex; align-items: center; gap: 5px; padding: 0; border: 0; background: none; color: inherit; font: inherit; cursor: pointer; }
+  .people li.silenced .pname { text-decoration: line-through; opacity: 0.7; }
+  .mutedicon { color: #d64545; }
   .people .avatar.sm { width: 24px; height: 24px; font-size: 11px; box-shadow: 0 0 0 2px transparent; transition: box-shadow 0.15s; }
   .people li.speaking .avatar.sm { box-shadow: 0 0 0 2px var(--ok); }
   .badge { font-size: 9px; color: var(--muted); }

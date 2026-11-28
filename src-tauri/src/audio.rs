@@ -9,7 +9,7 @@ use anyhow::{anyhow, Result};
 use opus::{Application, Bitrate, Channels, Decoder, Encoder};
 use sonora::config::{EchoCanceller, GainController2, NoiseSuppression};
 use sonora::{AudioProcessing, Config, StreamConfig};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -225,6 +225,9 @@ struct PlayState {
     sources: HashMap<String, Source>,
     /// Mixed audio not yet given to the echo canceller (it takes 10 ms at a time).
     render: Vec<f32>,
+    /// Speakers the user muted for themselves: still decoded (so they stay in step),
+    /// not played.
+    silenced: HashSet<String>,
 }
 
 /// Keep loud mixes from clipping harshly: linear up to 0.8, then a soft knee towards 1.
@@ -287,7 +290,7 @@ impl Engine {
         });
         Ok(Self {
             capture: Mutex::new(CaptureState { pending: Vec::with_capacity(4096), frame: Vec::with_capacity(FRAME), encoder, seq: 0, out: vec![0; MAX_PACKET] }),
-            play: Mutex::new(PlayState { sources: HashMap::new(), render: Vec::with_capacity(4096) }),
+            play: Mutex::new(PlayState { sources: HashMap::new(), render: Vec::with_capacity(4096), silenced: HashSet::new() }),
             apm,
             send,
             muted: AtomicBool::new(false),
@@ -372,17 +375,34 @@ impl Engine {
     }
 
     /// Fill `out` with the mix of all speakers (mono, 48 kHz).
+    /// Stop or start playing one speaker (only for us; they still hear us).
+    pub fn set_silenced(&self, source: &str, silenced: bool) {
+        let mut st = self.play.lock().unwrap();
+        if silenced {
+            st.silenced.insert(source.to_string());
+        } else {
+            st.silenced.remove(source);
+        }
+    }
+
     pub fn playout(&self, out: &mut [f32]) {
         let mut st = self.play.lock().unwrap();
         out.fill(0.0);
         let n = out.len();
-        for src in st.sources.values_mut() {
+        let PlayState { sources, silenced, .. } = &mut *st;
+        let mut mixed = 0;
+        for (id, src) in sources.iter_mut() {
             src.fill(n);
-            for (o, s) in out.iter_mut().zip(src.pcm.drain(..n)) {
+            let pcm = src.pcm.drain(..n);
+            if silenced.contains(id) {
+                continue;
+            }
+            mixed += 1;
+            for (o, s) in out.iter_mut().zip(pcm) {
                 *o += s;
             }
         }
-        if st.sources.len() > 1 {
+        if mixed > 1 {
             out.iter_mut().for_each(|s| *s = soft_clip(*s));
         }
         // The echo canceller must hear exactly what the speakers play.
@@ -586,6 +606,28 @@ mod tests {
 
         receiver.remove_source("a");
         assert_eq!(receiver.levels().len(), 1);
+    }
+
+    #[test]
+    fn muted_speaker_is_not_played() {
+        let receiver = Arc::new(Engine::new(false, Box::new(|_, _| {})).unwrap());
+        let r = receiver.clone();
+        let sender = Engine::new(false, Box::new(move |seq, pkt| r.receive("a", seq, pkt))).unwrap();
+        let mut buf = vec![0f32; FRAME_10MS];
+        let mut run = |frames: usize, from: usize| {
+            let mut played = Vec::new();
+            for i in from..from + frames {
+                sender.capture(&tone(FRAME_10MS, i * FRAME_10MS));
+                receiver.playout(&mut buf);
+                played.extend_from_slice(&buf);
+            }
+            rms(&played[played.len() / 2..])
+        };
+        assert!(run(200, 0) > 0.05, "heard");
+        receiver.set_silenced("a", true);
+        assert!(run(100, 200) < 0.001, "muted for us");
+        receiver.set_silenced("a", false);
+        assert!(run(100, 300) > 0.05, "heard again, without a gap to catch up");
     }
 
     #[test]

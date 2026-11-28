@@ -57,7 +57,7 @@ fn tidy(mut v: Vec<DeviceInfo>) -> Vec<DeviceInfo> {
     v
 }
 
-fn pick(id: &str, input: bool) -> Result<Device> {
+pub(crate) fn pick(id: &str, input: bool) -> Result<Device> {
     let host = cpal::default_host();
     if !id.is_empty() {
         if let Ok(parsed) = id.parse() {
@@ -75,7 +75,7 @@ fn pick(id: &str, input: bool) -> Result<Device> {
 }
 
 /// Prefer 48 kHz (no resampling) and a 10 ms buffer when the device allows it.
-fn choose_config(dev: &Device, input: bool) -> Result<(StreamConfig, SampleFormat)> {
+pub(crate) fn choose_config(dev: &Device, input: bool) -> Result<(StreamConfig, SampleFormat)> {
     let default = if input { dev.default_input_config()? } else { dev.default_output_config()? };
     let ranges: Vec<_> = if input {
         dev.supported_input_configs()?.collect()

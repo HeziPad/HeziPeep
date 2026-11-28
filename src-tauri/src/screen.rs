@@ -18,6 +18,7 @@ use crate::discovery::Discovery;
 use crate::group::is_joined;
 use crate::store::Store;
 use crate::transport::{Request, Response, Transport, KIND_SCREEN};
+use crate::sound::{Player, SoundBackend, SoundEncoder};
 use crate::video::{ShareMode, VideoDecoder, VideoEncoder};
 use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize};
@@ -59,6 +60,12 @@ const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_WAIT_FOR_VIEWERS: Duration = Duration::from_millis(250);
 /// Keyframes asked for by viewers are made at most this often (they are large).
 const MIN_KEY_GAP: Duration = Duration::from_millis(500);
+/// QUIC datagram kind for a share's sound: `[3][share tag u32][seq u32][opus]`. Older
+/// versions drop it (voice only takes kinds 1 and 2).
+pub const DGRAM_SOUND: u8 = 3;
+/// A share's sound stops playing (and frees the speakers) this long after its last packet.
+const SOUND_IDLE: Duration = Duration::from_secs(3);
+
 /// Two members who start presenting within this time: the larger share id stays.
 const TAKEOVER_GRACE: Duration = Duration::from_secs(2);
 
@@ -89,6 +96,8 @@ pub struct ShareView {
     pub mode: ShareMode,
     /// Outgoing: bitrate limit in kbit/s (`video::BITRATE_AUTO` / `BITRATE_UNLIMITED`).
     pub bitrate_kbps: u32,
+    /// Outgoing: the PC's sound is shared too.
+    pub sound: bool,
 }
 
 /// Running totals for the stats line; the UI turns them into rates once a second.
@@ -134,6 +143,7 @@ impl Stats {
             wait_us: l(&self.wait_us),
             lost_packets: 0,
             rtt_ms: 0.0,
+            sound: false,
         }
     }
 }
@@ -153,6 +163,8 @@ pub struct StatsView {
     /// Viewer: packets the connection lost so far, and its round-trip time.
     pub lost_packets: u64,
     pub rtt_ms: f64,
+    /// Viewer: the share's sound is playing.
+    pub sound: bool,
 }
 
 pub type OnShare = Arc<dyn Fn(&ShareView) + Send + Sync>;
@@ -190,6 +202,10 @@ struct Shared {
     smooth: AtomicBool,
     /// Bitrate limit in kbit/s; can change while sharing.
     kbps: AtomicU32,
+    /// Share the PC's sound too; can change while sharing.
+    sound: AtomicBool,
+    /// Who is watching (peer id → open streams), for the sound datagrams.
+    watchers: Mutex<HashMap<String, usize>>,
     stats: Stats,
 }
 
@@ -211,6 +227,7 @@ struct Outgoing {
     shared: Arc<Shared>,
     _encoder: AbortOnDrop,
     _counter: AbortOnDrop,
+    _sound: AbortOnDrop,
     _capture: Capture,
 }
 
@@ -222,6 +239,16 @@ struct Incoming {
     latest: Arc<Mutex<Option<Arc<Vec<u8>>>>>,
     stats: Arc<Stats>,
     packets: Arc<Packets>,
+    /// The share's sound, while it is coming in.
+    sound: Option<IncomingSound>,
+    /// Volume for its sound, 0..=1.
+    volume: f32,
+}
+
+struct IncomingSound {
+    player: Arc<Player>,
+    /// The open speakers (set once the device opened).
+    _out: Option<Box<dyn Send>>,
 }
 
 /// Encoded frames for a viewer window that decodes them itself (WebCodecs). Handing it a
@@ -297,6 +324,9 @@ struct Inner {
     disc: Discovery,
     me: String,
     source: Arc<dyn ScreenSource>,
+    sound: Arc<dyn SoundBackend>,
+    /// Speakers for shares' sound (device id; "" = default).
+    speaker: Mutex<String>,
     on_share: OnShare,
     outgoing: Mutex<Option<Outgoing>>,
     /// Guards against starting two shares while the system picker is open.
@@ -493,13 +523,25 @@ async fn encode_loop(shared: Arc<Shared>, mut frames: watch::Receiver<Option<Arc
 }
 
 impl Screen {
-    pub fn new(transport: Transport, store: Arc<Store>, disc: Discovery, me: String, source: Arc<dyn ScreenSource>, on_share: OnShare) -> Self {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        transport: Transport,
+        store: Arc<Store>,
+        disc: Discovery,
+        me: String,
+        source: Arc<dyn ScreenSource>,
+        sound: Arc<dyn SoundBackend>,
+        speaker: String,
+        on_share: OnShare,
+    ) -> Self {
         Self(Arc::new(Inner {
             transport,
             store,
             disc,
             me,
             source,
+            sound,
+            speaker: Mutex::new(speaker),
             on_share,
             outgoing: Mutex::new(None),
             starting: AtomicBool::new(false),
@@ -515,6 +557,12 @@ impl Screen {
             loop {
                 tokio::time::sleep(PING_EVERY).await;
                 s.offer_to_group();
+                // Free the speakers of shares whose sound stopped.
+                for i in s.0.incoming.lock().unwrap().values_mut() {
+                    if i.sound.as_ref().is_some_and(|x| x.player.idle() > SOUND_IDLE) {
+                        i.sound = None;
+                    }
+                }
                 let list: Vec<(String, String)> =
                     s.0.incoming.lock().unwrap().iter().map(|(id, i)| (id.clone(), i.peer_id.clone())).collect();
                 for (id, peer) in list {
@@ -570,6 +618,7 @@ impl Screen {
                 viewers: 0,
                 mode: ShareMode::default(),
                 bitrate_kbps: 0,
+                sound: false,
             });
         }
     }
@@ -621,6 +670,7 @@ impl Screen {
             viewers: o.shared.viewers.load(Ordering::SeqCst),
             mode: o.shared.mode(),
             bitrate_kbps: o.shared.kbps.load(Ordering::SeqCst),
+            sound: o.shared.sound.load(Ordering::SeqCst),
         })
     }
 
@@ -635,6 +685,7 @@ impl Screen {
             viewers: 0,
             mode: ShareMode::default(),
             bitrate_kbps: 0,
+            sound: false,
         })
     }
 
@@ -649,17 +700,17 @@ impl Screen {
     // ---- sharing ----
 
     /// Ask the system which screen or window to share, then offer it to the peer.
-    pub async fn start_share(&self, peer_id: &str, mode: ShareMode, kbps: u32) -> Result<ShareView> {
-        self.start_sharing(peer_id, None, mode, kbps).await
+    pub async fn start_share(&self, peer_id: &str, mode: ShareMode, kbps: u32, sound: bool) -> Result<ShareView> {
+        self.start_sharing(peer_id, None, mode, kbps, sound).await
     }
 
     /// Ask the system which screen or window to share, then offer it to the whole group.
-    pub async fn start_group_share(&self, group_id: &str, mode: ShareMode, kbps: u32) -> Result<ShareView> {
+    pub async fn start_group_share(&self, group_id: &str, mode: ShareMode, kbps: u32, sound: bool) -> Result<ShareView> {
         match self.0.store.group(group_id)? {
             Some(g) if is_joined(&g, &self.0.me) => {}
             _ => bail!("You're not in this group."),
         }
-        self.start_sharing("", Some(group_id.to_string()), mode, kbps).await
+        self.start_sharing("", Some(group_id.to_string()), mode, kbps, sound).await
     }
 
     /// Switch the current share between sharp and smooth (the next frame starts a new
@@ -688,7 +739,32 @@ impl Screen {
         self.0.outgoing.lock().unwrap().as_ref().map(|o| o.shared.stats.view())
     }
 
-    async fn start_sharing(&self, peer_id: &str, group_id: Option<String>, mode: ShareMode, kbps: u32) -> Result<ShareView> {
+    /// Share the PC's sound with the current share, or stop.
+    pub fn set_sound(&self, on: bool) {
+        let shared = self.0.outgoing.lock().unwrap().as_ref().map(|o| o.shared.clone());
+        let Some(shared) = shared else { return };
+        shared.sound.store(on, Ordering::SeqCst);
+        if let Some(v) = self.outgoing_view() {
+            self.emit(v);
+        }
+    }
+
+    /// Speakers for shares' sound (from Settings).
+    pub fn set_speaker(&self, device: &str) {
+        *self.0.speaker.lock().unwrap() = device.to_string();
+    }
+
+    /// Volume of a watched share's sound, 0..=1.
+    pub fn set_volume(&self, id: &str, volume: f32) {
+        if let Some(i) = self.0.incoming.lock().unwrap().get_mut(id) {
+            i.volume = volume.clamp(0.0, 1.0);
+            if let Some(x) = &i.sound {
+                x.player.set_volume(i.volume);
+            }
+        }
+    }
+
+    async fn start_sharing(&self, peer_id: &str, group_id: Option<String>, mode: ShareMode, kbps: u32, sound: bool) -> Result<ShareView> {
         if self.0.outgoing.lock().unwrap().is_some() {
             bail!("You're already sharing your screen.");
         }
@@ -711,9 +787,12 @@ impl Screen {
             frames: AtomicU64::new(0),
             smooth: AtomicBool::new(mode == ShareMode::Smooth),
             kbps: AtomicU32::new(kbps),
+            sound: AtomicBool::new(sound),
+            watchers: Mutex::default(),
             stats: Stats::default(),
         });
         let encoder = tokio::spawn(encode_loop(shared.clone(), capture.frames.clone(), stop.subscribe()));
+        let sound_task = tokio::spawn(sound_loop(self.clone(), shared.clone(), share_tag(&id), stop.subscribe()));
         // Count captured frames (the encoder only sees the newest one).
         let counter = {
             let (mut rx, sh) = (capture.frames.clone(), shared.clone());
@@ -738,6 +817,7 @@ impl Screen {
                 shared,
                 _encoder: AbortOnDrop(encoder),
                 _counter: AbortOnDrop(counter),
+                _sound: AbortOnDrop(sound_task),
                 _capture: capture,
             });
         }
@@ -842,6 +922,7 @@ impl Screen {
             viewers: 0,
             mode: ShareMode::default(),
             bitrate_kbps: 0,
+            sound: false,
         });
         let mut tell = out.offered.clone();
         if !out.peer_id.is_empty() {
@@ -886,6 +967,7 @@ impl Screen {
         let mut encoded = shared.encoded.subscribe();
         shared.want_key.store(true, Ordering::SeqCst);
         shared.viewers.fetch_add(1, Ordering::SeqCst);
+        *shared.watchers.lock().unwrap().entry(from.clone()).or_insert(0) += 1;
         if let Some(v) = self.outgoing_view() {
             self.emit(v);
         }
@@ -960,6 +1042,15 @@ impl Screen {
         .await;
         let _ = send.finish();
         shared.viewers.fetch_sub(1, Ordering::SeqCst);
+        {
+            let mut w = shared.watchers.lock().unwrap();
+            if let Some(n) = w.get_mut(&from) {
+                *n -= 1;
+                if *n == 0 {
+                    w.remove(&from);
+                }
+            }
+        }
         if let Some(v) = self.outgoing_view() {
             self.emit(v);
         }
@@ -1000,6 +1091,8 @@ impl Screen {
             latest: Arc::default(),
             stats: Arc::default(),
             packets: Arc::default(),
+            sound: None,
+            volume: 1.0,
         });
         if let Some(v) = self.incoming_view(&id) {
             self.emit(v);
@@ -1037,6 +1130,7 @@ impl Screen {
                 match inc.get_mut(&id2) {
                     Some(i) => {
                         i.watching = None;
+                        i.sound = None;
                         true
                     }
                     None => false,
@@ -1068,7 +1162,10 @@ impl Screen {
     }
 
     pub fn unwatch(&self, id: &str) {
-        let h = self.0.incoming.lock().unwrap().get_mut(id).and_then(|i| i.watching.take());
+        let h = self.0.incoming.lock().unwrap().get_mut(id).and_then(|i| {
+            i.sound = None;
+            i.watching.take()
+        });
         if let Some(h) = h {
             h.abort();
             if let Some(v) = self.incoming_view(id) {
@@ -1193,6 +1290,50 @@ impl Screen {
         }
     }
 
+    /// A sound datagram from a sharer (`DGRAM_SOUND`). Played only while watching.
+    pub fn on_sound(&self, from: &str, d: &[u8]) {
+        if d.len() < 10 {
+            return;
+        }
+        let tag = u32::from_be_bytes([d[1], d[2], d[3], d[4]]);
+        let seq = u32::from_be_bytes([d[5], d[6], d[7], d[8]]);
+        let opened = {
+            let mut inc = self.0.incoming.lock().unwrap();
+            let Some((id, i)) = inc
+                .iter_mut()
+                .find(|(id, i)| i.peer_id == from && i.watching.is_some() && share_tag(id) == tag)
+            else {
+                return;
+            };
+            match &i.sound {
+                Some(x) => {
+                    x.player.receive(seq, &d[9..]);
+                    None
+                }
+                None => {
+                    let Ok(player) = Player::new(i.volume) else { return };
+                    let player = Arc::new(player);
+                    player.receive(seq, &d[9..]);
+                    i.sound = Some(IncomingSound { player: player.clone(), _out: None });
+                    Some((id.clone(), player))
+                }
+            }
+        };
+        // Open the speakers off this task (it can take a moment).
+        if let Some((id, player)) = opened {
+            let (s, backend, speaker) = (self.clone(), self.0.sound.clone(), self.0.speaker.lock().unwrap().clone());
+            tokio::task::spawn_blocking(move || match backend.play(&speaker, player.clone()) {
+                Ok(out) => {
+                    let mut inc = s.0.incoming.lock().unwrap();
+                    if let Some(x) = inc.get_mut(&id).and_then(|i| i.sound.as_mut()).filter(|x| Arc::ptr_eq(&x.player, &player)) {
+                        x._out = Some(out);
+                    }
+                }
+                Err(e) => log::warn!("can't play the shared sound: {e:#}"),
+            });
+        }
+    }
+
     /// Have the viewer window decode the video itself (`on`), or get decoded pictures
     /// from `frame`. Either way it starts over at the next keyframe.
     pub fn set_packets(&self, id: &str, on: bool) {
@@ -1247,7 +1388,9 @@ impl Screen {
         let (mut v, peer) = {
             let inc = self.0.incoming.lock().unwrap();
             let i = inc.get(id)?;
-            (i.stats.view(), i.peer_id.clone())
+            let mut v = i.stats.view();
+            v.sound = i.sound.as_ref().is_some_and(|x| x.player.idle() < Duration::from_secs(1));
+            (v, i.peer_id.clone())
         };
         if let Some((lost, rtt)) = self.0.transport.path_stats(&peer) {
             v.lost_packets = lost;
@@ -1270,6 +1413,65 @@ struct AbortOnDrop(tokio::task::JoinHandle<()>);
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
         self.0.abort();
+    }
+}
+
+/// Identifies a share in sound datagrams: the first 4 bytes of its id.
+fn share_tag(id: &str) -> u32 {
+    id.get(..8).and_then(|h| u32::from_str_radix(h, 16).ok()).unwrap_or(0)
+}
+
+/// Capture, encode and send the PC's sound while it is switched on and someone watches.
+async fn sound_loop(screen: Screen, shared: Arc<Shared>, tag: u32, mut stop: watch::Receiver<bool>) {
+    let (backend, transport) = (screen.0.sound.clone(), screen.0.transport.clone());
+    let wanted = |s: &Shared| s.sound.load(Ordering::SeqCst) && !s.watchers.lock().unwrap().is_empty();
+    let mut seq = 0u32;
+    loop {
+        // Off, or nobody watching.
+        while !wanted(&shared) {
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+                _ = stop.changed() => return,
+            }
+        }
+        let b = backend.clone();
+        let mut cap = match tokio::task::spawn_blocking(move || b.capture()).await {
+            Ok(Ok(c)) => c,
+            Ok(Err(e)) => {
+                log::warn!("can't share the sound: {e:#}");
+                shared.sound.store(false, Ordering::SeqCst);
+                if let Some(mut v) = screen.outgoing_view() {
+                    v.reason = Some(format!("The sound can't be shared: {e}"));
+                    screen.emit(v);
+                }
+                continue;
+            }
+            Err(_) => return,
+        };
+        let mut enc = match SoundEncoder::new() {
+            Ok(e) => e,
+            Err(e) => return log::warn!("{e:#}"),
+        };
+        while wanted(&shared) {
+            let frame = tokio::select! {
+                f = cap.frames.recv() => f,
+                _ = stop.changed() => return,
+                _ = tokio::time::sleep(Duration::from_millis(200)) => continue,
+            };
+            let Some(frame) = frame else { break }; // the capture ended
+            let Ok(pkt) = enc.encode(&frame) else { continue };
+            seq = seq.wrapping_add(1);
+            let mut b = Vec::with_capacity(9 + pkt.len());
+            b.push(DGRAM_SOUND);
+            b.extend_from_slice(&tag.to_be_bytes());
+            b.extend_from_slice(&seq.to_be_bytes());
+            b.extend_from_slice(&pkt);
+            let b = bytes::Bytes::from(b);
+            let to: Vec<String> = shared.watchers.lock().unwrap().keys().cloned().collect();
+            for p in to {
+                let _ = transport.send_datagram(&p, b.clone());
+            }
+        }
     }
 }
 
