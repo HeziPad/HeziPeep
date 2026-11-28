@@ -28,6 +28,9 @@ pub struct Settings {
     pub do_not_disturb: bool,
     /// Appear offline to others; messages and calls still work.
     pub invisible: bool,
+    /// Bitrate limit for new screen shares in kbit/s: 0 = automatic (about 5 Mbit/s at
+    /// 1080p), `u32::MAX` = no limit.
+    pub screen_bitrate_kbps: u32,
 }
 
 impl Default for Settings {
@@ -44,6 +47,7 @@ impl Default for Settings {
             voice_processing: true,
             do_not_disturb: false,
             invisible: false,
+            screen_bitrate_kbps: crate::video::BITRATE_AUTO,
         }
     }
 }
@@ -74,6 +78,10 @@ impl Settings {
         }
         if self.display_name.chars().count() > 64 {
             bail!("Your name can be at most 64 characters.");
+        }
+        use crate::video::{BITRATE_AUTO, BITRATE_UNLIMITED};
+        if !matches!(self.screen_bitrate_kbps, BITRATE_AUTO | BITRATE_UNLIMITED | 500..=200_000) {
+            bail!("The screen sharing bitrate must be between 0.5 and 200 Mbit/s.");
         }
         self.scan_ranges = dedupe(self.scan_ranges);
         for r in &self.scan_ranges {
@@ -132,6 +140,13 @@ mod tests {
         let base = Settings::default();
         assert!(Settings { display_name: " ".into(), ..base.clone() }.normalized().is_err());
         assert!(Settings { scan_ranges: vec!["10.0.0.0/8".into()], ..base.clone() }.normalized().is_err());
-        assert!(Settings { manual_peers: vec!["host:notaport".into()], ..base }.normalized().is_err());
+        assert!(Settings { manual_peers: vec!["host:notaport".into()], ..base.clone() }.normalized().is_err());
+        assert!(Settings { screen_bitrate_kbps: 100, ..base.clone() }.normalized().is_err());
+        for kbps in [0, 2_000, 50_000, u32::MAX] {
+            assert!(Settings { screen_bitrate_kbps: kbps, ..base.clone() }.normalized().is_ok());
+        }
+        // Settings saved by older versions have no bitrate: automatic.
+        let old: Settings = serde_json::from_str(r#"{"display_name":"A"}"#).unwrap();
+        assert_eq!(old.screen_bitrate_kbps, 0);
     }
 }

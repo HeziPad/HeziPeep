@@ -362,12 +362,14 @@ fn viewer_label(share_id: &str) -> String {
 
 #[tauri::command]
 async fn start_share(state: State<'_, AppState>, peer_id: String, mode: Option<video::ShareMode>) -> CmdResult<screen::ShareView> {
-    state.node.screen.start_share(&peer_id, mode.unwrap_or_default()).await.map_err(err)
+    let kbps = state.settings.lock().unwrap().screen_bitrate_kbps;
+    state.node.screen.start_share(&peer_id, mode.unwrap_or_default(), kbps).await.map_err(err)
 }
 
 #[tauri::command]
 async fn start_group_share(state: State<'_, AppState>, group_id: String, mode: Option<video::ShareMode>) -> CmdResult<screen::ShareView> {
-    state.node.screen.start_group_share(&group_id, mode.unwrap_or_default()).await.map_err(err)
+    let kbps = state.settings.lock().unwrap().screen_bitrate_kbps;
+    state.node.screen.start_group_share(&group_id, mode.unwrap_or_default(), kbps).await.map_err(err)
 }
 
 /// Switch the current share between sharp (30 fps) and smooth (60 fps).
@@ -377,10 +379,23 @@ async fn set_share_mode(state: State<'_, AppState>, mode: video::ShareMode) -> C
     Ok(())
 }
 
-/// Bytes of video received so far for a share being watched (the viewer shows Mbit/s).
+/// Change the current share's bitrate limit (kbit/s; 0 = automatic, u32::MAX = none).
 #[tauri::command]
-async fn screen_received(state: State<'_, AppState>, id: String) -> CmdResult<u64> {
-    Ok(state.node.screen.received(&id))
+async fn set_share_bitrate(state: State<'_, AppState>, kbps: u32) -> CmdResult<()> {
+    state.node.screen.set_bitrate(kbps);
+    Ok(())
+}
+
+/// Running totals for the sharing bar's stats line (None when not sharing).
+#[tauri::command]
+async fn share_stats(state: State<'_, AppState>) -> CmdResult<Option<screen::StatsView>> {
+    Ok(state.node.screen.share_stats())
+}
+
+/// Running totals for the viewer window's stats line.
+#[tauri::command]
+async fn watch_stats(state: State<'_, AppState>, id: String) -> CmdResult<Option<screen::StatsView>> {
+    Ok(state.node.screen.watch_stats(&id))
 }
 
 #[tauri::command]
@@ -497,7 +512,9 @@ pub fn run() {
             list_audio_devices,
             start_share,
             set_share_mode,
-            screen_received,
+            set_share_bitrate,
+            share_stats,
+            watch_stats,
             stop_share,
             get_shares,
             watch_share,

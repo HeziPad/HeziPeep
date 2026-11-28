@@ -1,5 +1,8 @@
 <script lang="ts">
-  import { setShareMode, stopShare, watchShare, type ShareMode, type ShareView } from "$lib/api";
+  import {
+    BITRATE_OPTIONS, BITRATE_UNLIMITED, fmtMbps, setShareBitrate, setShareMode, shareStats, statRates, stopShare, watchShare,
+    type ShareMode, type ShareView, type StreamStats,
+  } from "$lib/api";
 
   let { share, peerName, groupName = null, onError }: {
     share: ShareView; peerName: string; groupName?: string | null; onError: (e: string) => void;
@@ -12,15 +15,45 @@
       onError(String(e));
     }
   }
+
+  // Sharer's stats line, from readings one second apart.
+  let rates = $state<ReturnType<typeof statRates> | null>(null);
+  $effect(() => {
+    if (!share.outgoing) return;
+    let prev: StreamStats | null = null;
+    let prevAt = 0;
+    const timer = setInterval(async () => {
+      const s = await shareStats().catch(() => null);
+      const now = performance.now();
+      if (s && prev) rates = statRates(prev, s, (now - prevAt) / 1000);
+      prev = s;
+      prevAt = now;
+    }, 1000);
+    return () => clearInterval(timer);
+  });
+
+  const shortLabel = (kbps: number) => (kbps === 0 ? "Auto" : kbps === BITRATE_UNLIMITED ? "No limit" : `${kbps / 1000} Mbit/s`);
 </script>
 
-{#snippet modeSwitch()}
+{#snippet controls()}
   <div class="modes" role="group" aria-label="Picture">
-    {#each [["sharp", "Sharp", "30 fps: text and details stay crisp"], ["smooth", "Smooth", "Up to 60 fps for scrolling and video; fine detail is a little softer. Uses no more network."]] as [m, label, tip] (m)}
+    {#each [["sharp", "Sharp", "30 fps: text and details stay crisp"], ["smooth", "Smooth", "Up to 60 fps for scrolling and video, on the same bitrate limit"]] as [m, label, tip] (m)}
       <button class:on={share.mode === m} aria-pressed={share.mode === m} title={tip}
         onclick={() => run(() => setShareMode(m as ShareMode))}>{label}</button>
     {/each}
   </div>
+  <select class="rate" value={share.bitrate_kbps} title="Bitrate limit for this share (the default is in Settings)"
+    onchange={(e) => run(() => setShareBitrate(Number((e.currentTarget as HTMLSelectElement).value)))}>
+    {#each BITRATE_OPTIONS as o (o.kbps)}<option value={o.kbps}>{shortLabel(o.kbps)}</option>{/each}
+  </select>
+{/snippet}
+
+{#snippet stats()}
+  {#if rates && share.viewers}
+    <span class="stats" title="Captured: frames the screen capture delivered. Sent: frames encoded and sent. Dropped: frames left out to stay within the bitrate limit. ms: time to convert and encode one frame.">
+      captured {rates.fpsIn} fps · sent {rates.fpsOut} fps · {fmtMbps(rates.mbps)} Mbit/s · {rates.busyMs.toFixed(0)} ms/frame{#if rates.dropped} · {rates.dropped} dropped/s (bitrate limit){/if}
+    </span>
+  {/if}
 {/snippet}
 
 <div class="bar" class:mine={share.outgoing} role="region" aria-label="Screen sharing">
@@ -31,15 +64,17 @@
     <span class="text">
       You're presenting to <strong>{groupName}</strong>
       <span class="muted">· {share.viewers ? `${share.viewers} watching` : "nobody is watching yet"}</span>
+      {@render stats()}
     </span>
-    {@render modeSwitch()}
+    {@render controls()}
     <button class="stop" onclick={() => run(stopShare)}>Stop presenting</button>
   {:else if share.outgoing}
     <span class="text">
       You're sharing your screen with <strong>{peerName}</strong>
       <span class="muted">· {share.viewers ? "they're watching" : "waiting for them to open it"}</span>
+      {@render stats()}
     </span>
-    {@render modeSwitch()}
+    {@render controls()}
     <button class="stop" onclick={() => run(stopShare)}>Stop sharing</button>
   {:else}
     <span class="text">
@@ -59,10 +94,12 @@
   }
   .bar.mine { background: color-mix(in srgb, #d64545 12%, var(--panel)); }
   .text { flex: 1; min-width: 0; }
+  .stats { display: block; font-size: 12px; opacity: 0.7; font-variant-numeric: tabular-nums; }
   .stop { padding: 6px 12px; border-radius: 8px; border: 0; background: #d64545; color: #fff; font-weight: 600; }
   .primary { padding: 6px 14px; }
   .modes { display: flex; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
   .modes button { padding: 5px 10px; border: 0; border-radius: 0; background: var(--panel); color: inherit; }
   .modes button + button { border-left: 1px solid var(--line); }
   .modes button.on { background: var(--accent); color: #fff; font-weight: 600; }
+  .rate { padding: 5px 6px; border-radius: 8px; }
 </style>

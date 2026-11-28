@@ -128,16 +128,31 @@ pub fn to_i420(f: &RawFrame) -> I420 {
     I420 { width: w, height: h, y, u, v }
 }
 
-/// Bits per second for a given picture size, tuned for screen content; the same at
-/// any frame rate (about 5 Mbit/s at 1080p).
-fn bitrate_for(w: usize, h: usize) -> u32 {
-    ((w * h) as f64 * 2.4).clamp(1_500_000.0, 8_000_000.0) as u32
+/// Bitrate limits in kbit/s, as stored in settings: 0 = automatic (by picture size).
+pub const BITRATE_AUTO: u32 = 0;
+/// No limit: quality and the CPU decide.
+pub const BITRATE_UNLIMITED: u32 = u32::MAX;
+
+/// Target bits per second; the same at any frame rate. Automatic is about 5 Mbit/s at
+/// 1080p. `None` = no limit.
+fn target_bps(kbps: u32, w: usize, h: usize) -> Option<u32> {
+    match kbps {
+        BITRATE_AUTO => Some(((w * h) as f64 * 2.4).clamp(1_500_000.0, 8_000_000.0) as u32),
+        BITRATE_UNLIMITED => None,
+        k => Some(k.clamp(500, 200_000) * 1000),
+    }
+}
+
+/// Encoder threads (one horizontal slice each).
+fn encoder_threads() -> u32 {
+    std::thread::available_parallelism().map_or(1, |n| n.get()).min(4) as u32
 }
 
 pub struct VideoEncoder {
     enc: Encoder,
     dims: (usize, usize),
     mode: ShareMode,
+    kbps: u32,
 }
 
 pub struct Encoded {
@@ -148,30 +163,59 @@ pub struct Encoded {
 }
 
 impl VideoEncoder {
-    fn new(w: usize, h: usize, mode: ShareMode) -> Result<Self> {
+    fn new(w: usize, h: usize, mode: ShareMode, kbps: u32) -> Result<Self> {
+        let target = target_bps(kbps, w, h);
+        // openh264's "camera" mode, not its "screen content" mode: on screen pictures it is
+        // about twice as fast, can use several threads, and keeps scrolling text far sharper
+        // (PSNR ~52 vs ~38 dB in `bench_1080p`); the screen mode spent below its budget.
         let cfg = EncoderConfig::new()
-            .bitrate(BitRate::from_bps(bitrate_for(w, h)))
+            .bitrate(BitRate::from_bps(target.unwrap_or(100_000_000)))
             .max_frame_rate(FrameRate::from_hz(mode.fps()))
-            .usage_type(UsageType::ScreenContentRealTime)
+            .usage_type(UsageType::CameraVideoRealTime)
             .rate_control_mode(RateControlMode::Bitrate)
-            // Over budget (a whole screen in motion), frames are dropped rather than
-            // going over the bitrate: keeping them all doubles it.
-            .skip_frames(true);
-        let enc = Encoder::with_api_config(OpenH264API::from_source(), cfg).map_err(|e| anyhow!("H.264 encoder: {e}"))?;
-        Ok(Self { enc, dims: (w, h), mode })
+            // Over budget (a whole screen in motion), frames are dropped rather than going
+            // over the bitrate. Without a limit, every frame is kept.
+            .skip_frames(target.is_some());
+        let mut enc = Encoder::with_api_config(OpenH264API::from_source(), cfg).map_err(|e| anyhow!("H.264 encoder: {e}"))?;
+        let threads = encoder_threads();
+        if threads > 1 {
+            // The crate always configures a single slice, and openh264 only uses threads
+            // across slices. Once the crate has set the encoder up (on its first frame),
+            // switch to one slice per thread.
+            let (y, u, v) = (vec![16u8; w * h], vec![128u8; w * h / 4], vec![128u8; w * h / 4]);
+            enc.encode(&YUVSlices::new((&y, &u, &v), (w, h), (w, w / 2, w / 2))).map_err(|e| anyhow!("H.264 encoder: {e}"))?;
+            // SAFETY: plain C calls on the live encoder with a parameter struct it filled in.
+            let ok = unsafe {
+                use openh264_sys2::{SEncParamExt, ENCODER_OPTION_SVC_ENCODE_PARAM_EXT, SM_FIXEDSLCNUM_SLICE};
+                let api = enc.raw_api();
+                let mut p: SEncParamExt = std::mem::zeroed();
+                api.get_option(ENCODER_OPTION_SVC_ENCODE_PARAM_EXT, std::ptr::addr_of_mut!(p).cast()) == 0 && {
+                    p.iMultipleThreadIdc = threads as u16;
+                    p.sSpatialLayers[0].sSliceArgument.uiSliceMode = SM_FIXEDSLCNUM_SLICE;
+                    p.sSpatialLayers[0].sSliceArgument.uiSliceNum = threads;
+                    api.set_option(ENCODER_OPTION_SVC_ENCODE_PARAM_EXT, std::ptr::addr_of_mut!(p).cast()) == 0
+                }
+            };
+            if !ok {
+                log::info!("H.264 encoder: using one thread");
+            }
+            enc.force_intra_frame();
+        }
+        Ok(Self { enc, dims: (w, h), mode, kbps })
     }
 
     /// Encode one frame taken `ms` milliseconds into the share (real times let the rate
     /// control keep to the bitrate when the frame rate varies). `None` when the encoder
-    /// chose to skip it. A new size or mode starts a new encoder, so a keyframe.
-    pub fn encode(this: &mut Option<Self>, frame: &RawFrame, force_key: bool, mode: ShareMode, ms: u64) -> Result<Option<Encoded>> {
+    /// chose to skip it. A new size, mode or bitrate (kbit/s, see `BITRATE_AUTO`) starts a
+    /// new encoder, so a keyframe.
+    pub fn encode(this: &mut Option<Self>, frame: &RawFrame, force_key: bool, mode: ShareMode, kbps: u32, ms: u64) -> Result<Option<Encoded>> {
         let pic = to_i420(frame);
         if pic.width < 16 || pic.height < 16 {
             return Ok(None);
         }
         let dims = (pic.width, pic.height);
-        if this.as_ref().is_none_or(|e| e.dims != dims || e.mode != mode) {
-            *this = Some(Self::new(dims.0, dims.1, mode)?);
+        if this.as_ref().is_none_or(|e| e.dims != dims || e.mode != mode || e.kbps != kbps) {
+            *this = Some(Self::new(dims.0, dims.1, mode, kbps)?);
         }
         let me = this.as_mut().expect("just set");
         if force_key {
@@ -265,7 +309,7 @@ mod tests {
         let mut dec = VideoDecoder::new().unwrap();
         let mut got = None;
         for i in 0..5 {
-            if let Some(e) = VideoEncoder::encode(&mut enc, &frame, i == 0, ShareMode::Sharp, i as u64 * 33).unwrap() {
+            if let Some(e) = VideoEncoder::encode(&mut enc, &frame, i == 0, ShareMode::Sharp, BITRATE_AUTO, i as u64 * 33).unwrap() {
                 if i == 0 {
                     assert!(e.keyframe);
                 }
@@ -327,23 +371,40 @@ mod bench {
             })
             .collect();
         // Four seconds in each mode, with the timestamps of real time.
-        let runs = [("full motion", &frames), ("scrolling", &scroll)]
-            .into_iter()
-            .flat_map(|(name, f)| [(name, f, ShareMode::Sharp), (name, f, ShareMode::Smooth)]);
-        for (name, frames, mode) in runs {
+        println!("encoder threads: {}", encoder_threads());
+        let mut runs = Vec::new();
+        for (name, f) in [("full motion", &frames), ("scrolling", &scroll)] {
+            runs.push((name, f, ShareMode::Sharp, BITRATE_AUTO));
+            for kbps in [BITRATE_AUTO, 10_000, 20_000, BITRATE_UNLIMITED] {
+                runs.push((name, f, ShareMode::Smooth, kbps));
+            }
+        }
+        for (name, frames, mode, kbps) in runs {
             let n = (mode.fps() * 4.0) as usize;
-            let (mut enc, mut bytes, mut sent) = (None, 0, 0);
+            let (mut enc, mut bytes, mut packets) = (None, 0, Vec::new());
             let t1 = std::time::Instant::now();
             for i in 0..n {
                 let ms = (i as f64 * 1000.0 / mode.fps() as f64) as u64;
-                if let Some(e) = VideoEncoder::encode(&mut enc, &frames[i % frames.len()], i == 0, mode, ms).unwrap() {
+                if let Some(e) = VideoEncoder::encode(&mut enc, &frames[i % frames.len()], i == 0, mode, kbps, ms).unwrap() {
                     bytes += e.data.len();
-                    sent += 1;
+                    packets.push((i, e.data));
                 }
             }
             let ms = t1.elapsed().as_secs_f64() * 1000.0 / n as f64;
-            println!("  {name}, {mode:?}: convert+encode {ms:.1} ms per frame (max {:.0} fps), {sent}/{n} frames sent, {:.2} Mbit/s",
-                1000.0 / ms, bytes as f64 * 8.0 / 4.0 / 1e6);
+            // Picture quality: PSNR of the decoded luma against the original.
+            let mut dec = VideoDecoder::new().unwrap();
+            let (mut psnr, mut counted) = (0.0, 0);
+            for (k, (i, p)) in packets.iter().enumerate() {
+                let Some(out) = dec.decode(p, k as u32).unwrap() else { continue };
+                let orig = to_i420(&frames[i % frames.len()]);
+                let mse = out[12..12 + orig.y.len()].iter().zip(&orig.y).map(|(&a, &b)| (a as f64 - b as f64).powi(2)).sum::<f64>()
+                    / orig.y.len() as f64;
+                psnr += 10.0 * (255.0f64.powi(2) / mse.max(1e-3)).log10();
+                counted += 1;
+            }
+            let limit = match kbps { BITRATE_AUTO => "auto".to_string(), BITRATE_UNLIMITED => "no limit".into(), k => format!("{} Mbit/s", k / 1000) };
+            println!("  {name}, {mode:?}, {limit}: convert+encode {ms:.1} ms per frame (max {:.0} fps), {}/{n} frames sent, {:.2} Mbit/s, PSNR {:.1} dB",
+                1000.0 / ms, packets.len(), bytes as f64 * 8.0 / 4.0 / 1e6, psnr / counted.max(1) as f64);
         }
     }
 }

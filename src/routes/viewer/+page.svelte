@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { getCurrentWindow } from "@tauri-apps/api/window";
-  import { onShare, screenFrame, screenReceived, watchShare } from "$lib/api";
+  import { fmtMbps, onShare, screenFrame, statRates, watchShare, watchStats, type StreamStats } from "$lib/api";
 
   const id = new URLSearchParams(location.search).get("id") ?? "";
 
@@ -11,6 +11,8 @@
   let size = $state("");
   let fps = $state(0);
   let mbps = $state(0);
+  /** Where the time goes: received/decoded per second, decode and fetch times. */
+  let detail = $state("");
   let showInfo = $state(false);
   let hideTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -121,6 +123,7 @@
     let alive = true;
     let seq = 0;
     let frames = 0;
+    let fetchMs = 0;
     let busy = false;
 
     const tick = async () => {
@@ -128,8 +131,10 @@
       if (!busy) {
         busy = true;
         try {
+          const t0 = performance.now();
           const buf = await screenFrame(id, seq);
           if (buf.byteLength > 12) {
+            fetchMs += performance.now() - t0;
             seq = new DataView(buf, 0, 4).getUint32(0, true);
             draw(gl, tex, buf);
             frames++;
@@ -143,14 +148,25 @@
       requestAnimationFrame(tick);
     };
     requestAnimationFrame(tick);
-    let lastBytes = -1;
+    let prev: StreamStats | null = null;
+    let prevAt = 0;
     const fpsTimer = setInterval(() => {
-      fps = frames;
-      screenReceived(id).then((b) => {
-        if (lastBytes >= 0 && b >= lastBytes) mbps = ((b - lastBytes) * 8) / 1e6;
-        lastBytes = b;
-      }).catch(() => {});
+      const shown = frames;
+      const fetch = shown ? fetchMs / shown : 0;
+      fps = shown;
       frames = 0;
+      fetchMs = 0;
+      watchStats(id).then((s) => {
+        const now = performance.now();
+        if (s && prev) {
+          const r = statRates(prev, s, (now - prevAt) / 1000);
+          mbps = r.mbps;
+          detail = `received ${r.fpsIn} fps · decoded ${r.fpsOut} fps (${r.busyMs.toFixed(0)} ms) · shown ${shown} fps (fetch ${fetch.toFixed(0)} ms)`
+            + (r.dropped ? ` · ${r.dropped} dropped/s (decoder behind)` : "");
+        }
+        prev = s;
+        prevAt = now;
+      }).catch(() => {});
     }, 1000);
 
     let unlisten: (() => void) | undefined;
@@ -202,7 +218,7 @@
 
   {#if status === "live"}
     <div class="bar" class:show={showInfo}>
-      <span>{size} · {fps} fps · {mbps < 10 ? mbps.toFixed(1) : Math.round(mbps)} Mbit/s</span>
+      <span>{size} · {fps} fps · {fmtMbps(mbps)} Mbit/s{#if detail}<small class="detail">{detail}</small>{/if}</span>
       <button onclick={toggleFullscreen} title="Full screen (F)">Full screen</button>
     </div>
   {/if}
@@ -211,6 +227,7 @@
 <style>
   :global(body) { margin: 0; background: #0d0f12; color: #e7e9ec; font-family: system-ui, -apple-system, "Segoe UI", Ubuntu, sans-serif; font-size: 14px; overflow: hidden; }
   .stage { position: fixed; inset: 0; display: grid; place-items: center; }
+  .detail { display: block; opacity: 0.7; font-size: 12px; font-variant-numeric: tabular-nums; }
   canvas { width: 100%; height: 100%; object-fit: contain; display: block; }
   canvas.hidden { visibility: hidden; position: absolute; }
   .overlay { position: absolute; display: flex; flex-direction: column; align-items: center; gap: 12px; text-align: center; padding: 20px; }

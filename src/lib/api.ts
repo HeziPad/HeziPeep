@@ -44,6 +44,8 @@ export interface Settings {
   do_not_disturb: boolean;
   /** Appear offline to others (messages and calls still work). */
   invisible: boolean;
+  /** Bitrate limit for new screen shares, kbit/s: 0 = automatic, BITRATE_UNLIMITED = none. */
+  screen_bitrate_kbps: number;
 }
 
 export type CallStatus = "calling" | "ringing" | "connecting" | "active" | "ended";
@@ -240,7 +242,49 @@ export interface ShareView {
   viewers: number;
   /** Outgoing: the current mode. */
   mode: ShareMode;
+  /** Outgoing: bitrate limit in kbit/s (0 = automatic, BITRATE_UNLIMITED = none). */
+  bitrate_kbps: number;
 }
+
+export const BITRATE_UNLIMITED = 4294967295;
+/** Choices for the screen sharing bitrate limit (kbit/s). */
+export const BITRATE_OPTIONS: { kbps: number; label: string }[] = [
+  { kbps: 0, label: "Automatic (about 5 Mbit/s at 1080p)" },
+  { kbps: 2000, label: "2 Mbit/s" },
+  { kbps: 5000, label: "5 Mbit/s" },
+  { kbps: 10000, label: "10 Mbit/s" },
+  { kbps: 20000, label: "20 Mbit/s" },
+  { kbps: 50000, label: "50 Mbit/s" },
+  { kbps: BITRATE_UNLIMITED, label: "No limit (can use up to 100 Mbit/s)" },
+];
+
+/** Running totals from the sharer (`shareStats`) or a viewer (`watchStats`); the UI makes
+ * rates from two readings. Sharer: in = captured, out = sent, dropped = over the bitrate,
+ * busy = converting + encoding. Viewer: in = received, out = decoded, dropped = decoder behind. */
+export interface StreamStats {
+  frames_in: number;
+  frames_out: number;
+  dropped: number;
+  bytes: number;
+  busy_us: number;
+  busy_n: number;
+}
+export const shareStats = () => invoke<StreamStats | null>("share_stats");
+export const watchStats = (id: string) => invoke<StreamStats | null>("watch_stats", { id });
+export const setShareBitrate = (kbps: number) => invoke<void>("set_share_bitrate", { kbps });
+
+/** Per-second rates from two readings taken `secs` apart. */
+export function statRates(a: StreamStats, b: StreamStats, secs: number) {
+  const n = b.busy_n - a.busy_n;
+  return {
+    fpsIn: Math.round((b.frames_in - a.frames_in) / secs),
+    fpsOut: Math.round((b.frames_out - a.frames_out) / secs),
+    dropped: Math.round((b.dropped - a.dropped) / secs),
+    mbps: ((b.bytes - a.bytes) * 8) / 1e6 / secs,
+    busyMs: n > 0 ? (b.busy_us - a.busy_us) / n / 1000 : 0,
+  };
+}
+export const fmtMbps = (m: number) => (m < 10 ? m.toFixed(1) : String(Math.round(m)));
 
 /** The mode new shares start in: the one last chosen on the sharing bar. */
 export const preferredShareMode = (): ShareMode => (localStorage.getItem("shareMode") === "smooth" ? "smooth" : "sharp");
@@ -250,8 +294,7 @@ export const setShareMode = (mode: ShareMode) => {
   localStorage.setItem("shareMode", mode);
   return invoke<void>("set_share_mode", { mode });
 };
-/** Bytes of video received so far for a share being watched. */
-export const screenReceived = (id: string) => invoke<number>("screen_received", { id });
+
 export const stopShare = () => invoke<void>("stop_share");
 export const getShares = () => invoke<ShareView[]>("get_shares");
 export const watchShare = (id: string) => invoke<void>("watch_share", { id });

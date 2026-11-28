@@ -2,13 +2,13 @@
   import { onMount } from "svelte";
   import { ask, open, save as saveDialog } from "@tauri-apps/plugin-dialog";
   import {
-    backupIdentity, getSettings, getUpdate, installUpdate, listAudioDevices, loadUpdateFile, onUpdate, restoreIdentity, saveSettings,
+    BITRATE_OPTIONS, backupIdentity, getSettings, getUpdate, installUpdate, listAudioDevices, loadUpdateFile, onUpdate, restoreIdentity, saveSettings,
     type AudioDevice, type SelfInfo, type Settings, type UpdateInfo,
   } from "$lib/api";
 
   let { me, onSaved }: { me: SelfInfo | null; onSaved: () => void } = $props();
 
-  let form = $state({ name: "", ranges: "", manual: "", ttl: 1, downloads: "", input: "", output: "", processing: true, dnd: false, invisible: false });
+  let form = $state({ name: "", ranges: "", manual: "", ttl: 1, downloads: "", input: "", output: "", processing: true, dnd: false, invisible: false, bitrate: 0 });
   let inputs = $state<AudioDevice[]>([]);
   let outputs = $state<AudioDevice[]>([]);
   let error = $state("");
@@ -27,6 +27,7 @@
       processing: s.voice_processing,
       dnd: s.do_not_disturb,
       invisible: s.invisible,
+      bitrate: s.screen_bitrate_kbps,
     };
   }
 
@@ -49,6 +50,7 @@
         voice_processing: form.processing,
         do_not_disturb: form.dnd,
         invisible: form.invisible,
+        screen_bitrate_kbps: Number(form.bitrate),
       }));
       onSaved();
       saved = true;
@@ -200,6 +202,17 @@
       <input type="checkbox" bind:checked={form.invisible} />
       <span>Invisible: others see you as offline, but you still get messages and calls</span>
     </label>
+  </fieldset>
+
+  <fieldset>
+    <legend>Screen sharing</legend>
+    <label>
+      <span>Bitrate limit</span>
+      <select bind:value={form.bitrate}>
+        {#each BITRATE_OPTIONS as o (o.kbps)}<option value={o.kbps}>{o.label}</option>{/each}
+      </select>
+    </label>
+    <small class="muted">For new shares; you can also change it on the sharing bar while sharing. Higher looks sharper in fast motion but uses more of the network, once per viewer.</small>
   </fieldset>
 
   <label class="narrow">

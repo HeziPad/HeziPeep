@@ -464,7 +464,7 @@ mod real_tests {
             n += 1;
             info = format!("{}x{} stride {} {:?}", f.width, f.height, f.stride, f.format);
             let t = std::time::Instant::now();
-            if let Some(e) = crate::video::VideoEncoder::encode(&mut enc, &f, n == 1, crate::video::ShareMode::Smooth, t0.elapsed().as_millis() as u64).unwrap() {
+            if let Some(e) = crate::video::VideoEncoder::encode(&mut enc, &f, n == 1, crate::video::ShareMode::Smooth, crate::video::BITRATE_AUTO, t0.elapsed().as_millis() as u64).unwrap() {
                 encoded += e.data.len();
             }
             enc_ms += t.elapsed().as_secs_f64() * 1000.0;

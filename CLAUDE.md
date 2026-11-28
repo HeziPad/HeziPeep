@@ -125,11 +125,17 @@ not `tauri.conf.json`, and only after `AppState` is managed, because the page ca
   xdg-desktop-portal (ashpd) + PipeWire implementation (`scap` was rejected: panics on cancel and
   its pipewire version conflicts); Windows = `windows-capture` with the system picker, stopped by
   posting `WM_QUIT` to the capture thread; macOS unsupported. `video.rs` does BGRx→I420 (BT.601
-  limited, row bands on a small rayon pool of ≤4 threads) + openh264 (its own threads don't help).
-  `ShareMode` sharp (30 fps) / smooth (60 fps), switchable mid-share from the sharing bar; the bitrate
-  is the same in both (~5 Mbit/s at 1080p, the user wants little network load and no GPU encoders),
-  with real timestamps and frame skipping so full-screen motion drops frames instead of exceeding it
-  (without skipping, smooth reached ~12 Mbit/s). `bench_1080p` prints fps and Mbit/s per mode. `screen.rs`: viewer opens `KIND_SCREEN`; sharer encodes a frame only after
+  limited, row bands on a small rayon pool of ≤4 threads) + openh264 in **camera** usage mode with
+  one slice per thread (≤4). The crate forces a single slice, so `VideoEncoder::new` encodes one dummy
+  frame and then switches to `SM_FIXEDSLCNUM_SLICE` via `raw_api().set_option`. Screen-content mode
+  was rejected: single-threaded, ~2× slower, and blurrier text (PSNR ~38 vs ~52 dB); on an i5-4690
+  it capped shares at ~20 fps. No GPU encoders (the user's work PCs have none).
+  `ShareMode` sharp (30 fps) / smooth (60 fps) and the bitrate limit (setting `screen_bitrate_kbps`:
+  0 = auto ≈5 Mbit/s at 1080p, `u32::MAX` = no limit, which is really a 100 Mbit/s target) can both
+  change mid-share from the sharing bar (a new encoder, so a keyframe). Real timestamps + frame
+  skipping keep motion within the limit. Stats lines: sharing bar (`share_stats`) and viewer
+  (`watch_stats` + its own fetch time). `bench_1080p` prints ms, fps, Mbit/s and PSNR per mode and
+  bitrate; run it under `taskset -c 0-3` to mimic a 4-core office PC. `screen.rs`: viewer opens `KIND_SCREEN`; sharer encodes a frame only after
   the previous write finished (backpressure lowers fps instead of adding latency); viewers ping
   every 4 s to drop shares whose sharer vanished. The viewer window (`src/routes/viewer`) polls
   `screen_frame`, which returns raw bytes `[seq,w,h u32 LE][Y][U][V]`, rendered with WebGL2.
