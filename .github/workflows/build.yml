@@ -1,17 +1,16 @@
 name: Build
 
-# Tests and builds HeziPeep on Linux and Windows.
-# Every push produces downloadable installers (see the run's "Artifacts"); pushing a
-# tag like v0.2.0 also publishes them as a GitHub release.
-# Tag builds skip the tests: the same commit is tested by its push to master.
-# The Windows offline-full installer is made only for tags and manual runs, by
-# repackaging the already-compiled app (no second compile).
+# Tests and builds HeziPeep for Windows only, and publishes a GitHub release. Linux packages
+# are built on the dev machine; macOS is never built unless the user asks for it.
+# Runs ONLY for a pushed tag like v0.4.0 (or a manual run): plain pushes to master don't
+# build, to save CI minutes (free plan). A release build runs the tests first, since
+# nothing else tests the Windows side.
+# The Windows offline-full installer is made by repackaging the already-compiled app
+# (no second compile).
 
 on:
   push:
-    branches: [master]
     tags: ["v*"]
-  pull_request:
   workflow_dispatch:
 
 permissions:
@@ -29,20 +28,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: Linux
-            os: ubuntu-24.04
           - name: Windows
             os: windows-latest
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-
-      - name: Install Linux build dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libssl-dev libayatana-appindicator3-dev \
-            librsvg2-dev libpipewire-0.3-dev libasound2-dev clang libxdo-dev nasm patchelf file libfuse2t64
 
       - name: Install NASM (fast H.264 encoder)
         if: runner.os == 'Windows'
@@ -66,21 +56,8 @@ jobs:
         run: npm run build
 
       - name: Test
-        if: "!startsWith(github.ref, 'refs/tags/')"
         working-directory: src-tauri
         run: cargo test
-
-      # ---- Linux ----
-      - name: Build .deb and AppImage
-        if: runner.os == 'Linux'
-        run: npm run tauri build -- --bundles deb,appimage
-
-      - name: Collect Linux packages
-        if: runner.os == 'Linux'
-        run: |
-          mkdir -p dist
-          cp src-tauri/target/release/bundle/deb/*.deb dist/
-          cp src-tauri/target/release/bundle/appimage/*.AppImage dist/
 
       # ---- Windows ----
       # Small installer: uses the WebView2 that Windows 10/11 already has.
