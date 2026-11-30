@@ -14,6 +14,7 @@
 //! share in that group.
 
 use crate::capture::{Capture, RawFrame, ScreenSource};
+use crate::control::{InputBackend, Target};
 use crate::discovery::Discovery;
 use crate::group::is_joined;
 use crate::store::Store;
@@ -28,6 +29,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncReadExt;
 use tokio::sync::watch;
+
+mod remote;
 
 const MAX_FRAME_BYTES: usize = 16 << 20;
 const MAX_HEADER: usize = 1024;
@@ -69,7 +72,7 @@ const SOUND_IDLE: Duration = Duration::from_secs(3);
 /// Two members who start presenting within this time: the larger share id stays.
 const TAKEOVER_GRACE: Duration = Duration::from_secs(2);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Status {
     /// We are sharing.
@@ -78,10 +81,28 @@ pub enum Status {
     Offered,
     /// The peer is sharing with us and we are watching.
     Watching,
+    #[default]
     Ended,
 }
 
-#[derive(Clone, Debug, Serialize)]
+/// Remote control of a share. Incoming: where we are with controlling it. Outgoing: the
+/// state of whoever controls it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ControlStatus {
+    #[default]
+    None,
+    /// Incoming: we asked and wait for the sharer.
+    Requested,
+    /// Incoming: the sharer offered us control.
+    Offered,
+    /// Controlling (incoming), or being controlled (outgoing).
+    Active,
+    /// Like active, but the sharer is using their own mouse or keyboard right now.
+    Paused,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct ShareView {
     pub id: String,
     /// Incoming: who is sharing. Outgoing 1:1: who we share with. Outgoing group: empty.
@@ -98,6 +119,17 @@ pub struct ShareView {
     pub bitrate_kbps: u32,
     /// Outgoing: the PC's sound is shared too.
     pub sound: bool,
+    /// Incoming: we may ask to control it. Outgoing: it can be controlled.
+    pub can_control: bool,
+    pub control: ControlStatus,
+    /// Outgoing: who controls it.
+    pub controller: Option<String>,
+    /// Outgoing: who we offered control to (waiting for their answer).
+    pub control_offer: Option<String>,
+    /// Outgoing: viewers asking for control, oldest first.
+    pub control_requests: Vec<String>,
+    /// Outgoing: who is watching.
+    pub watchers: Vec<String>,
 }
 
 /// Running totals for the stats line; the UI turns them into rates once a second.
@@ -228,6 +260,10 @@ struct Outgoing {
     _encoder: AbortOnDrop,
     _counter: AbortOnDrop,
     _sound: AbortOnDrop,
+    /// Where the shared screen or window is (for remote control).
+    target: Option<Target>,
+    can_control: bool,
+    control: remote::OutControl,
     _capture: Capture,
 }
 
@@ -243,6 +279,9 @@ struct Incoming {
     sound: Option<IncomingSound>,
     /// Volume for its sound, 0..=1.
     volume: f32,
+    /// The sharer lets us ask for control.
+    can_control: bool,
+    control: remote::InControl,
 }
 
 struct IncomingSound {
@@ -325,6 +364,8 @@ struct Inner {
     me: String,
     source: Arc<dyn ScreenSource>,
     sound: Arc<dyn SoundBackend>,
+    /// Injects a remote controller's input.
+    input: Arc<dyn InputBackend>,
     /// Speakers for shares' sound (device id; "" = default).
     speaker: Mutex<String>,
     on_share: OnShare,
@@ -531,6 +572,7 @@ impl Screen {
         me: String,
         source: Arc<dyn ScreenSource>,
         sound: Arc<dyn SoundBackend>,
+        input: Arc<dyn InputBackend>,
         speaker: String,
         on_share: OnShare,
     ) -> Self {
@@ -541,6 +583,7 @@ impl Screen {
             me,
             source,
             sound,
+            input,
             speaker: Mutex::new(speaker),
             on_share,
             outgoing: Mutex::new(None),
@@ -616,9 +659,7 @@ impl Screen {
                 status: Status::Ended,
                 reason: Some(reason.to_string()),
                 viewers: 0,
-                mode: ShareMode::default(),
-                bitrate_kbps: 0,
-                sound: false,
+                ..Default::default()
             });
         }
     }
@@ -671,6 +712,16 @@ impl Screen {
             mode: o.shared.mode(),
             bitrate_kbps: o.shared.kbps.load(Ordering::SeqCst),
             sound: o.shared.sound.load(Ordering::SeqCst),
+            can_control: o.can_control,
+            control: o.control.status(),
+            controller: o.control.controller.clone(),
+            control_offer: o.control.offer.clone(),
+            control_requests: o.control.requests.clone(),
+            watchers: {
+                let mut w: Vec<String> = o.shared.watchers.lock().unwrap().keys().cloned().collect();
+                w.sort();
+                w
+            },
         })
     }
 
@@ -681,11 +732,9 @@ impl Screen {
             group_id: i.group_id.clone(),
             outgoing: false,
             status: if i.watching.is_some() { Status::Watching } else { Status::Offered },
-            reason: None,
-            viewers: 0,
-            mode: ShareMode::default(),
-            bitrate_kbps: 0,
-            sound: false,
+            can_control: i.can_control,
+            control: i.control.status,
+            ..Default::default()
         })
     }
 
@@ -818,6 +867,9 @@ impl Screen {
                 _encoder: AbortOnDrop(encoder),
                 _counter: AbortOnDrop(counter),
                 _sound: AbortOnDrop(sound_task),
+                target: capture.target,
+                can_control: self.0.input.supports(capture.target),
+                control: remote::OutControl::default(),
                 _capture: capture,
             });
         }
@@ -840,7 +892,8 @@ impl Screen {
             self.offer_to_group();
             return Ok(view);
         }
-        match self.0.transport.request(peer_id, &Request::ScreenOffer { id: id.clone(), group_id: None }).await {
+        let control = view.can_control;
+        match self.0.transport.request(peer_id, &Request::ScreenOffer { id: id.clone(), group_id: None, control }).await {
             Ok(Response::Ok | Response::Have { .. }) => {
                 if let Some(o) = self.0.outgoing.lock().unwrap().as_mut().filter(|o| o.id == id) {
                     o.offered.insert(peer_id.to_string());
@@ -861,9 +914,9 @@ impl Screen {
 
     /// Offer our group share to online members who haven't had it yet.
     fn offer_to_group(&self) {
-        let (id, gid, offered) = match self.0.outgoing.lock().unwrap().as_ref() {
+        let (id, gid, offered, control) = match self.0.outgoing.lock().unwrap().as_ref() {
             Some(o) => match &o.group_id {
-                Some(g) => (o.id.clone(), g.clone(), o.offered.clone()),
+                Some(g) => (o.id.clone(), g.clone(), o.offered.clone(), o.can_control),
                 None => return,
             },
             None => return,
@@ -885,7 +938,7 @@ impl Screen {
                 None => return,
             };
             let s = self.clone();
-            let req = Request::ScreenOffer { id: id.clone(), group_id: Some(gid.clone()) };
+            let req = Request::ScreenOffer { id: id.clone(), group_id: Some(gid.clone()), control };
             let id = id.clone();
             tokio::spawn(async move {
                 let ok = matches!(s.0.transport.request(&p, &req).await, Ok(Response::Ok));
@@ -920,9 +973,7 @@ impl Screen {
             status: Status::Ended,
             reason: Some(reason.to_string()),
             viewers: 0,
-            mode: ShareMode::default(),
-            bitrate_kbps: 0,
-            sound: false,
+            ..Default::default()
         });
         let mut tell = out.offered.clone();
         if !out.peer_id.is_empty() {
@@ -1042,14 +1093,18 @@ impl Screen {
         .await;
         let _ = send.finish();
         shared.viewers.fetch_sub(1, Ordering::SeqCst);
-        {
+        let left = {
             let mut w = shared.watchers.lock().unwrap();
-            if let Some(n) = w.get_mut(&from) {
-                *n -= 1;
-                if *n == 0 {
-                    w.remove(&from);
+            match w.get_mut(&from) {
+                Some(n) => {
+                    *n -= 1;
+                    *n == 0 && w.remove(&from).is_some()
                 }
+                None => false,
             }
+        };
+        if left {
+            self.control_viewer_left(&h.id, &from);
         }
         if let Some(v) = self.outgoing_view() {
             self.emit(v);
@@ -1062,7 +1117,7 @@ impl Screen {
 
     // ---- watching ----
 
-    pub fn on_offer(&self, from: &str, id: String, group_id: Option<String>) -> Response {
+    pub fn on_offer(&self, from: &str, id: String, group_id: Option<String>, control: bool) -> Response {
         if !valid_id(&id) {
             return Response::Error { message: "invalid share".into() };
         }
@@ -1093,6 +1148,8 @@ impl Screen {
             packets: Arc::default(),
             sound: None,
             volume: 1.0,
+            can_control: control,
+            control: remote::InControl::default(),
         });
         if let Some(v) = self.incoming_view(&id) {
             self.emit(v);
@@ -1131,6 +1188,7 @@ impl Screen {
                     Some(i) => {
                         i.watching = None;
                         i.sound = None;
+                        i.control.reset();
                         true
                     }
                     None => false,
@@ -1162,6 +1220,7 @@ impl Screen {
     }
 
     pub fn unwatch(&self, id: &str) {
+        self.stop_control(id);
         let h = self.0.incoming.lock().unwrap().get_mut(id).and_then(|i| {
             i.sound = None;
             i.watching.take()

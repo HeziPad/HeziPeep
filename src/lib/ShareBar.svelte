@@ -1,12 +1,15 @@
 <script lang="ts">
   import {
-    BITRATE_OPTIONS, BITRATE_UNLIMITED, fmtMbps, setShareBitrate, setShareMode, setShareSound, shareStats, statRates, stopShare, watchShare,
-    type ShareMode, type ShareView, type StreamStats,
+    BITRATE_OPTIONS, BITRATE_UNLIMITED, answerControlRequest, endControl, fmtMbps, offerControl, setShareBitrate, setShareMode, setShareSound,
+    shareStats, statRates, stopShare, watchShare, type ShareMode, type ShareView, type StreamStats,
   } from "$lib/api";
 
-  let { share, peerName, groupName = null, onError }: {
-    share: ShareView; peerName: string; groupName?: string | null; onError: (e: string) => void;
+  let { share, peerName, groupName = null, nameOf, onError }: {
+    share: ShareView; peerName: string; groupName?: string | null; nameOf: (id: string) => string; onError: (e: string) => void;
   } = $props();
+
+  /** Watchers who could be given control (not the one who has it). */
+  const canGive = $derived(share.outgoing && share.can_control ? share.watchers.filter((w) => w !== share.controller) : []);
 
   async function run(f: () => Promise<void>) {
     try {
@@ -55,6 +58,16 @@
     onchange={(e) => run(() => setShareBitrate(Number((e.currentTarget as HTMLSelectElement).value)))}>
     {#each BITRATE_OPTIONS as o (o.kbps)}<option value={o.kbps}>{shortLabel(o.kbps)}</option>{/each}
   </select>
+  {#if canGive.length === 1 && !share.control_offer}
+    <button class="ghost give" onclick={() => run(() => offerControl(canGive[0]))}
+      title="Let {nameOf(canGive[0])} use your mouse and keyboard. They have to accept, and you can take it back any time.">Give control</button>
+  {:else if canGive.length > 1 && !share.control_offer}
+    <select class="give" value="" aria-label="Give control to"
+      onchange={(e) => { const p = (e.currentTarget as HTMLSelectElement).value; if (p) run(() => offerControl(p)); }}>
+      <option value="" disabled>Give control…</option>
+      {#each canGive as w (w)}<option value={w}>{nameOf(w)}</option>{/each}
+    </select>
+  {/if}
 {/snippet}
 
 {#snippet stats()}
@@ -97,6 +110,30 @@
   {/if}
 </div>
 
+{#if share.outgoing}
+  {#each share.control_requests as p (p)}
+    <div class="ctl ask" role="alertdialog" aria-label="Request to control your screen">
+      <span class="text"><strong>{nameOf(p)}</strong> asks to control your screen (mouse and keyboard).</span>
+      <button class="primary" onclick={() => run(() => answerControlRequest(p, true))}>Allow</button>
+      <button class="ghost" onclick={() => run(() => answerControlRequest(p, false))}>Deny</button>
+    </div>
+  {/each}
+  {#if share.controller}
+    <div class="ctl active" role="status">
+      <span class="text">
+        <strong>{nameOf(share.controller)}</strong> is controlling your screen.
+        <span class="muted">{share.control === "paused" ? "Paused while you use your mouse or keyboard." : "Move your own mouse to pause them."}</span>
+      </span>
+      <button class="stop" onclick={() => run(endControl)}>Take back control</button>
+    </div>
+  {:else if share.control_offer}
+    <div class="ctl" role="status">
+      <span class="text">Waiting for <strong>{nameOf(share.control_offer)}</strong> to accept control…</span>
+      <button class="ghost" onclick={() => run(endControl)}>Cancel</button>
+    </div>
+  {/if}
+{/if}
+
 <style>
   .bar {
     display: flex; align-items: center; gap: 10px; padding: 9px 20px;
@@ -115,4 +152,9 @@
   .sound { display: flex; align-items: center; gap: 5px; padding: 5px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--panel); color: inherit; }
   .sound.on { background: var(--accent); color: #fff; border-color: var(--accent); font-weight: 600; }
   .warn { color: #d64545; opacity: 1; }
+  .give { padding: 5px 10px; border-radius: 8px; }
+  .ctl { display: flex; align-items: center; gap: 10px; padding: 8px 20px; border-bottom: 1px solid var(--line); background: var(--panel); }
+  .ctl.ask { background: color-mix(in srgb, #e0a020 22%, var(--panel)); }
+  .ctl.active { background: color-mix(in srgb, #d64545 22%, var(--panel)); }
+  .ctl button { padding: 6px 12px; }
 </style>

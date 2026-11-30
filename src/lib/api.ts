@@ -262,7 +262,30 @@ export interface ShareView {
   bitrate_kbps: number;
   /** Outgoing: the PC's sound is shared too. */
   sound: boolean;
+  /** Incoming: you may ask to control it. Outgoing: it can be controlled (Windows). */
+  can_control: boolean;
+  /** Incoming: where you are with controlling it. Outgoing: the controller's state. */
+  control: ControlStatus;
+  /** Outgoing: who controls it. */
+  controller: string | null;
+  /** Outgoing: who you offered control to (waiting for their answer). */
+  control_offer: string | null;
+  /** Outgoing: people asking for control, oldest first. */
+  control_requests: string[];
+  /** Outgoing: who is watching. */
+  watchers: string[];
 }
+
+/** "paused": the sharer is using their own mouse or keyboard right now. */
+export type ControlStatus = "none" | "requested" | "offered" | "active" | "paused";
+
+/** Input for a share you control. Positions are fractions of the picture; keys are
+ * `KeyboardEvent.code`; wheel in 120ths of a notch, positive = down/right. */
+export type InputEvent =
+  | { t: "move"; x: number; y: number }
+  | { t: "button"; b: number; down: boolean }
+  | { t: "wheel"; dx: number; dy: number }
+  | { t: "key"; code: string; down: boolean };
 
 export const BITRATE_UNLIMITED = 4294967295;
 /** Choices for the screen sharing bitrate limit (kbit/s). */
@@ -346,6 +369,17 @@ export const setShareMode = (mode: ShareMode) => {
 };
 
 export const stopShare = () => invoke<void>("stop_share");
+/** Viewer: ask to control a share (accepts an open offer). */
+export const requestControl = (id: string) => invoke<void>("request_control", { id });
+export const answerControlOffer = (id: string, accept: boolean) => invoke<void>("answer_control_offer", { id, accept });
+/** Viewer: stop controlling (or withdraw the request). */
+export const stopControl = (id: string) => invoke<void>("stop_control", { id });
+export const controlInput = (id: string, events: InputEvent[]) => invoke<void>("control_input", { id, events });
+/** Sharer: allow or refuse someone who asked for control. */
+export const answerControlRequest = (peerId: string, allow: boolean) => invoke<void>("answer_control_request", { peerId, allow });
+export const offerControl = (peerId: string) => invoke<void>("offer_control", { peerId });
+/** Sharer: take control back. */
+export const endControl = () => invoke<void>("end_control");
 export const getShares = () => invoke<ShareView[]>("get_shares");
 export const watchShare = (id: string) => invoke<void>("watch_share", { id });
 export const screenFrame = (id: string, after: number) => invoke<ArrayBuffer>("screen_frame", { id, after });

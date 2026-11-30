@@ -85,6 +85,8 @@ pub struct Media {
     pub screen: Arc<dyn ScreenSource>,
     /// The PC's sound, shared with a screen (and played when watching one).
     pub sound: Arc<dyn crate::sound::SoundBackend>,
+    /// Injects input from someone allowed to control a shared screen.
+    pub control: Arc<dyn crate::control::InputBackend>,
 }
 
 /// Callbacks into the UI.
@@ -183,7 +185,7 @@ impl Node {
             on_group,
             on_group_message,
         } = events;
-        let Media { audio, screen: screen_source, sound } = media;
+        let Media { audio, screen: screen_source, sound, control } = media;
         let speaker = settings.output_device.clone();
         let devices = Devices {
             input: settings.input_device.clone(),
@@ -221,6 +223,7 @@ impl Node {
             identity.id.clone(),
             screen_source,
             sound,
+            control,
             speaker,
             Arc::from(on_share),
         );
@@ -236,6 +239,8 @@ impl Node {
         let (c, f, v, sc, g) = (chat.clone(), files.clone(), voice.clone(), screen.clone(), groups.clone());
         let sc2 = screen.clone();
         let screen_stream: StreamHandler = Arc::new(move |from, send, recv| Box::pin(sc2.clone().serve(from, send, recv)));
+        let sc4 = screen.clone();
+        let control_stream: StreamHandler = Arc::new(move |from, send, recv| Box::pin(sc4.clone().serve_control(from, send, recv)));
         let (v2, sc3) = (voice.clone(), screen.clone());
         let datagrams: DatagramHandler = Arc::new(move |from, d| match d.first() {
             Some(&crate::screen::DGRAM_SOUND) => sc3.on_sound(from, &d),
@@ -259,9 +264,13 @@ impl Node {
                 Request::CallLeave { id } => v.on_leave(&from, &id),
                 Request::CallHold { id, held } => v.on_hold(&from, &id, held),
                 Request::CallRing { id, group_id } => v.on_ring(&from, id, group_id),
-                Request::ScreenOffer { id, group_id } => sc.on_offer(&from, id, group_id),
+                Request::ScreenOffer { id, group_id, control } => sc.on_offer(&from, id, group_id, control),
                 Request::ScreenStop { id } => sc.on_stop(&from, &id),
                 Request::ScreenPing { id } => sc.on_ping(&from, &id),
+                Request::ControlRequest { id } => sc.on_control_request(&from, &id),
+                Request::ControlOffer { id } => sc.on_control_offer(&from, &id),
+                Request::ControlAnswer { id, accept } => sc.on_control_answer(&from, &id, accept),
+                Request::ControlEnd { id } => sc.on_control_end(&from, &id),
                 Request::GroupUpdate { group } => g.on_update(&from, group),
                 Request::GroupChat { group_id, id, ts, text } => g.on_chat(&from, group_id, id, ts, text),
                 Request::GroupMessages { group_id, msgs } => g.on_messages(&from, group_id, msgs),
@@ -271,6 +280,7 @@ impl Node {
                 (transport::KIND_FILE, file_stream),
                 (transport::KIND_SCREEN, screen_stream),
                 (transport::KIND_UPDATE, update_stream),
+                (transport::KIND_CONTROL, control_stream),
             ]),
             datagrams,
         );
@@ -334,6 +344,8 @@ mod tests {
         played: Arc<Mutex<Vec<f32>>>,
         /// Loudness (left, right) of each 20 ms of a watched share's sound that was played.
         sound_played: Arc<Mutex<Vec<(f32, f32)>>>,
+        /// Input injected by someone controlling our shared screen.
+        input: crate::control::FakeInput,
         downloads: PathBuf,
     }
 
@@ -430,17 +442,19 @@ mod tests {
             on_group_message: Box::new(move |x| gm.lock().unwrap().push(x.clone())),
         };
         let sound_played = Arc::new(Mutex::new(Vec::new()));
+        let input = crate::control::FakeInput::default();
         let media = Media {
             audio: Arc::new(FakeAudio { played: played.clone(), mic }),
             screen: Arc::new(crate::capture::FakeSource),
             sound: Arc::new(crate::sound::FakeSound { played: sound_played.clone() }),
+            control: Arc::new(input.clone()),
         };
         let mut c = c;
         c.update_dir = downloads.with_extension("updates");
         let _ = std::fs::remove_dir_all(&c.update_dir);
         c.release_key = crate::update::tests::TEST_KEY.to_string();
         let node = Node::start(c, id, Arc::new(Store::memory()), settings, downloads.clone(), media, events).await.unwrap();
-        TestNode { node, inbox, transfers, calls, logs, shares, group_views, group_msgs, played, sound_played, downloads }
+        TestNode { node, inbox, transfers, calls, logs, shares, group_views, group_msgs, played, sound_played, input, downloads }
     }
 
     fn test_file(name: &str, len: usize) -> (PathBuf, Vec<u8>) {
@@ -972,6 +986,114 @@ mod tests {
                 let _ = std::fs::remove_dir_all(d);
             }
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn remote_control_request_offer_and_end() {
+        use crate::control::InputEvent;
+        use crate::screen::ControlStatus;
+        use std::sync::atomic::Ordering;
+        let (ia, ib) = (ident(60), ident(61));
+        let a = start(cfg(27454, 27460), &ia, "A").await;
+        let b = start(cfg(27454, 27460), &ib, "B").await;
+        until("discovery", || a.node.disc.is_online(&ib.id) && b.node.disc.is_online(&ia.id)).await;
+        let view = |n: &TestNode, id: &str| n.node.screen.list().into_iter().find(|s| s.id == id);
+        let open = || a.input.open.load(Ordering::SeqCst);
+
+        let share = a.node.screen.start_share(&ib.id, ShareMode::Sharp, BITRATE_AUTO, false).await.unwrap();
+        let id = share.id.clone();
+        assert!(share.can_control, "the fake capture says where it is");
+        until("offer at B", || view(&b, &id).is_some_and(|s| s.can_control)).await;
+        assert!(b.node.screen.request_control(&id).await.is_err(), "must watch first");
+        assert!(a.node.screen.offer_control(&ib.id).is_err(), "not watching yet");
+        b.node.screen.watch(&id).unwrap();
+        until("watching", || view(&a, &id).is_some_and(|s| s.watchers == vec![ib.id.clone()])).await;
+
+        // B asks; A refuses.
+        b.node.screen.request_control(&id).await.unwrap();
+        assert_eq!(view(&b, &id).unwrap().control, ControlStatus::Requested);
+        until("request at A", || view(&a, &id).is_some_and(|s| s.control_requests == vec![ib.id.clone()])).await;
+        a.node.screen.answer_control_request(&ib.id, false).unwrap();
+        until("refused", || b.last_share().is_some_and(|s| s.control == ControlStatus::None && s.reason.is_some())).await;
+        assert!(view(&a, &id).unwrap().control_requests.is_empty());
+        assert!(a.node.screen.answer_control_request(&ib.id, true).is_err(), "nobody asks any more");
+
+        // B asks again; A allows. B's input reaches A's injector (bad events are dropped).
+        b.node.screen.request_control(&id).await.unwrap();
+        until("request again", || view(&a, &id).is_some_and(|s| !s.control_requests.is_empty())).await;
+        a.node.screen.answer_control_request(&ib.id, true).unwrap();
+        until("B controls", || view(&b, &id).is_some_and(|s| s.control == ControlStatus::Active)).await;
+        let sharer = view(&a, &id).unwrap();
+        assert_eq!((sharer.control, sharer.controller.as_deref()), (ControlStatus::Active, Some(ib.id.as_str())));
+        until("injector started", || open() == 1).await;
+        let sent = vec![
+            InputEvent::Move { x: 0.25, y: 0.75 },
+            InputEvent::Button { b: 0, down: true },
+            InputEvent::Button { b: 0, down: false },
+            InputEvent::Key { code: "NotAKey".into(), down: true },
+            InputEvent::Key { code: "KeyA".into(), down: true },
+            InputEvent::Wheel { dx: 0, dy: 120 },
+        ];
+        b.node.screen.control_input(&id, sent.clone());
+        until("input injected", || a.input.events.lock().unwrap().len() == 5).await;
+        let expect: Vec<InputEvent> = sent.into_iter().filter(InputEvent::valid).collect();
+        assert_eq!(*a.input.events.lock().unwrap(), expect);
+
+        // The sharer touches their own mouse: B sees it paused, then going again.
+        a.input.paused.store(true, Ordering::SeqCst);
+        until("paused at B", || view(&b, &id).is_some_and(|s| s.control == ControlStatus::Paused)).await;
+        assert_eq!(view(&a, &id).unwrap().control, ControlStatus::Paused);
+        a.input.paused.store(false, Ordering::SeqCst);
+        until("going again", || view(&b, &id).is_some_and(|s| s.control == ControlStatus::Active)).await;
+
+        // A takes control back: B is told and the injector lets go of everything.
+        a.node.screen.end_control();
+        until("ended at B", || view(&b, &id).is_some_and(|s| s.control == ControlStatus::None)).await;
+        until("injector released", || open() == 0).await;
+        assert_eq!(view(&a, &id).unwrap().controller, None);
+
+        // A stream from a viewer who isn't allowed is refused, and nothing gets injected.
+        let before = a.input.events.lock().unwrap().len();
+        let (mut send, mut recv) = b.node.transport.open_stream(&ia.id, transport::KIND_CONTROL).await.unwrap();
+        let h = format!(r#"{{"id":"{id}"}}"#);
+        send.write_all(&(h.len() as u32).to_be_bytes()).await.unwrap();
+        send.write_all(h.as_bytes()).await.unwrap();
+        let j = br#"{"t":"key","code":"KeyB","down":true}"#;
+        send.write_all(&(j.len() as u16).to_be_bytes()).await.unwrap();
+        send.write_all(j).await.unwrap();
+        let mut buf = [0u8; 8];
+        assert!(!matches!(recv.read(&mut buf).await, Ok(Some(_))), "refused");
+        sleep(Duration::from_millis(300)).await;
+        assert_eq!(a.input.events.lock().unwrap().len(), before);
+        assert_eq!(open(), 0);
+
+        // A offers; B declines, then accepts the next offer.
+        a.node.screen.offer_control(&ib.id).unwrap();
+        until("offered", || view(&b, &id).is_some_and(|s| s.control == ControlStatus::Offered)).await;
+        assert_eq!(view(&a, &id).unwrap().control_offer.as_deref(), Some(ib.id.as_str()));
+        b.node.screen.answer_control_offer(&id, false).await.unwrap();
+        until("declined", || view(&a, &id).is_some_and(|s| s.control_offer.is_none())).await;
+        a.node.screen.offer_control(&ib.id).unwrap();
+        until("offered again", || view(&b, &id).is_some_and(|s| s.control == ControlStatus::Offered)).await;
+        b.node.screen.answer_control_offer(&id, true).await.unwrap();
+        until("A controlled again", || view(&a, &id).is_some_and(|s| s.controller.as_deref() == Some(ib.id.as_str()))).await;
+        until("injector again", || open() == 1).await;
+
+        // B stops watching: control ends with it.
+        b.node.screen.unwatch(&id);
+        until("ended with watching", || view(&a, &id).is_some_and(|s| s.controller.is_none() && s.watchers.is_empty())).await;
+        until("injector released again", || open() == 0).await;
+
+        // Controlling when the share stops: everything is let go.
+        b.node.screen.watch(&id).unwrap();
+        until("watching again", || view(&a, &id).is_some_and(|s| !s.watchers.is_empty())).await;
+        b.node.screen.request_control(&id).await.unwrap();
+        until("asks again", || view(&a, &id).is_some_and(|s| !s.control_requests.is_empty())).await;
+        a.node.screen.answer_control_request(&ib.id, true).unwrap();
+        until("injector for the last time", || open() == 1).await;
+        a.node.screen.stop_share();
+        until("injector released at the end", || open() == 0).await;
+        until("share ended at B", || view(&b, &id).is_none()).await;
     }
 
     async fn until(what: &str, f: impl Fn() -> bool) {

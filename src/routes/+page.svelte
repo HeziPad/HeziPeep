@@ -51,6 +51,13 @@
 
   function handleShare(s: ShareView) {
     const isNewOffer = !s.outgoing && s.status === "offered" && !shares.some((x) => x.id === s.id);
+    const before = shares.find((x) => x.id === s.id);
+    const newAsker = s.outgoing && s.control_requests.find((p) => !before?.control_requests.includes(p));
+    if (newAsker) {
+      // Someone wants to control this PC: make sure the sharer sees it, even in a full-screen app.
+      showToast(`${nameOf(newAsker)} asks to control your screen.`);
+      getCurrentWindow().requestUserAttention(UserAttentionType.Critical).catch(() => {});
+    }
     shares = s.status === "ended" ? shares.filter((x) => x.id !== s.id) : [...shares.filter((x) => x.id !== s.id), s];
     if (s.status === "ended" && s.reason && !s.outgoing) showToast(`${nameOf(s.peer_id)}: ${s.reason}`);
     if (s.status === "ended" && s.outgoing && s.group_id && s.reason?.startsWith("Someone else")) showToast(`${groupName(s.group_id)}: ${s.reason}`);
@@ -287,7 +294,7 @@
     {/if}
     <UpdateBar {nameOf} onError={showToast} />
     {#each shares as s (s.id)}
-      <ShareBar share={s} peerName={nameOf(s.peer_id)} groupName={groupName(s.group_id)} onError={showToast} />
+      <ShareBar share={s} peerName={nameOf(s.peer_id)} groupName={groupName(s.group_id)} {nameOf} onError={showToast} />
     {/each}
     <div class="content">
       {#if showSettings}

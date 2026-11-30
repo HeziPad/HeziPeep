@@ -16,7 +16,7 @@ downloads use `CARGO_NET_RETRY=10 CARGO_HTTP_TIMEOUT=120`.
 npm run check                                   # svelte-check / TypeScript (no linter configured; no clippy installed)
 npm run build                                   # UI into build/ — required before `cargo test` (generate_context! embeds it)
 npm run tauri build -- --debug --no-bundle      # debug app -> src-tauri/target/debug/hezipeep
-npm run tauri build -- --bundles deb            # release .deb (CI also builds appimage / nsis)
+npm run tauri build -- --bundles deb            # release .deb (built here; CI builds only the Windows nsis installers)
 cd src-tauri && cargo test                      # all Rust tests (~6 s)
 cd src-tauri && cargo test node::tests::voice   # single test or module by name filter
 cargo test real_devices -- --ignored --nocapture         # real mic/speakers
@@ -30,7 +30,11 @@ Two independent copies on one machine: `HEZIPEEP_PROFILE=a …/hezipeep & HEZIPE
 Calling between two local copies causes speaker→mic feedback; use headphones.
 
 Windows can't be built here (no MSVC/lld). Windows compile + tests run only in GitHub Actions
-(`.github/workflows/build.yml`, Linux + Windows matrix; tags `v*` publish a release):
+(`.github/workflows/build.yml`, **Windows only**: Linux .deb is built here, macOS never unless the
+user asks explicitly). CI runs **only** for pushed `v*` tags (and
+manual runs), and every such run publishes a release; pushes to master don't build (free plan,
+saving CI minutes). Never push a tag or start a run unless the user asks for a new release. Keep
+only the last 3 releases (`gh release delete <tag> -y`; never delete tags — they mark release commits):
 `gh run list`, `gh run watch <id> --exit-status`, `gh run view <id> --log-failed`.
 
 `nasm` must be installed or openh264 silently builds without SIMD (much slower encoding).
@@ -167,6 +171,22 @@ not `tauri.conf.json`, and only after `AppState` is managed, because the page ca
   packet and closed after 3 s without packets. Volume/mute in the viewer window. `SoundBackend` is
   injected via `Media.sound` (`FakeSound` in tests). Calls: you can mute a person for yourself
   (`Engine::set_silenced`; they are still decoded so they stay in step).
+- Remote control (`control.rs` + `screen/remote.rs`, Windows sharers only; decided 2026-11-30): a
+  viewer asks (`ControlRequest` → sharer's Allow/Deny → `ControlAnswer`) or the sharer offers
+  (`ControlOffer` → viewer's `ControlAnswer`); one controller per share; `ControlEnd` from either
+  side, the controller's last watcher stream closing, or the share ending stops it. Shares
+  advertise it with `ScreenOffer.control` (only when the capture `Target` is known). Input goes on
+  `KIND_CONTROL = 5` (`[len u16][json InputEvent]`, accepted only from the current controller;
+  sharer replies byte 1/0 = paused/going). Positions are fractions of the picture; keys are
+  `KeyboardEvent.code` → scan codes, so the sharer's layout applies. Windows: `SendInput` on its own
+  thread (Per-Monitor-V2 DPI), held keys/buttons released when the session drops; low-level hooks
+  pause remote input for 1 s after the sharer's own (non-injected) input ("local wins"). The
+  picker gives no HWND/HMONITOR, so `capture::find_target` matches its item against an item made
+  per monitor/window (name + size); ambiguous = no control. Can't reach elevated windows (UIPI).
+  `HEZIPEEP_FAKE_CONTROL=1` on Linux logs input instead (`LogInput`) to try the flow locally;
+  `FakeInput` in tests. Windows-only code can be type-checked here with a scratch crate that
+  `#[path]`-includes `control.rs`/`capture.rs` and `cargo check --target x86_64-pc-windows-gnu`
+  (target installed 2026-11-30).
 - Versions: the window title has ours; beacons carry `PeerInfo.version`, shown in chat headers and
   group member lists (highlighted when older; hidden for invisible peers).
 
@@ -189,6 +209,6 @@ main window; `src/lib/api.ts` wraps every command/event and holds shared types a
   current-user without rules; the user rejected that. CI makes two installers: the small default (WebView2
   `downloadBootstrapper`) and, only for `v*` tags and manual runs, `-setup-offline-full.exe` (embeds
   the ~280 MB WebView2 offline installer) via `tauri bundle --config src-tauri/tauri.offline.conf.json`,
-  which repackages the already-built exe instead of recompiling. Tag builds skip `cargo test`
-  (the same commit is tested by its push to master).
+  which repackages the already-built exe instead of recompiling. Release (tag) builds run
+  `cargo test` first; master pushes don't build at all.
 - Firewall ports: UDP 45454–45457 and 45460–45463.

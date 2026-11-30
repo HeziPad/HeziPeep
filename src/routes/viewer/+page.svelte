@@ -1,7 +1,10 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { getCurrentWindow } from "@tauri-apps/api/window";
-  import { fmtMbps, onShare, screenFrame, screenPackets, setWatchPackets, setWatchVolume, statRates, watchShare, watchStats, type StreamStats } from "$lib/api";
+  import {
+    answerControlOffer, controlInput, fmtMbps, getShares, onShare, requestControl, screenFrame, screenPackets, setWatchPackets, setWatchVolume,
+    statRates, stopControl, watchShare, watchStats, type ControlStatus, type InputEvent, type StreamStats,
+  } from "$lib/api";
 
   const id = new URLSearchParams(location.search).get("id") ?? "";
 
@@ -24,6 +27,158 @@
     localStorage.setItem("watchMuted", soundMuted ? "1" : "0");
     setWatchVolume(id, soundMuted ? 0 : volume).catch(() => {});
   });
+  // Remote control: the sharer lets us ask (Windows sharers); `ctl` is where we are.
+  let canControl = $state(false);
+  let ctl = $state<ControlStatus>("none");
+  let ctlNote = $state("");
+  let noteTimer: ReturnType<typeof setTimeout> | undefined;
+  const controlling = $derived(ctl === "active" || ctl === "paused");
+  function note(text: string) {
+    ctlNote = text;
+    clearTimeout(noteTimer);
+    noteTimer = setTimeout(() => (ctlNote = ""), 5000);
+  }
+  async function ctlRun(f: () => Promise<void>) {
+    try {
+      await f();
+    } catch (e) {
+      note(String(e));
+    }
+  }
+
+  // Input for the sharer, sent once per animation frame. Moves are merged (only the newest
+  // counts) but stay in order with presses and releases.
+  let queue: InputEvent[] = [];
+  let pendingMove: InputEvent | null = null;
+  let wheelX = 0;
+  let wheelY = 0;
+  const heldKeys = new Set<string>();
+  const heldButtons = new Set<number>();
+  let flushing = false;
+  function push(e: InputEvent) {
+    if (pendingMove) {
+      queue.push(pendingMove);
+      pendingMove = null;
+    }
+    queue.push(e);
+  }
+  function flush() {
+    if (pendingMove) {
+      queue.push(pendingMove);
+      pendingMove = null;
+    }
+    const dx = Math.trunc(wheelX);
+    const dy = Math.trunc(wheelY);
+    if (dx || dy) {
+      queue.push({ t: "wheel", dx, dy });
+      wheelX -= dx;
+      wheelY -= dy;
+    }
+    if (!queue.length || flushing) return;
+    const events = queue;
+    queue = [];
+    flushing = true;
+    controlInput(id, events).catch(() => {}).finally(() => (flushing = false));
+  }
+  /** Let go of everything we hold (window lost focus, or control ended). */
+  function releaseAll() {
+    for (const code of heldKeys) push({ t: "key", code, down: false });
+    for (const b of heldButtons) push({ t: "button", b, down: false });
+    heldKeys.clear();
+    heldButtons.clear();
+    flush();
+  }
+
+  /** Where on the shared picture a pointer is (0..1 each way), or null if beside it. */
+  function spot(e: MouseEvent): { x: number; y: number } | null {
+    const c = inWindow ? canvas2d : canvas;
+    if (!c || !c.width || !c.height) return null;
+    const r = c.getBoundingClientRect();
+    // The canvas is letterboxed (object-fit: contain).
+    const scale = Math.min(r.width / c.width, r.height / c.height);
+    const w = c.width * scale;
+    const h = c.height * scale;
+    const x = (e.clientX - r.left - (r.width - w) / 2) / w;
+    const y = (e.clientY - r.top - (r.height - h) / 2) / h;
+    return x >= 0 && x <= 1 && y >= 0 && y <= 1 ? { x, y } : null;
+  }
+  const onPicture = (e: Event) => e.target instanceof HTMLCanvasElement;
+
+  function pointerMove(e: PointerEvent) {
+    if (!controlling || !onPicture(e)) return;
+    const p = spot(e);
+    if (p) pendingMove = { t: "move", ...p };
+  }
+  function pointerDown(e: PointerEvent) {
+    if (!controlling || !onPicture(e) || e.button < 0 || e.button > 4) return;
+    const p = spot(e);
+    if (!p) return;
+    e.preventDefault();
+    (e.target as Element).setPointerCapture?.(e.pointerId);
+    pendingMove = { t: "move", ...p };
+    push({ t: "button", b: e.button, down: true });
+    heldButtons.add(e.button);
+  }
+  function pointerUp(e: PointerEvent) {
+    if (!controlling || !heldButtons.has(e.button)) return;
+    e.preventDefault();
+    const p = spot(e);
+    if (p) pendingMove = { t: "move", ...p };
+    push({ t: "button", b: e.button, down: false });
+    heldButtons.delete(e.button);
+  }
+  function wheel(e: WheelEvent) {
+    if (!controlling || !onPicture(e)) return;
+    e.preventDefault();
+    // To wheel units (120 a notch): pixels ~100 a notch, lines 3 a notch, pages ~3 notches.
+    const k = e.deltaMode === 1 ? 40 : e.deltaMode === 2 ? 360 : 1.2;
+    wheelX += e.deltaX * k;
+    wheelY += e.deltaY * k;
+  }
+  function key(e: KeyboardEvent, down: boolean) {
+    if (!controlling || !e.code || e.code === "Unidentified") return false;
+    e.preventDefault();
+    e.stopPropagation();
+    if (down) heldKeys.add(e.code);
+    else if (!heldKeys.delete(e.code)) return true;
+    push({ t: "key", code: e.code, down });
+    return true;
+  }
+  $effect(() => {
+    if (!controlling) {
+      // Ended (by either side): nothing stays pressed on our side either.
+      heldKeys.clear();
+      heldButtons.clear();
+      queue = [];
+      pendingMove = null;
+      return;
+    }
+    let raf = 0;
+    const loop = () => {
+      flush();
+      raf = requestAnimationFrame(loop);
+    };
+    raf = requestAnimationFrame(loop);
+    // A hidden window gets no animation frames: still send releases.
+    const timer = setInterval(flush, 100);
+    const down = (e: KeyboardEvent) => key(e, true);
+    const up = (e: KeyboardEvent) => key(e, false);
+    const blur = () => releaseAll();
+    const menu = (e: Event) => e.preventDefault();
+    window.addEventListener("keydown", down, true);
+    window.addEventListener("keyup", up, true);
+    window.addEventListener("blur", blur);
+    window.addEventListener("contextmenu", menu);
+    return () => {
+      cancelAnimationFrame(raf);
+      clearInterval(timer);
+      window.removeEventListener("keydown", down, true);
+      window.removeEventListener("keyup", up, true);
+      window.removeEventListener("blur", blur);
+      window.removeEventListener("contextmenu", menu);
+    };
+  });
+
   /** Where the time goes: received/decoded per second, decode and fetch times. */
   let detail = $state("");
   let showInfo = $state(false);
@@ -343,8 +498,22 @@
     }, 1000);
 
     let unlisten: (() => void) | undefined;
+    getShares().then((all) => {
+      const s = all.find((x) => x.id === id);
+      if (s) {
+        canControl = s.can_control;
+        ctl = s.control;
+      }
+    }).catch(() => {});
     onShare((s) => {
       if (s.id !== id) return;
+      if (s.status !== "ended") {
+        canControl = s.can_control;
+        ctl = s.control;
+        if (s.status === "watching" && s.reason) note(s.reason);
+      } else {
+        ctl = "none";
+      }
       if (s.status === "ended") {
         status = "ended";
         message = s.reason ?? "Sharing ended.";
@@ -355,6 +524,7 @@
     }).then((u) => (unlisten = u));
 
     const onKey = (e: KeyboardEvent) => {
+      if (controlling) return; // keys go to the shared screen
       if (e.key === "Escape") getCurrentWindow().setFullscreen(false);
       if (e.key === "f" || e.key === "F11") {
         e.preventDefault();
@@ -374,7 +544,8 @@
   });
 </script>
 
-<div class="stage" role="presentation" onmousemove={poke} ondblclick={toggleFullscreen}>
+<div class="stage" class:controlling role="presentation" onmousemove={poke} ondblclick={() => controlling || toggleFullscreen()}
+  onpointermove={pointerMove} onpointerdown={pointerDown} onpointerup={pointerUp} onpointercancel={pointerUp} onwheel={wheel}>
   <canvas bind:this={canvas} class:hidden={status !== "live" || inWindow}></canvas>
   <canvas bind:this={canvas2d} class:hidden={status !== "live" || !inWindow}></canvas>
 
@@ -410,7 +581,27 @@
             oninput={() => (soundMuted = false)} />
         </span>
       {/if}
-      <button onclick={toggleFullscreen} title="Full screen (F)">Full screen</button>
+      {#if canControl && ctl === "none"}
+        <button onclick={() => ctlRun(() => requestControl(id))} title="Ask to use their mouse and keyboard">Request control</button>
+      {:else if ctl === "requested"}
+        <button onclick={() => ctlRun(() => stopControl(id))} title="Withdraw the request">Asking… Cancel</button>
+      {/if}
+      <button onclick={toggleFullscreen} title={controlling ? "Full screen" : "Full screen (F)"}>Full screen</button>
+    </div>
+  {/if}
+
+  {#if status === "live" && (ctl === "offered" || controlling || ctlNote)}
+    <div class="ctlbar" class:on={controlling} role="status">
+      {#if ctl === "offered"}
+        <span>They offer you control of their screen.</span>
+        <button class="accept" onclick={() => ctlRun(() => answerControlOffer(id, true))}>Accept</button>
+        <button onclick={() => ctlRun(() => answerControlOffer(id, false))}>Decline</button>
+      {:else if controlling}
+        <span>{ctl === "paused" ? "Paused: they're using their mouse or keyboard" : "You're controlling this screen"}</span>
+        <button onclick={() => { releaseAll(); ctlRun(() => stopControl(id)); }}>Stop control</button>
+      {:else}
+        <span>{ctlNote}</span>
+      {/if}
     </div>
   {/if}
 </div>
@@ -434,6 +625,13 @@
     opacity: 0; transition: opacity 0.2s;
   }
   .bar.show { opacity: 1; }
+  .stage.controlling { cursor: crosshair; box-shadow: inset 0 0 0 2px #e0a020; }
+  .ctlbar {
+    position: absolute; top: 12px; left: 50%; transform: translateX(-50%); display: flex; gap: 10px; align-items: center;
+    background: rgba(0, 0, 0, 0.7); padding: 6px 8px 6px 14px; border-radius: 10px; font-size: 13px; cursor: default;
+  }
+  .ctlbar.on { background: rgba(150, 100, 10, 0.85); }
+  .ctlbar .accept { background: #2f7de1; border-color: #2f7de1; font-weight: 600; }
   .spinner { width: 26px; height: 26px; border: 3px solid rgba(255, 255, 255, 0.2); border-top-color: #fff; border-radius: 50%; animation: spin 0.9s linear infinite; }
   @keyframes spin { to { transform: rotate(360deg); } }
   @media (prefers-reduced-motion: reduce) { .spinner { animation: none; } }

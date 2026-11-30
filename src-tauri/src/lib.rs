@@ -1,6 +1,7 @@
 mod audio;
 mod capture;
 mod chat;
+mod control;
 mod devices;
 mod discovery;
 mod files;
@@ -442,6 +443,51 @@ async fn stop_share(state: State<'_, AppState>) -> CmdResult<()> {
     Ok(())
 }
 
+/// Viewer: ask to control a share (or accept the sharer's offer).
+#[tauri::command]
+async fn request_control(state: State<'_, AppState>, id: String) -> CmdResult<()> {
+    state.node.screen.request_control(&id).await.map_err(err)
+}
+
+/// Viewer: answer the sharer's offer of control.
+#[tauri::command]
+async fn answer_control_offer(state: State<'_, AppState>, id: String, accept: bool) -> CmdResult<()> {
+    state.node.screen.answer_control_offer(&id, accept).await.map_err(err)
+}
+
+/// Viewer: stop controlling a share (or withdraw the request).
+#[tauri::command]
+async fn stop_control(state: State<'_, AppState>, id: String) -> CmdResult<()> {
+    state.node.screen.stop_control(&id);
+    Ok(())
+}
+
+/// Viewer: mouse and keyboard input for the share we control.
+#[tauri::command]
+async fn control_input(state: State<'_, AppState>, id: String, events: Vec<control::InputEvent>) -> CmdResult<()> {
+    state.node.screen.control_input(&id, events);
+    Ok(())
+}
+
+/// Sharer: allow or refuse someone who asked for control.
+#[tauri::command]
+async fn answer_control_request(state: State<'_, AppState>, peer_id: String, allow: bool) -> CmdResult<()> {
+    state.node.screen.answer_control_request(&peer_id, allow).map_err(err)
+}
+
+/// Sharer: offer control to someone watching.
+#[tauri::command]
+async fn offer_control(state: State<'_, AppState>, peer_id: String) -> CmdResult<()> {
+    state.node.screen.offer_control(&peer_id).map_err(err)
+}
+
+/// Sharer: take control back.
+#[tauri::command]
+async fn end_control(state: State<'_, AppState>) -> CmdResult<()> {
+    state.node.screen.end_control();
+    Ok(())
+}
+
 #[tauri::command]
 async fn get_shares(state: State<'_, AppState>) -> CmdResult<Vec<screen::ShareView>> {
     Ok(state.node.screen.list())
@@ -559,6 +605,13 @@ pub fn run() {
             set_watch_packets,
             screen_packets,
             stop_share,
+            request_control,
+            answer_control_offer,
+            stop_control,
+            control_input,
+            answer_control_request,
+            offer_control,
+            end_control,
             get_shares,
             watch_share,
             screen_frame,
@@ -662,7 +715,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         store,
         settings.clone(),
         download_dir(&settings, &default_downloads),
-        Media { audio: Arc::new(devices::CpalBackend), screen: Arc::new(capture::SystemSource), sound: Arc::new(sound::SystemSound) },
+        Media { audio: Arc::new(devices::CpalBackend), screen: Arc::new(capture::SystemSource), sound: Arc::new(sound::SystemSound), control: control::system() },
         events,
     ))?;
 

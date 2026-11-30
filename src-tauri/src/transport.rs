@@ -26,6 +26,8 @@ pub const KIND_FILE: u8 = 2;
 pub const KIND_SCREEN: u8 = 3;
 /// An update: another computer fetches the installer we hold (`update.rs`).
 pub const KIND_UPDATE: u8 = 4;
+/// Remote control: the viewer the sharer allowed opens it and sends input (`screen/remote.rs`).
+pub const KIND_CONTROL: u8 = 5;
 const MAX_RPC: usize = 256 * 1024;
 const DIAL_TIMEOUT: Duration = Duration::from_secs(5);
 const RPC_TIMEOUT: Duration = Duration::from_secs(15);
@@ -60,10 +62,21 @@ pub enum Request {
         /// Offered to a whole group (older versions ignore it).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         group_id: Option<String>,
+        /// Viewers may ask to control it (older versions leave it out).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        control: bool,
     },
     ScreenStop { id: String },
     /// Viewer → sharer: "is this share still running?"
     ScreenPing { id: String },
+    /// Viewer → sharer: "may I control your screen?"
+    ControlRequest { id: String },
+    /// Sharer → viewer: "do you want to control my screen?"
+    ControlOffer { id: String },
+    /// The answer to either of those.
+    ControlAnswer { id: String, accept: bool },
+    /// Either side: control of share `id` is over (also withdraws a request or an offer).
+    ControlEnd { id: String },
     /// The sender's whole copy of a group; the receiver merges it.
     GroupUpdate { group: crate::store::GroupInfo },
     GroupChat { group_id: String, id: String, ts: i64, text: String },

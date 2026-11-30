@@ -68,6 +68,8 @@ pub struct Capture {
     pub frames: watch::Receiver<Option<Arc<RawFrame>>>,
     /// Becomes true when capture stops by itself (e.g. "Stop sharing" in the desktop's menu).
     pub closed: watch::Receiver<bool>,
+    /// Where the shared screen or window is, for remote control (None: unknown).
+    pub target: Option<crate::control::Target>,
     pub _stop: Box<dyn Send>,
 }
 
@@ -169,7 +171,7 @@ mod linux {
             }
             let _ = closed_tx.send(true);
         })?;
-        Ok(Capture { frames, closed, _stop: Box::new(Stop { quit, session: Some(session) }) })
+        Ok(Capture { frames, closed, target: None, _stop: Box::new(Stop { quit, session: Some(session) }) })
     }
 
     struct UserData {
@@ -311,8 +313,15 @@ mod windows_impl {
     use super::*;
     use anyhow::anyhow;
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use crate::control::Target;
+    use windows::Graphics::Capture::GraphicsCaptureItem;
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, HMONITOR, MONITORINFO};
     use windows::Win32::System::Threading::GetCurrentThreadId;
+    use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
+    use windows::Win32::UI::HiDpi::{SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
+    use windows_capture::monitor::Monitor;
+    use windows_capture::window::Window;
     use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_QUIT};
     use windows_capture::capture::{Context, GraphicsCaptureApiHandler};
     use windows_capture::frame::Frame;
@@ -386,7 +395,7 @@ mod windows_impl {
         let (closed_tx, closed) = watch::channel(false);
         let thread = Arc::new(AtomicU32::new(0));
         let stop = Arc::new(AtomicBool::new(false));
-        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<Result<()>>();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<Result<Option<Target>>>();
         let shared = Shared { tx, closed: closed_tx.clone(), thread: thread.clone(), stop: stop.clone() };
         // The picked item can't move between threads, so pick and capture on one thread.
         std::thread::Builder::new().name("hezipeep-capture".into()).spawn(move || {
@@ -401,6 +410,7 @@ mod windows_impl {
                     return;
                 }
             };
+            let target = find_target(&item.item);
             let settings = Settings::new(
                 item,
                 CursorCaptureSettings::WithCursor,
@@ -411,14 +421,58 @@ mod windows_impl {
                 ColorFormat::Bgra8,
                 shared,
             );
-            let _ = ready_tx.send(Ok(()));
+            let _ = ready_tx.send(Ok(target));
             if let Err(e) = Handler::start(settings) {
                 log::warn!("screen capture stopped: {e}");
             }
             let _ = closed_tx.send(true);
         })?;
-        ready_rx.await.map_err(|_| anyhow!("Screen capture couldn't start."))??;
-        Ok(Capture { frames, closed, _stop: Box::new(Stop { thread, stop }) })
+        let target = ready_rx.await.map_err(|_| anyhow!("Screen capture couldn't start."))??;
+        Ok(Capture { frames, closed, target, _stop: Box::new(Stop { thread, stop }) })
+    }
+
+    /// Which screen or window the picker's item is. The picker doesn't say, so make an item
+    /// for each screen and window and compare names and sizes; None unless exactly one matches.
+    fn find_target(item: &GraphicsCaptureItem) -> Option<Target> {
+        // Physical pixels, as the remote-control thread uses; restored afterwards.
+        struct Dpi(DPI_AWARENESS_CONTEXT);
+        impl Drop for Dpi {
+            fn drop(&mut self) {
+                unsafe { SetThreadDpiAwarenessContext(self.0) };
+            }
+        }
+        let _dpi = Dpi(unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) });
+        let (name, size) = (item.DisplayName().ok()?, item.Size().ok()?);
+        let same = |i: windows::core::Result<GraphicsCaptureItem>| {
+            i.ok().is_some_and(|i| i.DisplayName().ok() == Some(name.clone()) && i.Size().ok() == Some(size))
+        };
+        let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>().ok()?;
+        let mut found = Vec::new();
+        for m in Monitor::enumerate().unwrap_or_default() {
+            let h = HMONITOR(m.as_raw_hmonitor());
+            if !same(unsafe { interop.CreateForMonitor(h) }) {
+                continue;
+            }
+            let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+            if unsafe { GetMonitorInfoW(h, &mut info) }.as_bool() {
+                let r = info.rcMonitor;
+                found.push(Target::Screen { x: r.left, y: r.top, w: r.right - r.left, h: r.bottom - r.top });
+            }
+        }
+        if found.is_empty() {
+            for w in Window::enumerate().unwrap_or_default() {
+                let h = HWND(w.as_raw_hwnd());
+                if w.title().ok().as_deref() == Some(&name.to_string()) && same(unsafe { interop.CreateForWindow(h) }) {
+                    found.push(Target::Window(h.0 as isize));
+                }
+            }
+        }
+        log::info!("sharing \"{name}\" {}x{}: {}", size.Width, size.Height, match found.len() {
+            1 => "remote control possible",
+            0 => "not found, no remote control",
+            _ => "ambiguous, no remote control",
+        });
+        (found.len() == 1).then(|| found[0])
     }
 }
 
@@ -460,7 +514,8 @@ impl ScreenSource for FakeSource {
                     self.0.store(true, std::sync::atomic::Ordering::SeqCst);
                 }
             }
-            Ok(Capture { frames, closed, _stop: Box::new(StopGuard(stop)) })
+            let target = Some(crate::control::Target::Screen { x: 0, y: 0, w: 640, h: 360 });
+            Ok(Capture { frames, closed, target, _stop: Box::new(StopGuard(stop)) })
         })
     }
 }
