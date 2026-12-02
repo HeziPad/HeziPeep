@@ -10,8 +10,8 @@ use opus::{Application, Bitrate, Channels, Decoder, Encoder};
 use sonora::config::{EchoCanceller, GainController2, NoiseSuppression};
 use sonora::{AudioProcessing, Config, StreamConfig};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// The microphone counts as not working if it delivered nothing for this long.
@@ -241,8 +241,41 @@ fn soft_clip(x: f32) -> f32 {
     }
 }
 
+/// Hands a call's processed microphone audio (10 ms chunks, after echo cancelling, silent
+/// while muted) to a recording. Shared by every call; empty while nothing records.
+#[derive(Default)]
+pub struct MicTap {
+    tx: Mutex<Option<(u64, std::sync::mpsc::SyncSender<Vec<f32>>)>>,
+    next: AtomicU64,
+}
+
+impl MicTap {
+    /// Send microphone audio to `tx` until `detach` with the returned token.
+    pub fn attach(&self, tx: std::sync::mpsc::SyncSender<Vec<f32>>) -> u64 {
+        let token = self.next.fetch_add(1, Ordering::Relaxed) + 1;
+        *self.tx.lock().unwrap() = Some((token, tx));
+        token
+    }
+
+    /// Stop sending, unless someone else attached since.
+    pub fn detach(&self, token: u64) {
+        let mut tx = self.tx.lock().unwrap();
+        if tx.as_ref().is_some_and(|(t, _)| *t == token) {
+            *tx = None;
+        }
+    }
+
+    pub fn send(&self, samples: &[f32]) {
+        if let Some((_, tx)) = &*self.tx.lock().unwrap() {
+            let _ = tx.try_send(samples.to_vec()); // the recording is behind: drop
+        }
+    }
+}
+
 pub struct Engine {
     capture: Mutex<CaptureState>,
+    /// Where processed microphone audio also goes (a recording).
+    tap: Option<Arc<MicTap>>,
     play: Mutex<PlayState>,
     apm: Option<Mutex<AudioProcessing>>,
     send: SendFn,
@@ -293,12 +326,19 @@ impl Engine {
             play: Mutex::new(PlayState { sources: HashMap::new(), render: Vec::with_capacity(4096), silenced: HashSet::new() }),
             apm,
             send,
+            tap: None,
             muted: AtomicBool::new(false),
             mic_level: AtomicU32::new(0),
             no_mic: AtomicBool::new(false),
             created: Instant::now(),
             last_capture: Mutex::new(None),
         })
+    }
+
+    /// Also hand processed microphone audio to `tap`.
+    pub fn with_tap(mut self, tap: Arc<MicTap>) -> Self {
+        self.tap = Some(tap);
+        self
     }
 
     /// There's no usable microphone; the call goes on listen-only.
@@ -334,6 +374,9 @@ impl Engine {
             }
             if self.muted.load(Ordering::Relaxed) {
                 processed.fill(0.0);
+            }
+            if let Some(t) = &self.tap {
+                t.send(&processed);
             }
             st.frame.extend_from_slice(&processed);
             if st.frame.len() == FRAME {

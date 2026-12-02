@@ -19,6 +19,8 @@ pub struct Settings {
     pub multicast_ttl: u32,
     /// Where received files go. Empty = Downloads/HeziPeep.
     pub download_dir: String,
+    /// Where share recordings go. Empty = Videos/HeziPeep.
+    pub recordings_dir: String,
     /// Microphone/speaker device ids; empty = system default.
     pub input_device: String,
     pub output_device: String,
@@ -42,6 +44,7 @@ impl Default for Settings {
             manual_peers: vec![],
             multicast_ttl: 1,
             download_dir: String::new(),
+            recordings_dir: String::new(),
             input_device: String::new(),
             output_device: String::new(),
             voice_processing: true,
@@ -99,6 +102,10 @@ impl Settings {
         self.download_dir = self.download_dir.trim().to_string();
         if !self.download_dir.is_empty() && !Path::new(&self.download_dir).is_absolute() {
             bail!("The download folder must be a full path.");
+        }
+        self.recordings_dir = self.recordings_dir.trim().to_string();
+        if !self.recordings_dir.is_empty() && !Path::new(&self.recordings_dir).is_absolute() {
+            bail!("The recordings folder must be a full path.");
         }
         Ok(self)
     }

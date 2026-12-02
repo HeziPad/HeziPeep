@@ -65,8 +65,14 @@ pub enum Request {
         /// Viewers may ask to control it (older versions leave it out).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         control: bool,
+        /// The sharer is recording it (older versions leave it out).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        recording: bool,
     },
     ScreenStop { id: String },
+    /// Sharer → viewers: "I started (or stopped) recording share `id`." Older versions
+    /// answer with an error, which is ignored.
+    ScreenRecording { id: String, on: bool },
     /// Viewer → sharer: "is this share still running?"
     ScreenPing { id: String },
     /// Viewer → sharer: "may I control your screen?"

@@ -29,6 +29,8 @@
   });
   // Remote control: the sharer lets us ask (Windows sharers); `ctl` is where we are.
   let canControl = $state(false);
+  /** The sharer is recording this share. */
+  let recording = $state(false);
   let ctl = $state<ControlStatus>("none");
   let ctlNote = $state("");
   let noteTimer: ReturnType<typeof setTimeout> | undefined;
@@ -533,10 +535,12 @@
       if (s) {
         canControl = s.can_control;
         ctl = s.control;
+        recording = s.recording;
       }
     }).catch(() => {});
     onShare((s) => {
       if (s.id !== id) return;
+      recording = s.status !== "ended" && s.recording;
       if (s.status !== "ended") {
         canControl = s.can_control;
         ctl = s.control;
@@ -621,6 +625,10 @@
     </div>
   {/if}
 
+  {#if status === "live" && recording}
+    <div class="recbadge" role="status" title="The person sharing is recording this share">● Recording</div>
+  {/if}
+
   {#if status === "live" && (ctl === "offered" || controlling || ctlNote)}
     <div class="ctlbar" class:on={controlling} role="status">
       {#if ctl === "offered"}
@@ -660,6 +668,10 @@
   .ctlbar {
     position: absolute; top: 12px; left: 50%; transform: translateX(-50%); display: flex; gap: 10px; align-items: center;
     background: rgba(0, 0, 0, 0.7); padding: 6px 8px 6px 14px; border-radius: 10px; font-size: 13px; cursor: default;
+  }
+  .recbadge {
+    position: absolute; top: 12px; left: 12px; padding: 3px 10px; border-radius: 999px; background: rgba(214, 69, 69, 0.9);
+    color: #fff; font-size: 12px; font-weight: 600; pointer-events: none;
   }
   .ctlbar.on { background: rgba(150, 100, 10, 0.85); }
   .ctlbar .accept { background: #2f7de1; border-color: #2f7de1; font-weight: 600; }

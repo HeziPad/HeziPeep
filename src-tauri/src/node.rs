@@ -103,6 +103,8 @@ pub struct Events {
     pub on_update: Box<dyn Fn(&UpdateView) + Send + Sync>,
     pub on_group_calls: Box<dyn Fn(&[GroupCallView]) + Send + Sync>,
     pub on_share: Box<dyn Fn(&ShareView) + Send + Sync>,
+    /// A recording of our share was saved (or failed).
+    pub on_recording: Box<dyn Fn(&crate::screen::RecordingView) + Send + Sync>,
     pub on_group: Box<dyn Fn(&GroupView) + Send + Sync>,
     pub on_group_message: Box<dyn Fn(&GroupMessage) + Send + Sync>,
 }
@@ -182,6 +184,7 @@ impl Node {
             on_update,
             on_group_calls,
             on_share,
+            on_recording,
             on_group,
             on_group_message,
         } = events;
@@ -226,6 +229,8 @@ impl Node {
             control,
             speaker,
             Arc::from(on_share),
+            voice.mic_tap(),
+            Arc::from(on_recording),
         );
         let groups = Groups::new(
             store.clone(),
@@ -264,8 +269,9 @@ impl Node {
                 Request::CallLeave { id } => v.on_leave(&from, &id),
                 Request::CallHold { id, held } => v.on_hold(&from, &id, held),
                 Request::CallRing { id, group_id } => v.on_ring(&from, id, group_id),
-                Request::ScreenOffer { id, group_id, control } => sc.on_offer(&from, id, group_id, control),
+                Request::ScreenOffer { id, group_id, control, recording } => sc.on_offer(&from, id, group_id, control, recording),
                 Request::ScreenStop { id } => sc.on_stop(&from, &id),
+                Request::ScreenRecording { id, on } => sc.on_recording(&from, &id, on),
                 Request::ScreenPing { id } => sc.on_ping(&from, &id),
                 Request::ControlRequest { id } => sc.on_control_request(&from, &id),
                 Request::ControlOffer { id } => sc.on_control_offer(&from, &id),
@@ -339,6 +345,7 @@ mod tests {
         calls: Arc<Mutex<Vec<CallView>>>,
         logs: Arc<Mutex<Vec<CallLogEntry>>>,
         shares: Arc<Mutex<Vec<ShareView>>>,
+        recordings: Arc<Mutex<Vec<crate::screen::RecordingView>>>,
         group_views: Arc<Mutex<Vec<GroupView>>>,
         group_msgs: Arc<Mutex<Vec<GroupMessage>>>,
         played: Arc<Mutex<Vec<f32>>>,
@@ -420,6 +427,8 @@ mod tests {
         let played = Arc::new(Mutex::new(Vec::new()));
         let shares = Arc::new(Mutex::new(Vec::new()));
         let (i, t, cl, sh) = (inbox.clone(), transfers.clone(), calls.clone(), shares.clone());
+        let recordings = Arc::new(Mutex::new(Vec::new()));
+        let rc = recordings.clone();
         let group_views = Arc::new(Mutex::new(Vec::new()));
         let group_msgs = Arc::new(Mutex::new(Vec::new()));
         let (gr, gm) = (group_views.clone(), group_msgs.clone());
@@ -438,6 +447,7 @@ mod tests {
             on_update: Box::new(|_| {}),
             on_group_calls: Box::new(|_| {}),
             on_share: Box::new(move |x| sh.lock().unwrap().push(x.clone())),
+            on_recording: Box::new(move |x| rc.lock().unwrap().push(x.clone())),
             on_group: Box::new(move |x| gr.lock().unwrap().push(x.clone())),
             on_group_message: Box::new(move |x| gm.lock().unwrap().push(x.clone())),
         };
@@ -454,7 +464,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&c.update_dir);
         c.release_key = crate::update::tests::TEST_KEY.to_string();
         let node = Node::start(c, id, Arc::new(Store::memory()), settings, downloads.clone(), media, events).await.unwrap();
-        TestNode { node, inbox, transfers, calls, logs, shares, group_views, group_msgs, played, sound_played, input, downloads }
+        TestNode { node, inbox, transfers, calls, logs, shares, recordings, group_views, group_msgs, played, sound_played, input, downloads }
     }
 
     fn test_file(name: &str, len: usize) -> (PathBuf, Vec<u8>) {
@@ -629,6 +639,65 @@ mod tests {
         sleep(Duration::from_millis(300)).await;
         assert!(b.sound_played.lock().unwrap().len() <= len + 2, "the player stops with watching");
         a.node.screen.stop_share();
+    }
+
+    /// The sharer records a share nobody watches yet, during a call: viewers see that it's
+    /// recorded, and the file has the video, the PC's sound and the sharer's microphone.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn record_a_share() {
+        use crate::record::tests::{decode_sound, samples, tone};
+        use crate::screen::Status;
+        let (ia, ib) = (ident(72), ident(73));
+        let a = start(cfg(20454, 20460), &ia, "A").await;
+        let b = start(cfg(20454, 20460), &ib, "B").await;
+        until("discovery", || a.node.disc.is_online(&ib.id) && b.node.disc.is_online(&ia.id)).await;
+        a.node.voice.call(&ib.id).unwrap();
+        until("ringing", || b.call_status(crate::voice::Status::Ringing)).await;
+        b.node.voice.accept(crate::voice::AcceptMode::Hold).await.unwrap();
+        until("in a call", || a.call_status(crate::voice::Status::Active)).await;
+
+        let share = a.node.screen.start_share(&ib.id, ShareMode::Sharp, BITRATE_AUTO, false).await.unwrap();
+        until("offer", || b.last_share().is_some_and(|s| s.id == share.id && s.status == Status::Offered)).await;
+        let dir = a.downloads.join("Recordings");
+        let view = a.node.screen.start_recording(&dir, "Share with B").unwrap();
+        assert!(view.recording);
+        assert!(a.node.screen.start_recording(&dir, "again").is_err(), "one recording at a time");
+        until("B sees it's recorded", || b.last_share().is_some_and(|s| s.id == share.id && s.recording)).await;
+        sleep(Duration::from_millis(1500)).await;
+        // Nobody watched, yet frames were encoded for the recording.
+        assert!(a.node.screen.frames_encoded() > 5, "encoded while recording ({})", a.node.screen.frames_encoded());
+        b.node.screen.watch(&share.id).unwrap();
+        until("viewer counted", || a.last_share().is_some_and(|s| s.viewers == 1)).await;
+        sleep(Duration::from_millis(1000)).await;
+        a.node.screen.stop_recording();
+        until("B sees it stopped", || b.last_share().is_some_and(|s| s.id == share.id && !s.recording)).await;
+        until("saved", || a.recordings.lock().unwrap().len() == 1).await;
+        let r = a.recordings.lock().unwrap()[0].clone();
+        assert_eq!((r.share_id.as_str(), r.peer_id.as_str()), (share.id.as_str(), ib.id.as_str()));
+        assert!(r.error.is_none(), "{:?}", r.error);
+        assert_eq!(r.files, vec![dir.join("Share with B.mp4").to_string_lossy().to_string()]);
+
+        let data = std::fs::read(&r.files[0]).unwrap();
+        let video = samples(&data, 1);
+        assert!(video.len() > 20, "video frames ({})", video.len());
+        let pcm = decode_sound(&data);
+        let secs = pcm.len() as f32 / 2.0 / 48_000.0;
+        assert!(secs > 2.0, "sound lasts ({secs} s)");
+        let mid = &pcm[pcm.len() / 4..pcm.len() * 3 / 4];
+        // PC: left 440 Hz, right 660 Hz. Microphone: 440 Hz on both sides.
+        let (pc_right, mic_right) = (tone(mid, 1, 660.0), tone(mid, 1, 440.0));
+        assert!(pc_right > 0.15, "the PC's sound is in it ({pc_right})");
+        assert!(mic_right > 0.1, "the microphone is in it ({mic_right})");
+
+        // A new recording doesn't overwrite the first file; stopping the share ends it.
+        a.node.screen.start_recording(&dir, "Share with B").unwrap();
+        sleep(Duration::from_millis(500)).await;
+        a.node.screen.stop_share();
+        until("saved again", || a.recordings.lock().unwrap().len() == 2).await;
+        let r = a.recordings.lock().unwrap()[1].clone();
+        assert_eq!(r.files, vec![dir.join("Share with B (1).mp4").to_string_lossy().to_string()]);
+        a.node.voice.hang_up();
+        let _ = std::fs::remove_dir_all(&a.downloads);
     }
 
     /// A viewer whose window doesn't keep up holds the sharer back (fewer frames encoded)

@@ -12,6 +12,7 @@ mod protocol;
 mod screen;
 mod sound;
 mod ranges;
+mod record;
 mod settings;
 mod store;
 mod tls;
@@ -32,6 +33,7 @@ use tauri_plugin_opener::OpenerExt;
 struct AppState {
     dir: PathBuf,
     default_downloads: PathBuf,
+    default_recordings: PathBuf,
     identity: identity::Identity,
     profile: Option<String>,
     settings: Mutex<Settings>,
@@ -49,6 +51,7 @@ struct SelfInfo {
     os: String,
     profile: Option<String>,
     download_dir: String,
+    recordings_dir: String,
     data_dir: String,
     version: String,
 }
@@ -73,6 +76,7 @@ async fn get_self(state: State<'_, AppState>) -> CmdResult<SelfInfo> {
         os: std::env::consts::OS.into(),
         profile: state.profile.clone(),
         download_dir: download_dir(&settings, &state.default_downloads).to_string_lossy().to_string(),
+        recordings_dir: recordings_dir(&settings, &state.default_recordings).to_string_lossy().to_string(),
         data_dir: state.dir.to_string_lossy().to_string(),
         version: env!("CARGO_PKG_VERSION").into(),
     })
@@ -83,6 +87,14 @@ fn download_dir(s: &Settings, default: &Path) -> PathBuf {
         default.to_path_buf()
     } else {
         PathBuf::from(&s.download_dir)
+    }
+}
+
+fn recordings_dir(s: &Settings, default: &Path) -> PathBuf {
+    if s.recordings_dir.is_empty() {
+        default.to_path_buf()
+    } else {
+        PathBuf::from(&s.recordings_dir)
     }
 }
 
@@ -437,6 +449,35 @@ async fn watch_stats(state: State<'_, AppState>, id: String) -> CmdResult<Option
     Ok(state.node.screen.watch_stats(&id))
 }
 
+/// Record the current share into the recordings folder. `title`: the file name without
+/// ".mp4" (the page makes it, in local time).
+#[tauri::command]
+async fn start_recording(state: State<'_, AppState>, title: String) -> CmdResult<screen::ShareView> {
+    let dir = recordings_dir(&state.settings.lock().unwrap().clone(), &state.default_recordings);
+    state.node.screen.start_recording(&dir, &title).map_err(err)
+}
+
+#[tauri::command]
+async fn stop_recording(state: State<'_, AppState>) -> CmdResult<()> {
+    state.node.screen.stop_recording();
+    Ok(())
+}
+
+/// Show a saved recording in its folder (or play it).
+#[tauri::command]
+async fn open_recording(app: AppHandle, path: String, reveal: bool) -> CmdResult<()> {
+    let path = PathBuf::from(path);
+    if !path.exists() {
+        return Err("The file is no longer there.".into());
+    }
+    let r = if reveal {
+        app.opener().reveal_item_in_dir(&path)
+    } else {
+        app.opener().open_path(path.to_string_lossy(), None::<&str>)
+    };
+    r.map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 async fn stop_share(state: State<'_, AppState>) -> CmdResult<()> {
     state.node.screen.stop_share();
@@ -605,6 +646,9 @@ pub fn run() {
             set_watch_packets,
             screen_packets,
             stop_share,
+            start_recording,
+            stop_recording,
+            open_recording,
             request_control,
             answer_control_offer,
             stop_control,
@@ -657,7 +701,16 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             Some(p) => format!("HeziPeep ({p})"),
             None => "HeziPeep".into(),
         });
+    let default_recordings = app
+        .path()
+        .video_dir()
+        .unwrap_or_else(|_| default_downloads.clone())
+        .join(match &profile {
+            Some(p) => format!("HeziPeep ({p})"),
+            None => "HeziPeep".into(),
+        });
     let (h6, h7, h8) = (app.handle().clone(), app.handle().clone(), app.handle().clone());
+    let h12 = app.handle().clone();
     let (h9, h10, h11) = (app.handle().clone(), app.handle().clone(), app.handle().clone());
     let (h1, h2, h3, h4, h5) = (
         app.handle().clone(),
@@ -702,6 +755,9 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }),
+        on_recording: Box::new(move |r| {
+            let _ = h12.emit("recording", r);
+        }),
         on_group: Box::new(move |g| {
             let _ = h6.emit("group", g);
         }),
@@ -722,6 +778,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     app.manage(AppState {
         dir,
         default_downloads,
+        default_recordings,
         identity,
         profile,
         settings: Mutex::new(settings),

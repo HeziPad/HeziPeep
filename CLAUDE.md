@@ -173,6 +173,19 @@ not `tauri.conf.json`, and only after `AppState` is managed, because the page ca
   packet and closed after 3 s without packets. Volume/mute in the viewer window. `SoundBackend` is
   injected via `Media.sound` (`FakeSound` in tests). Calls: you can mute a person for yourself
   (`Engine::set_silenced`; they are still decoded so they stay in step).
+- Recording (`record.rs`, decided 2026-12-02): only the **sharer** records their own share (Record
+  button on the sharing bar) into the `recordings_dir` setting (empty = Videos/HeziPeep). No second
+  encode: `encode_loop` hands each H.264 frame to the recorder (and keeps encoding with no viewers
+  while recording); a full recorder queue skips to the next keyframe. Sound = PC sound (captured
+  while recording even if the share's sound switch is off; the switch only decides what viewers hear)
+  + the active call's processed mic (`audio::MicTap`, owned by `Voice`, given to every `Engine`),
+  mixed on a fixed 20 ms clock 60 ms late (WASAPI loopback is silent when nothing plays) → stereo Opus.
+  Own fragmented-MP4 muxer (avc1 + Opus/dOps, ~1 s `moof`s so a crash keeps what was written; a
+  clean stop adds `mfra` and patches the `mvhd`/`mehd` duration). A new picture size → `… (part 2).mp4`.
+  Viewers see a badge: `ScreenRecording {id,on}` RPC + `ScreenOffer.recording` (old versions ignore).
+  A finished file is the `recording` event; the UI's bar offers Play / Show in folder / Send (normal
+  file transfer). The file name (local time) comes from the page. Checked playable in GStreamer and
+  Chrome (`recording_sample` test writes one).
 - Remote control (`control.rs` + `screen/remote.rs`, Windows sharers only; decided 2026-11-30): a
   viewer asks (`ControlRequest` → sharer's Allow/Deny → `ControlAnswer`) or the sharer offers
   (`ControlOffer` → viewer's `ControlAnswer`); one controller per share; `ControlEnd` from either

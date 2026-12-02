@@ -25,7 +25,7 @@
 //! Every call that ends is written to the call log (shown in the chat with that person
 //! or group; missed calls count as unread).
 
-use crate::audio::{Engine, Stats};
+use crate::audio::{Engine, MicTap, Stats};
 use crate::devices::AudioBackend;
 use crate::discovery::Discovery;
 use crate::group::is_joined;
@@ -373,6 +373,8 @@ struct Inner {
     available: Mutex<HashMap<String, Available>>,
     /// Group calls I declined, missed or left: they don't ring again by themselves.
     dismissed: Mutex<HashSet<String>>,
+    /// The active call's microphone, for a recording of a screen share.
+    mic_tap: Arc<MicTap>,
 }
 
 #[derive(Clone)]
@@ -435,7 +437,13 @@ impl Voice {
             devices: Mutex::new(devices),
             available: Mutex::default(),
             dismissed: Mutex::default(),
+            mic_tap: Arc::default(),
         }))
+    }
+
+    /// Where calls hand their processed microphone audio (for share recordings).
+    pub fn mic_tap(&self) -> Arc<MicTap> {
+        self.0.mic_tap.clone()
     }
 
     pub fn set_devices(&self, d: Devices) {
@@ -1147,7 +1155,8 @@ impl Voice {
                     let _ = t.send_datagram(&p, b.clone());
                 }
             }),
-        )?);
+        )?
+        .with_tap(self.0.mic_tap.clone()));
         engine.muted.store(muted, Ordering::Relaxed);
         let backend = self.0.backend.clone();
         let e2 = engine.clone();

@@ -1,7 +1,9 @@
 <script lang="ts">
+  import { untrack } from "svelte";
   import {
     BITRATE_OPTIONS, BITRATE_UNLIMITED, answerControlRequest, endControl, fmtMbps, offerControl, setShareBitrate, setShareMode, setShareSound,
-    shareStats, statRates, stopShare, watchShare, type ShareMode, type ShareView, type StreamStats,
+    duration, recordingTitle, shareStats, startRecording, statRates, stopRecording, stopShare, watchShare,
+    type ShareMode, type ShareView, type StreamStats,
   } from "$lib/api";
 
   let { share, peerName, groupName = null, nameOf, onError }: {
@@ -35,10 +37,38 @@
     return () => clearInterval(timer);
   });
 
+  // How long the recording has been going (counted here; the bar stays while sharing).
+  let recStart = $state<number | null>(null);
+  let now = $state(Date.now());
+  $effect(() => {
+    if (!share.outgoing || !share.recording) {
+      recStart = null;
+      return;
+    }
+    untrack(() => (recStart ??= Date.now()));
+    now = Date.now();
+    const timer = setInterval(() => (now = Date.now()), 1000);
+    return () => clearInterval(timer);
+  });
+
+  function toggleRecording() {
+    run(async () => {
+      if (share.recording) await stopRecording();
+      else await startRecording(recordingTitle(groupName ? `${groupName} presentation` : `Screen share with ${peerName}`));
+    });
+  }
+
   const shortLabel = (kbps: number) => (kbps === 0 ? "Auto" : kbps === BITRATE_UNLIMITED ? "No limit" : `${kbps / 1000} Mbit/s`);
 </script>
 
 {#snippet controls()}
+  <button class="rec" class:on={share.recording} aria-pressed={share.recording} onclick={toggleRecording}
+    title={share.recording
+      ? "Recording your screen and sound (your computer's sound and, in a call, your microphone). Click to stop and save."
+      : "Record this share to a video file (screen, your computer's sound and, in a call, your microphone). Viewers see that you're recording."}>
+    <span class="rec-dot" aria-hidden="true"></span>
+    {share.recording ? `Stop recording · ${duration(now - (recStart ?? now))}` : "Record"}
+  </button>
   <div class="modes" role="group" aria-label="Picture">
     {#each [["sharp", "Sharp", "30 fps: text and details stay crisp"], ["smooth", "Smooth", "Up to 60 fps for scrolling and video, on the same bitrate limit"]] as [m, label, tip] (m)}
       <button class:on={share.mode === m} aria-pressed={share.mode === m} title={tip}
@@ -103,6 +133,7 @@
     <span class="text">
       <strong>{peerName}</strong> {groupName ? "is presenting in" : "is sharing their screen"}
       {#if groupName}<strong>{groupName}</strong>{/if}
+      {#if share.recording}<span class="rec-badge" title="{peerName} is recording this share">● Recording</span>{/if}
     </span>
     <button class="primary" onclick={() => run(() => watchShare(share.id))}>
       {share.status === "watching" ? "Show" : "Watch"}
@@ -152,6 +183,11 @@
   .sound { display: flex; align-items: center; gap: 5px; padding: 5px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--panel); color: inherit; }
   .sound.on { background: var(--accent); color: #fff; border-color: var(--accent); font-weight: 600; }
   .warn { color: #d64545; opacity: 1; }
+  .rec { display: flex; align-items: center; gap: 6px; padding: 5px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--panel); color: inherit; font-variant-numeric: tabular-nums; }
+  .rec-dot { width: 10px; height: 10px; border-radius: 50%; background: #d64545; }
+  .rec.on { background: #d64545; color: #fff; border-color: #d64545; font-weight: 600; }
+  .rec.on .rec-dot { background: #fff; border-radius: 2px; }
+  .rec-badge { margin-left: 8px; padding: 2px 8px; border-radius: 999px; background: #d64545; color: #fff; font-size: 12px; font-weight: 600; white-space: nowrap; }
   .give { padding: 5px 10px; border-radius: 8px; }
   .ctl { display: flex; align-items: center; gap: 10px; padding: 8px 20px; border-bottom: 1px solid var(--line); background: var(--panel); }
   .ctl.ask { background: color-mix(in srgb, #e0a020 22%, var(--panel)); }

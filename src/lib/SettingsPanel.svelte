@@ -8,7 +8,7 @@
 
   let { me, onSaved }: { me: SelfInfo | null; onSaved: () => void } = $props();
 
-  let form = $state({ name: "", ranges: "", manual: "", ttl: 1, downloads: "", input: "", output: "", processing: true, dnd: false, invisible: false, bitrate: 0 });
+  let form = $state({ name: "", ranges: "", manual: "", ttl: 1, downloads: "", recordings: "", input: "", output: "", processing: true, dnd: false, invisible: false, bitrate: 0 });
   let inputs = $state<AudioDevice[]>([]);
   let outputs = $state<AudioDevice[]>([]);
   let error = $state("");
@@ -22,6 +22,7 @@
       manual: s.manual_peers.join("\n"),
       ttl: s.multicast_ttl,
       downloads: s.download_dir,
+      recordings: s.recordings_dir,
       input: s.input_device,
       output: s.output_device,
       processing: s.voice_processing,
@@ -45,6 +46,7 @@
         manual_peers: lines(form.manual),
         multicast_ttl: Number(form.ttl) || 1,
         download_dir: form.downloads,
+        recordings_dir: form.recordings,
         input_device: form.input,
         output_device: form.output,
         voice_processing: form.processing,
@@ -127,6 +129,11 @@
   async function chooseFolder() {
     const dir = await open({ directory: true, title: "Folder for received files", defaultPath: me?.download_dir });
     if (typeof dir === "string") form.downloads = dir;
+  }
+
+  async function chooseRecordingsFolder() {
+    const dir = await open({ directory: true, title: "Folder for recordings", defaultPath: me?.recordings_dir });
+    if (typeof dir === "string") form.recordings = dir;
   }
 
   onMount(() => {
@@ -213,6 +220,14 @@
       </select>
     </label>
     <small class="muted">For new shares; you can also change it on the sharing bar while sharing. Higher looks sharper in fast motion but uses more of the network, once per viewer.</small>
+    <div class="field">
+      <span>Recordings</span>
+      <div class="folder">
+        <input bind:value={form.recordings} placeholder={me?.recordings_dir ?? ""} aria-label="Folder for recordings" />
+        <button type="button" class="ghost" onclick={chooseRecordingsFolder}>Choose…</button>
+      </div>
+      <small class="muted">Where recordings of your shares are saved. Leave empty to use {me?.recordings_dir ?? "your Videos folder"}.</small>
+    </div>
   </fieldset>
 
   <label class="narrow">

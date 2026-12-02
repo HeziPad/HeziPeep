@@ -5,13 +5,14 @@
   import CallBar from "$lib/CallBar.svelte";
   import IncomingCall from "$lib/IncomingCall.svelte";
   import ShareBar from "$lib/ShareBar.svelte";
+  import RecordingBar from "$lib/RecordingBar.svelte";
   import GroupChat from "$lib/GroupChat.svelte";
   import GroupDialog from "$lib/GroupDialog.svelte";
   import { getCurrentWindow, UserAttentionType } from "@tauri-apps/api/window";
   import UpdateBar from "$lib/UpdateBar.svelte";
   import {
     elapsed, getCalls, getGroupCalls, getGroups, onGroupCalls, type GroupCall, getPeers, getSelf, getShares, onCalls, onCallEnded, onCallLog,
-    onGroup, onGroupMessage, onMessage, onPeers, onShare, getSettings, saveSettings,
+    onGroup, onGroupMessage, onMessage, onPeers, onRecording, onShare, getSettings, saveSettings, type RecordingView,
     onTransfer, osLabel, rescan, watchShare, type Calls, type CallView, type Group, type Peer, type SelfInfo, type Settings, type ShareView,
   } from "$lib/api";
 
@@ -26,6 +27,8 @@
   const call = $derived(calls.active);
   let settings = $state<Settings | null>(null);
   let shares = $state<ShareView[]>([]);
+  /** Recordings of my shares that finished, until closed. */
+  let recordings = $state<RecordingView[]>([]);
   let groups = $state<Group[]>([]);
   /** Calls going on in my groups that I'm not in. */
   let groupCalls = $state<GroupCall[]>([]);
@@ -161,6 +164,7 @@
       }));
       shares = await getShares();
       unlisten.push(await onShare(handleShare));
+      unlisten.push(await onRecording((r) => (recordings = [...recordings.filter((x) => x.share_id !== r.share_id || x.files.join() !== r.files.join()), r])));
       unlisten.push(await onPeers((p) => (peers = p)));
       await refreshGroups();
       groupCalls = await getGroupCalls();
@@ -295,6 +299,10 @@
     <UpdateBar {nameOf} onError={showToast} />
     {#each shares as s (s.id)}
       <ShareBar share={s} peerName={nameOf(s.peer_id)} groupName={groupName(s.group_id)} {nameOf} onError={showToast} />
+    {/each}
+    {#each recordings as r (r.share_id + r.files.join())}
+      <RecordingBar rec={r} sendTo={groupName(r.group_id) ?? (r.peer_id ? nameOf(r.peer_id) : null)}
+        onClose={() => (recordings = recordings.filter((x) => x !== r))} onError={showToast} onInfo={showToast} />
     {/each}
     <div class="content">
       {#if showSettings}

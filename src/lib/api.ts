@@ -30,6 +30,8 @@ export interface SelfInfo {
   os: string;
   profile: string | null;
   download_dir: string;
+  /** Where recordings of my shares go (the setting, or the default). */
+  recordings_dir: string;
   data_dir: string;
   version: string;
 }
@@ -50,6 +52,8 @@ export interface Settings {
   manual_peers: string[];
   multicast_ttl: number;
   download_dir: string;
+  /** Where recordings of my shares go; "" = Videos/HeziPeep. */
+  recordings_dir: string;
   input_device: string;
   output_device: string;
   voice_processing: boolean;
@@ -274,6 +278,20 @@ export interface ShareView {
   control_requests: string[];
   /** Outgoing: who is watching. */
   watchers: string[];
+  /** Outgoing: you're recording it. Incoming: the sharer is recording it. */
+  recording: boolean;
+}
+
+/** A recording of my share that finished (the `recording` event). */
+export interface RecordingView {
+  share_id: string;
+  /** 1:1: who I shared with. Group: "". */
+  peer_id: string;
+  group_id: string | null;
+  /** Files saved: more than one if the shared window changed size while recording. */
+  files: string[];
+  /** Why it stopped early, or why nothing was saved. */
+  error: string | null;
 }
 
 /** "paused": the sharer is using their own mouse or keyboard right now. */
@@ -369,6 +387,18 @@ export const setShareMode = (mode: ShareMode) => {
 };
 
 export const stopShare = () => invoke<void>("stop_share");
+/** Record my current share into the recordings folder, as `title`.mp4. */
+export const startRecording = (title: string) => invoke<ShareView>("start_recording", { title });
+export const stopRecording = () => invoke<void>("stop_recording");
+/** Play a saved recording, or show it in its folder. */
+export const openRecording = (path: string, reveal: boolean) => invoke<void>("open_recording", { path, reveal });
+export const onRecording = (cb: (r: RecordingView) => void): Promise<UnlistenFn> =>
+  listen<RecordingView>("recording", (e) => cb(e.payload));
+/** A file name for a recording: what it is and when it started (local time). */
+export function recordingTitle(what: string, d = new Date()): string {
+  const p = (n: number) => String(n).padStart(2, "0");
+  return `${what} ${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}-${p(d.getMinutes())}`;
+}
 /** Viewer: ask to control a share (accepts an open offer). */
 export const requestControl = (id: string) => invoke<void>("request_control", { id });
 export const answerControlOffer = (id: string, accept: boolean) => invoke<void>("answer_control_offer", { id, accept });

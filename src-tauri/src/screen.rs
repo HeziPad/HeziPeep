@@ -13,9 +13,11 @@
 //! In a group, one person presents at a time: an offer from another member stops our own
 //! share in that group.
 
+use crate::audio::MicTap;
 use crate::capture::{Capture, RawFrame, ScreenSource};
 use crate::control::{InputBackend, Target};
 use crate::discovery::Discovery;
+use crate::record::{Recording, Saved, Video};
 use crate::group::is_joined;
 use crate::store::Store;
 use crate::transport::{Request, Response, Transport, KIND_SCREEN};
@@ -24,6 +26,7 @@ use crate::video::{ShareMode, VideoDecoder, VideoEncoder};
 use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -130,7 +133,24 @@ pub struct ShareView {
     pub control_requests: Vec<String>,
     /// Outgoing: who is watching.
     pub watchers: Vec<String>,
+    /// Outgoing: we're recording it. Incoming: the sharer is recording it.
+    pub recording: bool,
 }
+
+/// A recording of our share that finished (sent as the `recording` event).
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct RecordingView {
+    pub share_id: String,
+    /// 1:1: who we shared with. Group: empty.
+    pub peer_id: String,
+    pub group_id: Option<String>,
+    /// The files saved (more than one if the picture size changed while recording).
+    pub files: Vec<String>,
+    /// Why it stopped early, or why nothing was saved.
+    pub error: Option<String>,
+}
+
+pub type OnRecording = Arc<dyn Fn(&RecordingView) + Send + Sync>;
 
 /// Running totals for the stats line; the UI turns them into rates once a second.
 #[derive(Default)]
@@ -214,7 +234,14 @@ struct EncodedFrame {
     seq: u64,
     key: bool,
     head: [u8; 9],
-    data: Vec<u8>,
+    data: bytes::Bytes,
+}
+
+/// Our share's recording, while it runs.
+struct ActiveRecording {
+    /// Tells this recording apart from a later one (its end is reported from its thread).
+    n: u64,
+    rec: Recording,
 }
 
 /// State shared between a share's encoder and its viewers.
@@ -239,11 +266,24 @@ struct Shared {
     /// Who is watching (peer id → open streams), for the sound datagrams.
     watchers: Mutex<HashMap<String, usize>>,
     stats: Stats,
+    /// Frames and sound also go here while recording.
+    recording: Mutex<Option<ActiveRecording>>,
+    /// Wakes the encoder without a new captured picture (a recording started on a still screen).
+    kick: tokio::sync::Notify,
 }
 
 impl Shared {
     fn mode(&self) -> ShareMode {
         if self.smooth.load(Ordering::SeqCst) { ShareMode::Smooth } else { ShareMode::Sharp }
+    }
+
+    fn recording(&self) -> bool {
+        self.recording.lock().unwrap().is_some()
+    }
+
+    /// Sending the PC's sound to viewers: switched on and someone watches.
+    fn sending_sound(&self) -> bool {
+        self.sound.load(Ordering::SeqCst) && !self.watchers.lock().unwrap().is_empty()
     }
 }
 
@@ -282,6 +322,8 @@ struct Incoming {
     /// The sharer lets us ask for control.
     can_control: bool,
     control: remote::InControl,
+    /// The sharer is recording it.
+    recording: bool,
 }
 
 struct IncomingSound {
@@ -373,6 +415,11 @@ struct Inner {
     /// Guards against starting two shares while the system picker is open.
     starting: AtomicBool,
     incoming: Mutex<HashMap<String, Incoming>>,
+    /// The active call's microphone, mixed into recordings.
+    mic: Arc<MicTap>,
+    on_recording: OnRecording,
+    /// Recordings end on their own thread; work from there is spawned on this runtime.
+    rt: tokio::runtime::Handle,
 }
 
 #[derive(Clone)]
@@ -508,9 +555,10 @@ async fn encode_loop(shared: Arc<Shared>, mut frames: watch::Receiver<Option<Arc
     loop {
         tokio::select! {
             r = frames.changed() => if r.is_err() { break },
+            _ = shared.kick.notified() => {}
             _ = stop.changed() => break,
         }
-        if shared.viewers.load(Ordering::SeqCst) == 0 {
+        if shared.viewers.load(Ordering::SeqCst) == 0 && !shared.recording() {
             shared.want_key.store(true, Ordering::SeqCst);
             continue;
         }
@@ -566,7 +614,15 @@ async fn encode_loop(shared: Arc<Shared>, mut frames: watch::Receiver<Option<Arc
         head[4] = if e.keyframe { FLAG_KEY } else { 0 };
         head[5..7].copy_from_slice(&(e.width as u16).to_be_bytes());
         head[7..9].copy_from_slice(&(e.height as u16).to_be_bytes());
-        shared.encoded.send_replace(Some(Arc::new(EncodedFrame { seq, key: e.keyframe, head, data: e.data })));
+        let data = bytes::Bytes::from(e.data);
+        if let Some(r) = shared.recording.lock().unwrap().as_ref() {
+            // A frame the recording had no room for: it waits for the next keyframe.
+            let v = Video { at: t, seq, key: e.keyframe, width: e.width as u16, height: e.height as u16, data: data.clone() };
+            if !r.rec.video(v) {
+                shared.want_key.store(true, Ordering::SeqCst);
+            }
+        }
+        shared.encoded.send_replace(Some(Arc::new(EncodedFrame { seq, key: e.keyframe, head, data })));
     }
 }
 
@@ -582,6 +638,8 @@ impl Screen {
         input: Arc<dyn InputBackend>,
         speaker: String,
         on_share: OnShare,
+        mic: Arc<MicTap>,
+        on_recording: OnRecording,
     ) -> Self {
         Self(Arc::new(Inner {
             transport,
@@ -596,6 +654,9 @@ impl Screen {
             outgoing: Mutex::new(None),
             starting: AtomicBool::new(false),
             incoming: Mutex::default(),
+            mic,
+            on_recording,
+            rt: tokio::runtime::Handle::current(),
         }))
     }
 
@@ -729,6 +790,7 @@ impl Screen {
                 w.sort();
                 w
             },
+            recording: o.shared.recording(),
         })
     }
 
@@ -741,6 +803,7 @@ impl Screen {
             status: if i.watching.is_some() { Status::Watching } else { Status::Offered },
             can_control: i.can_control,
             control: i.control.status,
+            recording: i.recording,
             ..Default::default()
         })
     }
@@ -805,6 +868,94 @@ impl Screen {
         }
     }
 
+    /// Record the current share into `dir/<title>.mp4` (or `<title> (1).mp4`, … if taken).
+    pub fn start_recording(&self, dir: &Path, title: &str) -> Result<ShareView> {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let found = self.0.outgoing.lock().unwrap().as_ref().map(|o| (o.id.clone(), o.peer_id.clone(), o.group_id.clone(), o.shared.clone()));
+        let Some((id, peer_id, group_id, shared)) = found else { bail!("You're not sharing your screen.") };
+        if shared.recording() {
+            bail!("You're already recording.");
+        }
+        let path = crate::files::unique_path(dir, &crate::files::safe_name(&format!("{}.mp4", title.trim())));
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let sh = shared.clone();
+        let request_key = Box::new(move || sh.want_key.store(true, Ordering::SeqCst));
+        let s = self.clone();
+        let (id2, sh2) = (id.clone(), shared.clone());
+        let done = Box::new(move |saved: Saved| {
+            // Runs on the recording's thread once its file is closed. If it stopped by
+            // itself (a write error), the share stops showing it as recording.
+            let ours = {
+                let mut r = sh2.recording.lock().unwrap();
+                if r.as_ref().is_some_and(|r| r.n == n) { r.take() } else { None }
+            };
+            if let Some(r) = ours {
+                // Dropping it here (not in the lock) only sets a flag: this thread is done.
+                drop(r);
+                if let Some(v) = s.outgoing_view().filter(|v| v.id == id2) {
+                    s.emit(v);
+                    s.tell_recording(&id2, false);
+                }
+            }
+            (s.0.on_recording)(&RecordingView {
+                share_id: id2,
+                peer_id,
+                group_id,
+                files: saved.files.iter().map(|f| f.to_string_lossy().to_string()).collect(),
+                error: saved.error,
+            });
+        });
+        let rec = Recording::start(path, self.0.mic.clone(), request_key, done)?;
+        {
+            let mut r = shared.recording.lock().unwrap();
+            if r.is_some() {
+                bail!("You're already recording.");
+            }
+            *r = Some(ActiveRecording { n, rec });
+        }
+        shared.want_key.store(true, Ordering::SeqCst);
+        shared.kick.notify_one();
+        self.tell_recording(&id, true);
+        let view = self.outgoing_view().ok_or_else(|| anyhow!("You're not sharing your screen."))?;
+        self.emit(view.clone());
+        Ok(view)
+    }
+
+    /// Stop recording the current share (the file is finished in the background and
+    /// reported with the `recording` event).
+    pub fn stop_recording(&self) {
+        let found = self.0.outgoing.lock().unwrap().as_ref().map(|o| (o.id.clone(), o.shared.clone()));
+        let Some((id, shared)) = found else { return };
+        let taken = shared.recording.lock().unwrap().take();
+        if taken.is_some() {
+            drop(taken);
+            self.tell_recording(&id, false);
+            if let Some(v) = self.outgoing_view() {
+                self.emit(v);
+            }
+        }
+    }
+
+    /// Tell everyone our share was offered to that we started or stopped recording it.
+    fn tell_recording(&self, id: &str, on: bool) {
+        let tell = match self.0.outgoing.lock().unwrap().as_ref().filter(|o| o.id == id) {
+            Some(o) => {
+                let mut t = o.offered.clone();
+                if !o.peer_id.is_empty() {
+                    t.insert(o.peer_id.clone());
+                }
+                t
+            }
+            None => return,
+        };
+        for p in tell {
+            let (t, req) = (self.0.transport.clone(), Request::ScreenRecording { id: id.to_string(), on });
+            self.0.rt.spawn(async move {
+                let _ = t.request(&p, &req).await;
+            });
+        }
+    }
+
     /// Speakers for shares' sound (from Settings).
     pub fn set_speaker(&self, device: &str) {
         *self.0.speaker.lock().unwrap() = device.to_string();
@@ -846,6 +997,8 @@ impl Screen {
             sound: AtomicBool::new(sound),
             watchers: Mutex::default(),
             stats: Stats::default(),
+            recording: Mutex::default(),
+            kick: tokio::sync::Notify::new(),
         });
         let encoder = tokio::spawn(encode_loop(shared.clone(), capture.frames.clone(), stop.subscribe()));
         let sound_task = tokio::spawn(sound_loop(self.clone(), shared.clone(), share_tag(&id), stop.subscribe()));
@@ -900,7 +1053,7 @@ impl Screen {
             return Ok(view);
         }
         let control = view.can_control;
-        match self.0.transport.request(peer_id, &Request::ScreenOffer { id: id.clone(), group_id: None, control }).await {
+        match self.0.transport.request(peer_id, &Request::ScreenOffer { id: id.clone(), group_id: None, control, recording: false }).await {
             Ok(Response::Ok | Response::Have { .. }) => {
                 if let Some(o) = self.0.outgoing.lock().unwrap().as_mut().filter(|o| o.id == id) {
                     o.offered.insert(peer_id.to_string());
@@ -921,13 +1074,14 @@ impl Screen {
 
     /// Offer our group share to online members who haven't had it yet.
     fn offer_to_group(&self) {
-        let (id, gid, offered, control) = match self.0.outgoing.lock().unwrap().as_ref() {
+        let (id, gid, offered, control, shared) = match self.0.outgoing.lock().unwrap().as_ref() {
             Some(o) => match &o.group_id {
-                Some(g) => (o.id.clone(), g.clone(), o.offered.clone(), o.can_control),
+                Some(g) => (o.id.clone(), g.clone(), o.offered.clone(), o.can_control, o.shared.clone()),
                 None => return,
             },
             None => return,
         };
+        let recording = shared.recording();
         let members: Vec<String> = match self.0.store.group(&gid) {
             Ok(Some(g)) if is_joined(&g, &self.0.me) => g
                 .members
@@ -945,7 +1099,7 @@ impl Screen {
                 None => return,
             };
             let s = self.clone();
-            let req = Request::ScreenOffer { id: id.clone(), group_id: Some(gid.clone()), control };
+            let req = Request::ScreenOffer { id: id.clone(), group_id: Some(gid.clone()), control, recording };
             let id = id.clone();
             tokio::spawn(async move {
                 let ok = matches!(s.0.transport.request(&p, &req).await, Ok(Response::Ok));
@@ -972,6 +1126,8 @@ impl Screen {
         };
         let Some(out) = out else { return };
         let _ = out.stop.send(true);
+        // The recording finishes its file and reports on its own.
+        drop(out.shared.recording.lock().unwrap().take());
         self.emit(ShareView {
             id: out.id.clone(),
             peer_id: out.peer_id.clone(),
@@ -1124,7 +1280,7 @@ impl Screen {
 
     // ---- watching ----
 
-    pub fn on_offer(&self, from: &str, id: String, group_id: Option<String>, control: bool) -> Response {
+    pub fn on_offer(&self, from: &str, id: String, group_id: Option<String>, control: bool, recording: bool) -> Response {
         if !valid_id(&id) {
             return Response::Error { message: "invalid share".into() };
         }
@@ -1145,7 +1301,8 @@ impl Screen {
                 }
             }
         }
-        self.0.incoming.lock().unwrap().entry(id.clone()).or_insert_with(|| Incoming {
+        let mut inc = self.0.incoming.lock().unwrap();
+        let i = inc.entry(id.clone()).or_insert_with(|| Incoming {
             peer_id: from.to_string(),
             group_id: group_id.clone(),
             missed_pings: 0,
@@ -1157,7 +1314,12 @@ impl Screen {
             volume: 1.0,
             can_control: control,
             control: remote::InControl::default(),
+            recording,
         });
+        if i.peer_id == from {
+            i.recording = recording;
+        }
+        drop(inc);
         if let Some(v) = self.incoming_view(&id) {
             self.emit(v);
         }
@@ -1166,6 +1328,20 @@ impl Screen {
 
     pub fn on_stop(&self, from: &str, id: &str) -> Response {
         self.drop_incoming(id, from, "They stopped sharing.");
+        Response::Ok
+    }
+
+    /// The sharer started or stopped recording a share offered to us.
+    pub fn on_recording(&self, from: &str, id: &str, on: bool) -> Response {
+        let changed = match self.0.incoming.lock().unwrap().get_mut(id) {
+            Some(i) if i.peer_id == from => std::mem::replace(&mut i.recording, on) != on,
+            _ => return Response::Error { message: "unknown share".into() },
+        };
+        if changed {
+            if let Some(v) = self.incoming_view(id) {
+                self.emit(v);
+            }
+        }
         Response::Ok
     }
 
@@ -1490,7 +1666,9 @@ fn share_tag(id: &str) -> u32 {
 /// Capture, encode and send the PC's sound while it is switched on and someone watches.
 async fn sound_loop(screen: Screen, shared: Arc<Shared>, tag: u32, mut stop: watch::Receiver<bool>) {
     let (backend, transport) = (screen.0.sound.clone(), screen.0.transport.clone());
-    let wanted = |s: &Shared| s.sound.load(Ordering::SeqCst) && !s.watchers.lock().unwrap().is_empty();
+    // Captured while it goes to viewers, or while recording (a recording always has the
+    // PC's sound; the switch only decides what viewers hear).
+    let wanted = |s: &Shared| s.sending_sound() || s.recording();
     let mut seq = 0u32;
     loop {
         // Off, or nobody watching.
@@ -1504,11 +1682,17 @@ async fn sound_loop(screen: Screen, shared: Arc<Shared>, tag: u32, mut stop: wat
         let mut cap = match tokio::task::spawn_blocking(move || b.capture()).await {
             Ok(Ok(c)) => c,
             Ok(Err(e)) => {
-                log::warn!("can't share the sound: {e:#}");
-                shared.sound.store(false, Ordering::SeqCst);
-                if let Some(mut v) = screen.outgoing_view() {
-                    v.reason = Some(format!("The sound can't be shared: {e}"));
-                    screen.emit(v);
+                log::warn!("can't capture the sound: {e:#}");
+                if shared.sound.swap(false, Ordering::SeqCst) {
+                    if let Some(mut v) = screen.outgoing_view() {
+                        v.reason = Some(format!("The sound can't be shared: {e}"));
+                        screen.emit(v);
+                    }
+                }
+                // A recording goes on without sound; try again now and then.
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                    _ = stop.changed() => return,
                 }
                 continue;
             }
@@ -1525,6 +1709,12 @@ async fn sound_loop(screen: Screen, shared: Arc<Shared>, tag: u32, mut stop: wat
                 _ = tokio::time::sleep(Duration::from_millis(200)) => continue,
             };
             let Some(frame) = frame else { break }; // the capture ended
+            if let Some(r) = shared.recording.lock().unwrap().as_ref() {
+                r.rec.sound(frame.clone());
+            }
+            if !shared.sending_sound() {
+                continue;
+            }
             let Ok(pkt) = enc.encode(&frame) else { continue };
             seq = seq.wrapping_add(1);
             let mut b = Vec::with_capacity(9 + pkt.len());
