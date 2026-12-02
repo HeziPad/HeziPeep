@@ -2,13 +2,14 @@
   import { onMount } from "svelte";
   import { ask, open, save as saveDialog } from "@tauri-apps/plugin-dialog";
   import {
-    BITRATE_OPTIONS, backupIdentity, getSettings, getUpdate, installUpdate, listAudioDevices, loadUpdateFile, onUpdate, restoreIdentity, saveSettings,
-    type AudioDevice, type SelfInfo, type Settings, type UpdateInfo,
+    BITRATE_OPTIONS, backupIdentity, getSettings, getUpdate, installUpdate, listAudioDevices, loadUpdateFile, onUpdate, relayStatus, restoreIdentity, saveSettings,
+    size, type AudioDevice, type RelayStats, type SelfInfo, type Settings, type UpdateInfo,
   } from "$lib/api";
 
   let { me, onSaved }: { me: SelfInfo | null; onSaved: () => void } = $props();
 
-  let form = $state({ name: "", ranges: "", manual: "", ttl: 1, downloads: "", recordings: "", input: "", output: "", processing: true, dnd: false, invisible: false, bitrate: 0 });
+  let form = $state({ name: "", ranges: "", manual: "", ttl: 1, downloads: "", recordings: "", input: "", output: "", processing: true, dnd: false, invisible: false, bitrate: 0, relay: false });
+  let relay = $state<RelayStats | null>(null);
   let inputs = $state<AudioDevice[]>([]);
   let outputs = $state<AudioDevice[]>([]);
   let error = $state("");
@@ -29,6 +30,7 @@
       dnd: s.do_not_disturb,
       invisible: s.invisible,
       bitrate: s.screen_bitrate_kbps,
+      relay: s.relay,
     };
   }
 
@@ -53,7 +55,9 @@
         do_not_disturb: form.dnd,
         invisible: form.invisible,
         screen_bitrate_kbps: Number(form.bitrate),
+        relay: form.relay,
       }));
+      relay = await relayStatus();
       onSaved();
       saved = true;
       setTimeout(() => (saved = false), 2500);
@@ -140,13 +144,21 @@
     let off: (() => void) | undefined;
     (async () => {
       fill(await getSettings());
+      relay = await relayStatus();
       upd = await getUpdate();
       off = await onUpdate((u) => (upd = u));
       const d = await listAudioDevices();
       inputs = d.inputs.filter((x) => !x.default);
       outputs = d.outputs.filter((x) => !x.default);
     })();
-    return () => off?.();
+    // Keep the relay's numbers current while Settings is open.
+    const timer = setInterval(async () => {
+      if (form.relay) relay = await relayStatus();
+    }, 3000);
+    return () => {
+      off?.();
+      clearInterval(timer);
+    };
   });
 </script>
 
@@ -229,6 +241,17 @@
       <small class="muted">Where recordings of your shares are saved. Leave empty to use {me?.recordings_dir ?? "your Videos folder"}.</small>
     </div>
   </fieldset>
+
+  <label class="check">
+    <input type="checkbox" bind:checked={form.relay} />
+    <span>Relay between networks</span>
+  </label>
+  <small class="muted">
+    Turn this on only on the one PC that all the separate networks (for example VLANs) can reach. Computers on
+    different networks then talk through it; the others find it by themselves if it is on their network, or add it
+    under “Specific computers”. Everything stays encrypted end to end; this PC only passes it on.
+    {#if relay}<br />Relaying for {relay.clients} {relay.clients === 1 ? "computer" : "computers"}, {size(relay.bytes)} passed on so far.{/if}
+  </small>
 
   <label class="narrow">
     <span>Multicast hops</span>

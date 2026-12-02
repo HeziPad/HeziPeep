@@ -5,6 +5,8 @@
 //! 2. Other subnets: unicast probes to the IP ranges in Settings.
 //! 3. Gossip: known peers are asked for the peers they know, which are then probed.
 //! 4. Manual: addresses/hostnames in Settings are probed regularly.
+//! 5. Relay: a PC with "Relay between networks" on answers gossip with its own relay
+//!    ports for peers on other networks (`relay.rs`).
 //! Peers on other subnets are kept alive with unicast Hellos.
 //!
 //! Each running copy binds the first free port in `base_port..base_port+span`
@@ -12,6 +14,7 @@
 
 use crate::protocol::{self, GossipPeer, Msg, PeerInfo};
 use crate::ranges;
+use crate::relay::{self, Relay};
 use crate::settings::Settings;
 use anyhow::{anyhow, bail, Result};
 use ipnet::Ipv4Net;
@@ -44,6 +47,8 @@ const SCAN_BATCH_PAUSE: Duration = Duration::from_millis(50);
 const MAX_PEERS: usize = 4096;
 const MAX_ORIGINS: usize = 200_000;
 const GOSSIP_CHUNK: usize = 16;
+/// A relayed address doesn't replace a direct one heard from this recently.
+const DIRECT_PREFERRED: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -51,11 +56,22 @@ pub struct Config {
     pub port_span: u16,
     pub beacons: bool,
     pub gossip_every: Duration,
+    /// Ports the relay may use when turned on.
+    pub relay: relay::Config,
+    /// Tests: relay every peer, even ones on the same subnet.
+    pub relay_all: bool,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self { base_port: BASE_PORT, port_span: PORT_SPAN, beacons: true, gossip_every: Duration::from_secs(60) }
+        Self {
+            base_port: BASE_PORT,
+            port_span: PORT_SPAN,
+            beacons: true,
+            gossip_every: Duration::from_secs(60),
+            relay: relay::Config::default(),
+            relay_all: false,
+        }
     }
 }
 
@@ -73,6 +89,8 @@ pub enum Via {
     Manual,
     /// It found us first.
     Direct,
+    /// Through a relay PC.
+    Relay,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -128,6 +146,7 @@ struct Inner {
     wake_scan: Notify,
     wake_manual: Notify,
     scan_gen: AtomicU64,
+    relay: Mutex<Option<Relay>>,
 }
 
 #[derive(Clone)]
@@ -154,7 +173,9 @@ impl Discovery {
             version: env!("CARGO_PKG_VERSION").into(),
             hidden: settings.invisible,
             update: None,
+            relay: false,
         };
+        let relay_on = settings.relay;
         let inner = Arc::new(Inner {
             cfg,
             sock,
@@ -170,8 +191,10 @@ impl Discovery {
             wake_scan: Notify::new(),
             wake_manual: Notify::new(),
             scan_gen: AtomicU64::new(0),
+            relay: Mutex::new(None),
         });
         inner.refresh_ifaces();
+        inner.set_relay(relay_on);
 
         tokio::spawn(inner.clone().recv_loop());
         tokio::spawn(inner.clone().beacon_loop());
@@ -241,7 +264,15 @@ impl Discovery {
         if old.manual_peers != new.manual_peers {
             i.wake_manual.notify_one();
         }
+        if old.relay != new.relay {
+            i.set_relay(new.relay);
+        }
         i.wake_beacon.notify_one();
+    }
+
+    /// The relay's numbers, while it is on.
+    pub fn relay_stats(&self) -> Option<relay::Stats> {
+        self.0.relay.lock().unwrap().as_ref().map(|r| r.stats())
     }
 
     /// Probe everything again right now.
@@ -332,6 +363,22 @@ impl Inner {
         if let Err(e) = self.sock.send_to(pkt, to).await {
             log::trace!("send to {to} failed: {e}");
         }
+    }
+
+    fn set_relay(&self, on: bool) {
+        let mut r = self.relay.lock().unwrap();
+        if on && r.is_none() {
+            *r = Some(Relay::start(self.cfg.relay));
+        } else if !on {
+            *r = None;
+        }
+        self.me.lock().unwrap().relay = on;
+    }
+
+    /// Whether peers at `a` and `b` need the relay to reach each other: they aren't on
+    /// one of our subnets together.
+    fn should_relay(&self, a: &Ipv4Addr, b: &Ipv4Addr) -> bool {
+        self.cfg.relay_all || !self.ifaces.lock().unwrap().iter().any(|i| i.net.contains(a) && i.net.contains(b))
     }
 
     fn restart_scan(&self) {
@@ -428,15 +475,25 @@ impl Inner {
     /// Returns (is_new, changed).
     fn upsert(&self, info: PeerInfo, addr: SocketAddrV4) -> (bool, bool) {
         let now = Instant::now();
-        let via = self.classify(addr.ip());
+        let classified = self.classify(addr.ip());
         let mut peers = self.peers.lock().unwrap();
+        // A relay PC's IP on another port is a peer it relays for us.
+        let relayed = peers.values().any(|e| e.info.relay && e.info.id != info.id && e.addr.ip() == addr.ip() && e.addr != addr);
+        let via = if relayed { Via::Relay } else { classified };
         if let Some(e) = peers.get_mut(&info.id) {
+            // Same-network neighbours also hear each other directly: that path wins.
+            if relayed && e.via != Via::Relay && e.online && now - e.last_seen < DIRECT_PREFERRED {
+                return (false, false);
+            }
             let mut changed = !e.online || e.info != info;
             // A copy on this machine is heard both via loopback and the LAN;
             // keep showing the LAN address.
             let keep_old = addr.ip().is_loopback() && !e.addr.ip().is_loopback();
             if !keep_old && e.addr != addr {
                 e.addr = addr;
+                if relayed || e.via == Via::Relay {
+                    e.via = via;
+                }
                 changed = true;
             }
             e.info = info;
@@ -485,6 +542,9 @@ impl Inner {
                 }
                 let Some(info) = info.sanitize() else { return };
                 let addr = SocketAddrV4::new(*src.ip(), info.disc_port);
+                if let Some(r) = self.relay.lock().unwrap().as_ref() {
+                    r.register(&info.id, addr, info.quic_port);
+                }
                 let (is_new, changed) = self.upsert(info, addr);
                 if reply {
                     self.send(&self.hello(false), src).await;
@@ -501,6 +561,9 @@ impl Inner {
                 if !self.is_online(&from) {
                     return;
                 }
+                // As a relay: peers the asker can't reach go through our relay ports.
+                let relay_ports = self.relay.lock().unwrap().as_ref().map(|r| r.disc_ports()).unwrap_or_default();
+                let seen_as = if relay_ports.contains_key(&from) { relay::local_ip_toward(*src.ip()) } else { None };
                 let list: Vec<GossipPeer> = self
                     .peers
                     .lock()
@@ -508,7 +571,15 @@ impl Inner {
                     .values()
                     .filter(|e| e.online && e.info.id != from)
                     .filter(|e| src.ip().is_loopback() || !e.addr.ip().is_loopback())
-                    .map(|e| GossipPeer { id: e.info.id.clone(), addr: e.addr })
+                    .map(|e| {
+                        let relayed = match (seen_as, relay_ports.get(&e.info.id)) {
+                            (Some(ip), Some(&port)) if self.should_relay(src.ip(), e.addr.ip()) => {
+                                Some(SocketAddrV4::new(ip, port))
+                            }
+                            _ => None,
+                        };
+                        GossipPeer { id: e.info.id.clone(), addr: relayed.unwrap_or(e.addr) }
+                    })
                     .collect();
                 for chunk in list.chunks(GOSSIP_CHUNK) {
                     let pkt = protocol::encode(&Msg::Peers { from: my_id.clone(), peers: chunk.to_vec() });
@@ -521,7 +592,9 @@ impl Inner {
                 }
                 let hello = self.hello(true);
                 for gp in peers.into_iter().take(GOSSIP_CHUNK) {
-                    if gp.id == my_id || !protocol::valid_id(&gp.id) || self.peers.lock().unwrap().contains_key(&gp.id) {
+                    // Known and online: nothing to learn. Known but offline: this may be a
+                    // new way to reach it (e.g. through a relay).
+                    if gp.id == my_id || !protocol::valid_id(&gp.id) || self.is_online(&gp.id) {
                         continue;
                     }
                     if gp.addr.ip().is_loopback() && !src.ip().is_loopback() {
@@ -678,7 +751,7 @@ mod tests {
     use super::*;
 
     fn cfg(base: u16, beacons: bool) -> Config {
-        Config { base_port: base, port_span: 4, beacons, gossip_every: Duration::from_secs(1) }
+        Config { base_port: base, port_span: 4, beacons, gossip_every: Duration::from_secs(1), ..Config::default() }
     }
 
     fn settings(name: &str, manual: &[&str]) -> Settings {

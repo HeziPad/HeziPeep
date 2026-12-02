@@ -19,6 +19,8 @@
   nsExec::Exec 'netsh advfirewall firewall add rule name="HeziPeep (Discovery UDP-In)" program="$INSTDIR\${MAINBINARYNAME}.exe" dir=in action=allow enable=yes protocol=UDP localport=45454-45457 profile=any'
   ; ... and connections (QUIC: chat, files, calls, screen sharing).
   nsExec::Exec 'netsh advfirewall firewall add rule name="HeziPeep (Connections UDP-In)" program="$INSTDIR\${MAINBINARYNAME}.exe" dir=in action=allow enable=yes protocol=UDP localport=45460-45463 profile=any'
+  ; ... and the relay ports, used only when "Relay between networks" is on.
+  nsExec::Exec 'netsh advfirewall firewall add rule name="HeziPeep (Relay UDP-In)" program="$INSTDIR\${MAINBINARYNAME}.exe" dir=in action=allow enable=yes protocol=UDP localport=45500-45999 profile=any'
   ; Outbound, for networks whose policy blocks outgoing traffic by default.
   nsExec::Exec 'netsh advfirewall firewall add rule name="HeziPeep (Out)" program="$INSTDIR\${MAINBINARYNAME}.exe" dir=out action=allow enable=yes profile=any'
   ; Windows keeps showing a program's old icon after a reinstall to the same place (pinned

@@ -33,6 +33,9 @@ pub struct Settings {
     /// Bitrate limit for new screen shares in kbit/s: 0 = automatic (about 5 Mbit/s at
     /// 1080p), `u32::MAX` = no limit.
     pub screen_bitrate_kbps: u32,
+    /// Relay between networks that can't reach each other (see `relay.rs`). Only for the one
+    /// PC that all of them can reach.
+    pub relay: bool,
 }
 
 impl Default for Settings {
@@ -51,6 +54,7 @@ impl Default for Settings {
             do_not_disturb: false,
             invisible: false,
             screen_bitrate_kbps: crate::video::BITRATE_AUTO,
+            relay: false,
         }
     }
 }

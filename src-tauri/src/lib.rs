@@ -13,6 +13,7 @@ mod screen;
 mod sound;
 mod ranges;
 mod record;
+mod relay;
 mod settings;
 mod store;
 mod tls;
@@ -122,6 +123,12 @@ async fn save_settings(state: State<'_, AppState>, settings: Settings) -> CmdRes
     });
     *state.settings.lock().unwrap() = s.clone();
     Ok(s)
+}
+
+/// The relay's numbers while "Relay between networks" is on.
+#[tauri::command]
+async fn relay_status(state: State<'_, AppState>) -> CmdResult<Option<relay::Stats>> {
+    Ok(state.node.disc.relay_stats())
 }
 
 /// Save a backup of this computer's identity.
@@ -609,6 +616,7 @@ pub fn run() {
             get_peers,
             get_settings,
             save_settings,
+            relay_status,
             rescan,
             backup_identity,
             restore_identity,

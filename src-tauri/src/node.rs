@@ -323,7 +323,13 @@ mod tests {
     /// Test ports stay below 49152: Windows reserves random blocks of the dynamic range above it.
     fn cfg(disc_base: u16, quic_base: u16) -> Config {
         Config {
-            discovery: discovery::Config { base_port: disc_base, port_span: 4, beacons: true, gossip_every: Duration::from_secs(60) },
+            discovery: discovery::Config {
+                base_port: disc_base,
+                port_span: 4,
+                beacons: true,
+                gossip_every: Duration::from_secs(60),
+                ..discovery::Config::default()
+            },
             quic_base_port: quic_base,
             quic_port_span: 4,
             ..Config::default()
@@ -421,6 +427,11 @@ mod tests {
     }
 
     async fn start_with(c: Config, id: &Identity, name: &str, mic: bool, invisible: bool) -> TestNode {
+        let settings = Settings { display_name: name.into(), voice_processing: false, invisible, ..Settings::default() };
+        start_settings(c, id, settings, mic).await
+    }
+
+    async fn start_settings(c: Config, id: &Identity, settings: Settings, mic: bool) -> TestNode {
         let inbox = Arc::new(Mutex::new(Vec::new()));
         let transfers = Arc::new(Mutex::new(Vec::new()));
         let calls = Arc::new(Mutex::new(Vec::new()));
@@ -432,7 +443,6 @@ mod tests {
         let group_views = Arc::new(Mutex::new(Vec::new()));
         let group_msgs = Arc::new(Mutex::new(Vec::new()));
         let (gr, gm) = (group_views.clone(), group_msgs.clone());
-        let settings = Settings { display_name: name.into(), voice_processing: false, invisible, ..Settings::default() };
         let logs = Arc::new(Mutex::new(Vec::new()));
         let lg = logs.clone();
         let downloads = std::env::temp_dir().join(format!("hezipeep-dl-{}-{}", std::process::id(), id.id));
@@ -1200,6 +1210,81 @@ mod tests {
         assert_eq!(pb.unread, 1);
         assert_eq!(a.node.store.messages(&ib.id, None, 10).unwrap().len(), 2);
         assert!(a.node.transport.is_connected(&ib.id));
+    }
+
+    /// A and B can't reach each other (they only know S, and S relays everyone): chat, a
+    /// file (a raw stream), a call (datagrams), a screen share and remote control all go
+    /// through S's relay.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn everything_through_a_relay() {
+        use crate::voice::Status;
+        let (is, ia, ib) = (ident(40), ident(41), ident(42));
+        let mut c = cfg8(19454, 19470);
+        c.discovery.beacons = false;
+        c.discovery.relay = crate::relay::Config { base_port: 19500, port_span: 40 };
+        c.discovery.relay_all = true;
+        let base = |name: &str| Settings { display_name: name.into(), voice_processing: false, ..Settings::default() };
+        let s = start_settings(c.clone(), &is, Settings { relay: true, ..base("S") }, true).await;
+        let hub = format!("127.0.0.1:{}", s.node.disc.port());
+        let a = start_settings(c.clone(), &ia, Settings { manual_peers: vec![hub.clone()], ..base("A") }, true).await;
+        let b = start_settings(c.clone(), &ib, Settings { manual_peers: vec![hub], ..base("B") }, true).await;
+        let relayed = |n: &TestNode, id: &str| n.node.disc.peer(id).is_some_and(|p| p.online && p.via == Via::Relay);
+        until("relayed discovery", || relayed(&a, &ib.id) && relayed(&b, &ia.id)).await;
+        let pa = a.node.disc.peer(&ib.id).unwrap();
+        assert_ne!(pa.quic_port, b.node.transport.port(), "B is reached on a relay port");
+
+        // Chat both ways.
+        a.node.chat.send(&ib.id, "via the server").unwrap();
+        until("chat", || b.inbox.lock().unwrap().iter().any(|m| m.text == "via the server")).await;
+        b.node.chat.send(&ia.id, "back").unwrap();
+        until("reply", || a.inbox.lock().unwrap().iter().any(|m| m.text == "back" && !m.outgoing)).await;
+
+        // A file.
+        let (src, data) = test_file("relayed.bin", 2 << 20);
+        let t = a.node.files.send_paths(&ib.id, &[src.clone()]).unwrap().remove(0);
+        until("offer", || b.last_transfer().is_some_and(|x| x.id == t.id)).await;
+        b.node.files.accept(&ia.id, &t.id).unwrap();
+        until("received", || b.node.store.transfer(&ia.id, &t.id).unwrap().unwrap().status == "done").await;
+        assert_eq!(std::fs::read(b.node.files.path_of(&ia.id, &t.id).unwrap()).unwrap(), data);
+
+        // A call: datagrams carry the voice.
+        a.node.voice.call(&ib.id).unwrap();
+        until("ringing", || b.call_status(Status::Ringing)).await;
+        b.node.voice.accept(crate::voice::AcceptMode::Hold).await.unwrap();
+        until("active", || a.call_status(Status::Active) && b.call_status(Status::Active)).await;
+        sleep(Duration::from_millis(1500)).await;
+        {
+            let p = b.played.lock().unwrap();
+            let tail = &p[p.len().saturating_sub(24_000)..];
+            let rms = (tail.iter().map(|s| s * s).sum::<f32>() / tail.len().max(1) as f32).sqrt();
+            assert!(rms > 0.1, "B hears A (rms {rms})");
+        }
+        a.node.voice.hang_up();
+        until("ended", || b.call_status(Status::Ended)).await;
+
+        // A screen share, and remote control of it.
+        let share = a.node.screen.start_share(&ib.id, ShareMode::Sharp, BITRATE_AUTO, false).await.unwrap();
+        let id = share.id.clone();
+        let view = |n: &TestNode, id: &str| n.node.screen.list().into_iter().find(|s| s.id == id);
+        until("share offered", || view(&b, &id).is_some()).await;
+        b.node.screen.watch(&id).unwrap();
+        until("first frame", || b.node.screen.frame(&id, 0).is_some()).await;
+        let seq = u32::from_le_bytes(b.node.screen.frame(&id, 0).unwrap()[0..4].try_into().unwrap());
+        until("more frames", || b.node.screen.frame(&id, seq).is_some()).await;
+        b.node.screen.request_control(&id).await.unwrap();
+        until("control request", || view(&a, &id).is_some_and(|s| !s.control_requests.is_empty())).await;
+        a.node.screen.answer_control_request(&ib.id, true).unwrap();
+        until("B controls", || view(&b, &id).is_some_and(|s| s.control == crate::screen::ControlStatus::Active)).await;
+        let input = vec![crate::control::InputEvent::Move { x: 0.5, y: 0.5 }];
+        b.node.screen.control_input(&id, input.clone());
+        until("input injected", || *a.input.events.lock().unwrap() == input).await;
+        a.node.screen.stop_share();
+
+        let st = s.node.disc.relay_stats().expect("relay on");
+        assert_eq!(st.clients, 2);
+        assert!(st.bytes > 2 << 20, "the file went through the relay: {st:?}");
+        assert!(!s.inbox.lock().unwrap().iter().any(|m| m.text == "via the server"), "S only passes packets on");
+        cleanup(&[&a, &b, &s], &[&src]);
     }
 
     #[tokio::test(flavor = "multi_thread")]

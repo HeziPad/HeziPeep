@@ -1,7 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
-export type Via = "lan" | "scan" | "gossip" | "manual" | "direct";
+export type Via = "lan" | "scan" | "gossip" | "manual" | "direct" | "relay";
 
 export interface Peer {
   id: string;
@@ -63,6 +63,14 @@ export interface Settings {
   invisible: boolean;
   /** Bitrate limit for new screen shares, kbit/s: 0 = automatic, BITRATE_UNLIMITED = none. */
   screen_bitrate_kbps: number;
+  /** This PC relays between networks that can't reach each other (e.g. separate VLANs). */
+  relay: boolean;
+}
+
+export interface RelayStats {
+  clients: number;
+  packets: number;
+  bytes: number;
 }
 
 export type CallStatus = "calling" | "ringing" | "connecting" | "active" | "ended";
@@ -149,6 +157,7 @@ export const getPeers = () => invoke<Peer[]>("get_peers");
 export const getSettings = () => invoke<Settings>("get_settings");
 export const saveSettings = (settings: Settings) => invoke<Settings>("save_settings", { settings });
 export const rescan = () => invoke<void>("rescan");
+export const relayStatus = () => invoke<RelayStats | null>("relay_status");
 /** Updates passed between computers on the LAN (signed Windows installers). */
 export interface UpdateInfo {
   /** The running version. */
@@ -467,6 +476,7 @@ export const viaLabel: Record<Via, string> = {
   gossip: "Introduced by a peer",
   manual: "Added by you",
   direct: "Found you",
+  relay: "Through a relay PC",
 };
 
 export const osLabel = (os: string) =>

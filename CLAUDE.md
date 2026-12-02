@@ -82,6 +82,15 @@ not `tauri.conf.json`, and only after `AppState` is managed, because the page ca
   Discovery data is unauthenticated; identity is enforced later by TLS.
   NAT/hotspot clients are not supported (decided 2026-11-27: no hotspots in real use): a Hello
   through NAT is recorded at the NAT host's address, so peers on both sides see each other offline.
+- `relay.rs` (decided 2026-12-02, for isolated VLANs that all reach one Windows PC): setting `relay`
+  on that PC gives each computer X that Hellos it directly two ports from UDP 45500–45999, `D_X`
+  (discovery) and `Q_X` (QUIC). A packet on `Q_B` from A's real QUIC address goes to B **from
+  `Q_A`** (TURN-like, no wrapping: QUIC/TLS end to end, nothing else changes); on `D_X` only Hellos
+  pass, with ports rewritten to the sender's relay ports. The relay answers `PeersReq` with
+  `<its IP toward the asker>:D_B` for peers not on one of its subnets together with the asker
+  (`relay_all` in tests). Beacons carry `PeerInfo.relay`; a peer at a relay's IP on another port is
+  `Via::Relay`, and a relayed address never replaces a direct one heard in the last 15 s. Old clients
+  work through a new relay. Gossip about a known-but-offline peer is now followed up.
 - `transport.rs` + `tls.rs`: QUIC (quinn) on first free port 45460–45463 (socket bound via socket2
   with 8 MB buffers: Windows' ~64 KB default overflowed on video bursts), one connection per peer
   (duplicate dials resolved: the connection dialed by the smaller device id wins). Mutual TLS with
@@ -226,4 +235,4 @@ main window; `src/lib/api.ts` wraps every command/event and holds shared types a
   the ~280 MB WebView2 offline installer) via `tauri bundle --config src-tauri/tauri.offline.conf.json`,
   which repackages the already-built exe instead of recompiling. Release (tag) builds run
   `cargo test` first; master pushes don't build at all.
-- Firewall ports: UDP 45454–45457 and 45460–45463.
+- Firewall ports: UDP 45454–45457 and 45460–45463, plus 45500–45999 for the relay.
