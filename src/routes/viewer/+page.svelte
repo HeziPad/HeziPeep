@@ -349,6 +349,9 @@
     let fed = 0;
     let silentSecs = 0;
     const started = new Map<number, number>();
+    /** Decoded pictures waiting for a screen refresh, oldest first. */
+    const ready: VideoFrame[] = [];
+    let unseen = 0;
 
     const newDecoder = () => {
       try {
@@ -363,9 +366,13 @@
           }
           decoded++;
           inDecoder = Math.max(0, inDecoder - 1);
-          if (alive) drawVideoFrame(f);
-          f.close();
-          shown();
+          if (!alive) return f.close();
+          ready.push(f);
+          // The window isn't refreshing (hidden): keep only the newest few.
+          while (ready.length > 3) {
+            ready.shift()!.close();
+            unseen++;
+          }
         },
         error: (e) => {
           console.warn("screen decoder:", e);
@@ -388,6 +395,7 @@
       try {
         if (decoder && decoder.state !== "closed") decoder.close();
       } catch { /* already closed */ }
+      for (const f of ready.splice(0)) f.close();
       decoder = null;
       inWindow = false;
       setWatchPackets(id, false).catch(() => {});
@@ -452,6 +460,26 @@
       }
       requestAnimationFrame(tick);
     };
+    // One picture per screen refresh. Drawn as soon as decoded, two frames that arrived
+    // close together (network or encoding jitter) landed in the same refresh and the first
+    // was never seen, then the next refresh had nothing new: a stutter. Waiting here, the
+    // second one fills that gap instead. More than two waiting means the sharer runs
+    // faster than this screen: drop the oldest so the delay stays short.
+    const present = () => {
+      if (!alive) return;
+      while (ready.length > 2) {
+        ready.shift()!.close();
+        unseen++;
+      }
+      const f = ready.shift();
+      if (f) {
+        drawVideoFrame(f);
+        f.close();
+        shown();
+      }
+      requestAnimationFrame(present);
+    };
+    requestAnimationFrame(present);
     canDecode().then((ok) => {
       if (!alive) return;
       if (ok) restart();
@@ -486,11 +514,13 @@
             ? `decoded ${dec} fps in this window (${decMs.toFixed(0)} ms)`
             : `decoded ${r.fpsOut} fps by the app (${r.busyMs.toFixed(0)} ms)`;
           const restarts = r.restarts + windowRestarts;
-          windowRestarts = 0;
+          const late = unseen;
+          windowRestarts = unseen = 0;
           detail = `received ${r.fpsIn} fps · ${decoding} · shown ${shownNow} fps (fetch ${fetch.toFixed(0)} ms)`
             + ` · ${r.keys} key/s · network: lost ${r.lost}/s, ${r.rttMs.toFixed(1)} ms round trip`
             + (restarts ? ` · ${restarts} restart${restarts > 1 ? "s" : ""} (skipped to a keyframe)` : "")
-            + (r.dropped ? ` · ${r.dropped} dropped/s` : "");
+            + (r.dropped ? ` · ${r.dropped} dropped/s` : "")
+            + (late ? ` · ${late} not shown/s` : "");
         }
         prev = s;
         prevAt = now;
@@ -537,6 +567,7 @@
       try {
         if (decoder && decoder.state !== "closed") decoder.close();
       } catch { /* already closed */ }
+      for (const f of ready.splice(0)) f.close();
       clearInterval(fpsTimer);
       unlisten?.();
       window.removeEventListener("keydown", onKey);

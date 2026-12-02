@@ -151,13 +151,15 @@ not `tauri.conf.json`, and only after `AppState` is managed, because the page ca
   counts, so they can't drift). In a group, a viewer behind for `SLOW_VIEWER` (2 s) stops pacing until
   it keeps up for 2 s, so one weak PC can't slow everyone. Before this, a slow decoder fell behind,
   skipped to a keyframe and froze ~1 s every ~2 s. Viewers ping
-  every 4 s to drop shares whose sharer vanished. Pacing measures from the start of the previous
-  encode (from its end added the encode time to every frame: 60 fps became 30); on Windows the encoder
+  every 4 s to drop shares whose sharer vanished. Pacing keeps a fixed grid of frame times (a frame up to ¼ period
+  early goes at once). Waiting 1/fps from the previous encode let timer overshoot pile up: one
+  skipped capture ~every second at 60 Hz (a hiccup), ~56 fps from 75/144 Hz screens. On Windows the encoder
   holds `timeBeginPeriod(1)` while sharing, because 15.6 ms timer ticks wreck 60 fps sleeps.
   The viewer window (`src/routes/viewer`) prefers decoding itself with WebCodecs
   (`set_watch_packets` + polling `screen_packets`: `[seq u32][flags u8][len u32][H.264]` each, bounded
   queue that restarts at a keyframe) and draws on a 2D canvas (4 ms without a GPU; a WebGL upload of
-  a VideoFrame took 29 ms). Fallback, also after 3 decoder errors or 3 s of no output: polling
+  a VideoFrame took 29 ms), one decoded picture per `requestAnimationFrame` from a queue of ≤2
+  (drawing on decoder output lost frames that arrived close together: stutter). Fallback, also after 3 decoder errors or 3 s of no output: polling
   `screen_frame` (decoded in Rust, raw `[seq,w,h u32 LE][Y][U][V]`, WebGL2). That raw path costs ~50 ms
   per 1920×1200 frame through WebView2's IPC, which capped viewers at ~18 fps. Headless Chrome
   (`--disable-gpu`) decodes our stream: `dump_packets` test writes one.

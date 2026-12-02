@@ -497,7 +497,11 @@ async fn encode_loop(shared: Arc<Shared>, mut frames: watch::Receiver<Option<Arc
     let mut encoder: Option<VideoEncoder> = None;
     let _timer = FineTimer::new();
     let started = Instant::now();
-    let mut last = started - Duration::from_secs(1);
+    // When the next frame is due. Frames keep to a fixed grid of frame times: measuring
+    // each wait from the previous frame let timer overshoot (≥1 ms per frame) pile up
+    // until a captured frame was skipped, about once a second at 60 Hz (a visible hiccup),
+    // and a 75 or 144 Hz screen came out at ~56 fps with uneven gaps.
+    let mut next = tokio::time::Instant::now();
     let mut last_key: Option<Instant> = None;
     let mut seq = 0u64;
     frames.mark_changed(); // the current picture counts as new
@@ -510,12 +514,13 @@ async fn encode_loop(shared: Arc<Shared>, mut frames: watch::Receiver<Option<Arc
             shared.want_key.store(true, Ordering::SeqCst);
             continue;
         }
-        // Frames start one frame time apart (measured from the start of the previous
-        // encode: measuring from its end added the encode time to every frame).
+        // A frame that comes a little early for its slot (within `slack`, capture jitter)
+        // goes at once; earlier than that, wait for the slot and take the newest picture then.
         let mode = shared.mode();
-        let wait = Duration::from_secs_f32(1.0 / mode.fps()).saturating_sub(last.elapsed());
-        if wait > Duration::from_millis(1) {
-            tokio::time::sleep(wait).await;
+        let period = Duration::from_secs_f32(1.0 / mode.fps());
+        let slack = period / 4;
+        if next.saturating_duration_since(tokio::time::Instant::now()) > slack {
+            tokio::time::sleep_until(next).await;
         }
         // Let viewers finish the previous frame: a slow link lowers the frame rate.
         wait_for_viewers(&shared).await;
@@ -526,7 +531,9 @@ async fn encode_loop(shared: Arc<Shared>, mut frames: watch::Receiver<Option<Arc
             shared.want_key.store(false, Ordering::SeqCst);
         }
         let t = Instant::now();
-        last = t;
+        // Stay on the grid; after a late frame (slow viewers, a static screen) start a new
+        // grid rather than sending a burst to catch up.
+        next = (next + period).max(tokio::time::Instant::now() + period - slack);
         let r = tokio::task::block_in_place(|| {
             VideoEncoder::encode(&mut encoder, &frame, key, mode, kbps, started.elapsed().as_millis() as u64)
         });
