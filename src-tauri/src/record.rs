@@ -784,6 +784,17 @@ pub(crate) mod tests {
         2.0 * power.max(0.0).sqrt() / x.len().max(1) as f32
     }
 
+    /// `tone` in 40 ms blocks, median: a tone with small gaps (a source a bit slower than
+    /// real time) still counts, where one long measurement cancels out at the phase jumps.
+    pub fn tone_blocks(pcm: &[f32], channel: usize, freq: f32) -> f32 {
+        let mut v: Vec<f32> = pcm.chunks_exact(2 * 1920).map(|b| tone(b, channel, freq)).collect();
+        if v.is_empty() {
+            return 0.0;
+        }
+        v.sort_by(|a, b| a.total_cmp(b));
+        v[v.len() / 2]
+    }
+
     pub fn frame(w: usize, h: usize, t: usize) -> RawFrame {
         let mut data = vec![0u8; w * h * 4];
         for y in 0..h {

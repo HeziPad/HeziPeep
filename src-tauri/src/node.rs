@@ -655,7 +655,7 @@ mod tests {
     /// recorded, and the file has the video, the PC's sound and the sharer's microphone.
     #[tokio::test(flavor = "multi_thread")]
     async fn record_a_share() {
-        use crate::record::tests::{decode_sound, samples, tone};
+        use crate::record::tests::{decode_sound, samples, tone_blocks as tone};
         use crate::screen::Status;
         let (ia, ib) = (ident(72), ident(73));
         let a = start(cfg(20454, 20460), &ia, "A").await;
