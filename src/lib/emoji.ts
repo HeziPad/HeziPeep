@@ -89,7 +89,7 @@ export const EMOJI: { name: string; icon: string; items: string[] }[] = [
   },
 ];
 
-const RECENT_KEY = "hezipeep.recent-emoji";
+const RECENT_KEY = "peeps.recent-emoji";
 
 export function recentEmoji(): string[] {
   try {

@@ -88,7 +88,7 @@
     const url = URL.createObjectURL(file);
     const im = new Image();
     im.onload = () => (image = im);
-    im.onerror = () => (error = "That file isn't a picture HeziPeep can open.");
+    im.onerror = () => (error = "That file isn't a picture Peeps can open.");
     im.src = url;
     return () => URL.revokeObjectURL(url);
   });

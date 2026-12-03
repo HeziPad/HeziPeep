@@ -155,11 +155,11 @@
 
   async function loadUpdate() {
     updNote = updError = "";
-    const path = await open({ title: "Choose the new HeziPeep installer (its .sig file must be next to it)", filters: [{ name: "Installer", extensions: ["exe"] }] });
+    const path = await open({ title: "Choose the new Peeps installer (its .sig file must be next to it)", filters: [{ name: "Installer", extensions: ["exe"] }] });
     if (typeof path !== "string") return;
     try {
       upd = await loadUpdateFile(path);
-      updNote = `Version ${upd.held} checked and ready. Other computers running HeziPeep get it from this one automatically.`;
+      updNote = `Version ${upd.held} checked and ready. Other computers running Peeps get it from this one automatically.`;
     } catch (e) {
       updError = String(e);
     }
@@ -181,8 +181,8 @@
     idNote = idError = "";
     const path = await saveDialog({
       title: "Back up this computer's identity",
-      defaultPath: `HeziPeep identity - ${me?.name || "this computer"}.json`,
-      filters: [{ name: "HeziPeep identity", extensions: ["json"] }],
+      defaultPath: `Peeps identity - ${me?.name || "this computer"}.json`,
+      filters: [{ name: "Peeps identity", extensions: ["json"] }],
     });
     if (!path) return;
     try {
@@ -195,12 +195,12 @@
 
   async function restore() {
     idNote = idError = "";
-    const path = await open({ title: "Restore an identity backup", filters: [{ name: "HeziPeep identity", extensions: ["json"] }] });
+    const path = await open({ title: "Restore an identity backup", filters: [{ name: "Peeps identity", extensions: ["json"] }] });
     if (typeof path !== "string") return;
     const ok = await ask(
       "This computer will become the one in the backup: everyone will see it as that computer again. " +
         "Its groups and their recent messages come back from the other members; 1:1 chat history doesn't. " +
-        "Don't run the same identity on two computers at once.\n\nHeziPeep restarts. Continue?",
+        "Don't run the same identity on two computers at once.\n\nPeeps restarts. Continue?",
       { title: "Restore identity", kind: "warning" },
     );
     if (!ok) return;
@@ -284,7 +284,7 @@
   <label>
     <span>IP ranges on other subnets</span>
     <textarea rows="4" bind:value={form.ranges} placeholder={"10.0.2.0/24\n192.168.20.10-192.168.20.60"}></textarea>
-    <small class="muted">One per line. HeziPeep checks these addresses every 5 minutes. Ranges can be up to a /16 (65,536 addresses).</small>
+    <small class="muted">One per line. Peeps checks these addresses every 5 minutes. Ranges can be up to a /16 (65,536 addresses).</small>
   </label>
 
   <label>
@@ -327,7 +327,7 @@
     </label>
     <label class="check">
       <input type="checkbox" bind:checked={form.closeToTray} disabled={!form.tray} />
-      <span>Closing the window keeps HeziPeep running in the tray</span>
+      <span>Closing the window keeps Peeps running in the tray</span>
     </label>
     <small class="muted">So you stay reachable after closing the window. Quit from the tray icon's menu. (On Linux, the tray needs the AppIndicator extension, which Ubuntu has.)</small>
   </fieldset>
@@ -497,9 +497,9 @@
         This is version {upd?.current ?? "…"}.
         {#if upd?.held}This computer has version {upd.held} and passes it on to the others.{/if}
         New versions spread between computers by themselves: load the new installer on one computer
-        (download <code>HeziPeep_x.y.z_x64-setup.exe</code> and its <code>.sig</code> file from the release
+        (download <code>Peeps_x.y.z_x64-setup.exe</code> and its <code>.sig</code> file from the release
         into the same folder), and the others get it within a minute. Only installers signed by the
-        HeziPeep release key are accepted.
+        Peeps release key are accepted.
       </p>
       <div class="idbuttons">
         <button type="button" class="ghost" onclick={loadUpdate}>Load update file…</button>

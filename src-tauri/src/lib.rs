@@ -338,11 +338,11 @@ async fn load_update_file(state: State<'_, AppState>, path: String) -> CmdResult
     state.node.updates.load_file(Path::new(&path)).await.map_err(err)
 }
 
-/// Start the newer installer; it closes and restarts HeziPeep.
+/// Start the newer installer; it closes and restarts Peeps.
 #[tauri::command]
 async fn install_update(app: AppHandle, state: State<'_, AppState>) -> CmdResult<()> {
     state.node.updates.install().map_err(err)?;
-    // The installer closes the app anyway; quitting first avoids its "close HeziPeep?" step.
+    // The installer closes the app anyway; quitting first avoids its "close Peeps?" step.
     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
     app.exit(0);
     Ok(())
@@ -821,15 +821,15 @@ fn startup_error(app: &tauri::App, e: &dyn std::fmt::Display) {
     use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
     log::error!("startup failed: {e}");
     app.dialog()
-        .message(format!("HeziPeep couldn't start:\n\n{e}"))
+        .message(format!("Peeps couldn't start:\n\n{e}"))
         .kind(MessageDialogKind::Error)
-        .title("HeziPeep")
+        .title("Peeps")
         .blocking_show();
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn,hezipeep_lib=info")).init();
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn,peeps_lib=info")).init();
 
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
@@ -850,7 +850,7 @@ pub fn run() {
                                     let state = app.state::<AppState>();
                                     let a = app.clone();
                                     let open: desktop::OnClick = Arc::new(move || tray::show_main(&a));
-                                    state.desktop.notify("HeziPeep is still running", "You stay reachable. Open it again from the tray icon; quit from its menu.", desktop::Urgency::Normal, Some(open)).await;
+                                    state.desktop.notify("Peeps is still running", "You stay reachable. Open it again from the tray icon; quit from its menu.", desktop::Urgency::Normal, Some(open)).await;
                                     let mut s = state.settings.lock().unwrap().clone();
                                     s.tray_hint_shown = true;
                                     drop(state);
@@ -969,8 +969,8 @@ pub fn run() {
 }
 
 fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
-    // HEZIPEEP_PROFILE=b runs a second, independent copy (own identity, settings and history).
-    let profile = std::env::var("HEZIPEEP_PROFILE")
+    // PEEPS_PROFILE=b runs a second, independent copy (own identity, settings and history).
+    let profile = std::env::var("PEEPS_PROFILE")
         .ok()
         .filter(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'));
     let mut dir = app.path().app_config_dir()?;
@@ -981,22 +981,22 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
 
     let identity = identity::Identity::load_or_create(&dir)?;
     let settings = Settings::load(&dir);
-    let store = Arc::new(Store::open(&dir.join("hezipeep.db"))?);
+    let store = Arc::new(Store::open(&dir.join("peeps.db"))?);
     let default_downloads = app
         .path()
         .download_dir()
         .unwrap_or_else(|_| dir.clone())
         .join(match &profile {
-            Some(p) => format!("HeziPeep ({p})"),
-            None => "HeziPeep".into(),
+            Some(p) => format!("Peeps ({p})"),
+            None => "Peeps".into(),
         });
     let default_recordings = app
         .path()
         .video_dir()
         .unwrap_or_else(|_| default_downloads.clone())
         .join(match &profile {
-            Some(p) => format!("HeziPeep ({p})"),
-            None => "HeziPeep".into(),
+            Some(p) => format!("Peeps ({p})"),
+            None => "Peeps".into(),
         });
     let (h6, h7, h8) = (app.handle().clone(), app.handle().clone(), app.handle().clone());
     let (h12, h13, h14, h15) = (app.handle().clone(), app.handle().clone(), app.handle().clone(), app.handle().clone());
@@ -1101,8 +1101,8 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     // Create the window last: its page calls commands that need the state above.
     WebviewWindowBuilder::new(app, "main", WebviewUrl::default())
         .title(match &app.state::<AppState>().profile {
-            Some(p) => format!("HeziPeep {} ({p})", env!("CARGO_PKG_VERSION")),
-            None => format!("HeziPeep {}", env!("CARGO_PKG_VERSION")),
+            Some(p) => format!("Peeps {} ({p})", env!("CARGO_PKG_VERSION")),
+            None => format!("Peeps {}", env!("CARGO_PKG_VERSION")),
         })
         .inner_size(1100.0, 720.0)
         .min_inner_size(640.0, 420.0)

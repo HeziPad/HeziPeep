@@ -309,7 +309,7 @@ impl Transport {
         let disc = self.0.disc.get().ok_or_else(|| anyhow!("not started"))?;
         let peer = disc.peer(peer_id).filter(|p| p.online).ok_or_else(|| anyhow!("{peer_id} is not online"))?;
         if peer.quic_port == 0 {
-            bail!("{} runs an older HeziPeep without connections", peer.name);
+            bail!("{} runs an older Peeps without connections", peer.name);
         }
         let addr = SocketAddr::new(peer.ip.parse()?, peer.quic_port);
         let mut cfg = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls::client_config(&self.0.creds, peer_id)?)?));

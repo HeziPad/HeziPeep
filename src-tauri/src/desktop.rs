@@ -128,11 +128,11 @@ mod imp {
         pub async fn notify(&self, title: &str, body: &str, urgency: Urgency, on_click: Option<OnClick>) -> bool {
             let Some(p) = self.proxy().await else { return false };
             let mut hints: HashMap<&str, Value<'_>> = HashMap::new();
-            hints.insert("desktop-entry", Value::from("HeziPeep"));
+            hints.insert("desktop-entry", Value::from("Peeps"));
             hints.insert("urgency", Value::from(if urgency == Urgency::Critical { 2u8 } else { 1u8 }));
             hints.insert("category", Value::from(if urgency == Urgency::Critical { "call.incoming" } else { "im.received" }));
             let actions: &[&str] = if on_click.is_some() { &["default", "Open"] } else { &[] };
-            match p.notify("HeziPeep", 0, "hezipeep", title, &escape(body), actions, hints, -1).await {
+            match p.notify("Peeps", 0, "peeps", title, &escape(body), actions, hints, -1).await {
                 Ok(id) => {
                     if let Some(cb) = on_click {
                         let mut clicks = self.0.clicks.lock().unwrap();
@@ -164,7 +164,7 @@ mod imp {
 mod imp {
     use super::{OnClick, Urgency};
 
-    const APP_ID: &str = "com.hezipeep.app";
+    const APP_ID: &str = "com.peeps.app";
 
     #[derive(Clone, Default)]
     pub struct Desktop;
@@ -233,7 +233,7 @@ mod tests {
     async fn real_desktop() {
         let d = Desktop::default();
         println!("idle: {:?} s", d.idle_secs().await);
-        let shown = d.notify("HeziPeep test", "Dana: <b>not bold</b> & fine", Urgency::Normal, Some(Arc::new(|| println!("clicked")))).await;
+        let shown = d.notify("Peeps test", "Dana: <b>not bold</b> & fine", Urgency::Normal, Some(Arc::new(|| println!("clicked")))).await;
         println!("shown: {shown}");
         assert!(shown);
     }

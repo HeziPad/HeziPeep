@@ -66,7 +66,7 @@
 </script>
 
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-<div class="backdrop" role="dialog" aria-modal="true" aria-label="Welcome to HeziPeep" tabindex="-1" onkeydown={keydown}>
+<div class="backdrop" role="dialog" aria-modal="true" aria-label="Welcome to Peeps" tabindex="-1" onkeydown={keydown}>
   <div class="sheet" style:--c={colorOf(me.id, color)}>
     <ol class="steps" aria-label="Steps">
       {#each STEPS as s, i (s)}
@@ -82,7 +82,7 @@
           {#if step === 0}
             <div class="hero">
               <div class="bubble"><Avatar id={me.id} name={name} color={colorOf(me.id, color)} avatar="b:chick" size={92} /></div>
-              <h1>Welcome to HeziPeep</h1>
+              <h1>Welcome to Peeps</h1>
               <p class="muted lead">Chat, send files, call and share your screen with the computers around you. No internet, no accounts: everything stays on your network.</p>
               <p class="muted small">Let's set you up. It takes less than a minute.</p>
             </div>
@@ -143,7 +143,7 @@
       {/if}
       <span class="grow"></span>
       <button type="button" class="primary go" onclick={next} disabled={!canNext || saving}>
-        {step === 0 ? "Get started" : step === STEPS.length - 1 ? (saving ? "Saving…" : "Start using HeziPeep") : "Next"}
+        {step === 0 ? "Get started" : step === STEPS.length - 1 ? (saving ? "Saving…" : "Start using Peeps") : "Next"}
       </button>
     </footer>
   </div>

@@ -85,7 +85,7 @@ pub fn system() -> Arc<dyn InputBackend> {
     }
     #[cfg(not(windows))]
     {
-        if std::env::var_os("HEZIPEEP_FAKE_CONTROL").is_some_and(|v| v == "1") {
+        if std::env::var_os("PEEPS_FAKE_CONTROL").is_some_and(|v| v == "1") {
             Arc::new(LogInput)
         } else {
             Arc::new(NoInput)
@@ -106,7 +106,7 @@ impl InputBackend for NoInput {
     }
 }
 
-/// Logs input instead of injecting it (`HEZIPEEP_FAKE_CONTROL=1`), to try the whole flow
+/// Logs input instead of injecting it (`PEEPS_FAKE_CONTROL=1`), to try the whole flow
 /// between two copies on Linux.
 #[cfg_attr(windows, allow(dead_code))]
 pub struct LogInput;
@@ -386,7 +386,7 @@ mod win {
         fn start() -> Option<Hooks> {
             let (tx, rx) = std::sync::mpsc::channel::<u32>();
             std::thread::Builder::new()
-                .name("hezipeep-control-hooks".into())
+                .name("peeps-control-hooks".into())
                 .spawn(move || unsafe {
                     let module = GetModuleHandleW(None).ok();
                     let m = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), module.map(Into::into), 0);
@@ -431,7 +431,7 @@ mod win {
             LAST_LOCAL.store(0, Ordering::Relaxed);
             let hooks = Hooks::start();
             let (tx, rx) = sync_channel::<InputEvent>(1024);
-            std::thread::Builder::new().name("hezipeep-control".into()).spawn(move || inject_loop(target, rx))?;
+            std::thread::Builder::new().name("peeps-control".into()).spawn(move || inject_loop(target, rx))?;
             Ok(Box::new(WinSession { tx, _hooks: hooks }))
         }
     }

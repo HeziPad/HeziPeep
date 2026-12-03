@@ -144,7 +144,7 @@ impl Chat {
         }
         match r {
             Response::Error { message } if message == PEEPS_OFF => bail!("They've switched Peeps off."),
-            Response::Error { message } if message.contains("unknown request") => bail!("Their HeziPeep is too old for Peeps."),
+            Response::Error { message } if message.contains("unknown request") => bail!("Their Peeps is too old to get a Peep."),
             Response::Error { message } => bail!("{message}"),
             _ => self.log_peep(peer, true),
         }

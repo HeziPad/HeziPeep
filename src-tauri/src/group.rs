@@ -87,7 +87,7 @@ pub struct SignedMsg {
 
 fn signed_bytes(group_id: &str, id: &str, sender: &str, ts: i64, text: &str) -> Vec<u8> {
     let mut b = Vec::with_capacity(64 + text.len());
-    b.extend_from_slice(b"HZP-GM1");
+    b.extend_from_slice(b"PPS-GM1");
     for part in [group_id, id, sender] {
         b.extend_from_slice(part.as_bytes());
         b.push(0);

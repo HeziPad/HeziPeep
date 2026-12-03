@@ -21,7 +21,7 @@ struct Stored {
 /// A backup file.
 #[derive(Serialize, Deserialize)]
 struct Backup {
-    hezipeep_identity: u32,
+    peeps_identity: u32,
     id: String,
     /// The name this computer had, for the user's benefit.
     #[serde(default)]
@@ -63,7 +63,7 @@ impl Identity {
 impl Identity {
     /// Write a backup of this identity to `path`.
     pub fn export(&self, path: &Path, name: &str) -> Result<()> {
-        let b = Backup { hezipeep_identity: 1, id: self.id.clone(), name: name.to_string(), secret_key: hex::encode(self.key.to_bytes()) };
+        let b = Backup { peeps_identity: 1, id: self.id.clone(), name: name.to_string(), secret_key: hex::encode(self.key.to_bytes()) };
         write_private(path, serde_json::to_string_pretty(&b)?.as_bytes()).context("saving the backup")?;
         Ok(())
     }
@@ -73,9 +73,9 @@ impl Identity {
 /// the current one as `identity.json.old`. Takes effect on the next start. Returns its id.
 pub fn import(dir: &Path, path: &Path) -> Result<String> {
     let text = std::fs::read_to_string(path).context("reading the backup")?;
-    let b: Backup = serde_json::from_str(&text).map_err(|_| anyhow!("This isn't a HeziPeep identity backup."))?;
-    if b.hezipeep_identity != 1 {
-        return Err(anyhow!("This backup is from a newer HeziPeep."));
+    let b: Backup = serde_json::from_str(&text).map_err(|_| anyhow!("This isn't a Peeps identity backup."))?;
+    if b.peeps_identity != 1 {
+        return Err(anyhow!("This backup is from a newer Peeps."));
     }
     let key = parse(&serde_json::to_string(&Stored { secret_key: b.secret_key.clone() })?)
         .map_err(|_| anyhow!("The backup is damaged."))?;
@@ -149,7 +149,7 @@ mod tests {
 
     #[test]
     fn identity_persists() {
-        let dir = std::env::temp_dir().join(format!("hezipeep-id-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("peeps-id-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let a = Identity::load_or_create(&dir).unwrap();
         let b = Identity::load_or_create(&dir).unwrap();
@@ -161,7 +161,7 @@ mod tests {
 
     #[test]
     fn backup_and_restore() {
-        let base = std::env::temp_dir().join(format!("hezipeep-id-backup-{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("peeps-id-backup-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let (old_pc, new_pc) = (base.join("old"), base.join("new"));
         let a = Identity::load_or_create(&old_pc).unwrap();

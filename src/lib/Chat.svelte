@@ -320,7 +320,7 @@
         {#if peer.online && peer.status}· <span class="said">“{peer.status}”</span>{/if}
         {#if peer.version}
           {@const old = me ? olderVersion(peer.version, me.version) : false}
-          · <span class:old title={old ? `They run an older version than yours (${me?.version}): they haven't updated yet` : "The HeziPeep version they run"}>v{peer.version}{old ? " (older)" : ""}</span>
+          · <span class:old title={old ? `They run an older version than yours (${me?.version}): they haven't updated yet` : "The Peeps version they run"}>v{peer.version}{old ? " (older)" : ""}</span>
         {/if}
       </div>
     </div>

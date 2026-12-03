@@ -17,9 +17,9 @@ pub struct Settings {
     pub manual_peers: Vec<String>,
     /// Hops multicast beacons may cross. 1 = this subnet only.
     pub multicast_ttl: u32,
-    /// Where received files go. Empty = Downloads/HeziPeep.
+    /// Where received files go. Empty = Downloads/Peeps.
     pub download_dir: String,
-    /// Where share recordings go. Empty = Videos/HeziPeep.
+    /// Where share recordings go. Empty = Videos/Peeps.
     pub recordings_dir: String,
     /// Microphone/speaker device ids; empty = system default.
     pub input_device: String,
@@ -71,7 +71,7 @@ pub struct Settings {
     pub flash_taskbar: bool,
     /// Icon in the system tray (notification area).
     pub tray: bool,
-    /// Closing the window keeps HeziPeep running in the tray.
+    /// Closing the window keeps Peeps running in the tray.
     pub close_to_tray: bool,
     /// The "still running in the tray" hint was shown once.
     pub tray_hint_shown: bool,
@@ -270,7 +270,7 @@ mod tests {
     #[test]
     fn normalizes() {
         let s = Settings {
-            display_name: "  Hezi ".into(),
+            display_name: "  Dana ".into(),
             scan_ranges: vec![" 10.0.2.0/24".into(), "".into(), "10.0.2.0/24".into()],
             manual_peers: vec!["server.local".into(), "10.0.3.4:45455".into()],
             multicast_ttl: 0,
@@ -278,7 +278,7 @@ mod tests {
         }
         .normalized()
         .unwrap();
-        assert_eq!(s.display_name, "Hezi");
+        assert_eq!(s.display_name, "Dana");
         assert_eq!(s.scan_ranges, vec!["10.0.2.0/24"]);
         assert_eq!(s.multicast_ttl, 1);
     }

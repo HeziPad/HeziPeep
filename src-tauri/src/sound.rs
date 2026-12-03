@@ -225,7 +225,7 @@ impl SoundBackend for SystemSound {
 
     fn play(&self, output: &str, player: Arc<Player>) -> Result<Box<dyn Send>> {
         let output = output.to_string();
-        on_device_thread("hezipeep-share-sound", move || open_player(&output, player))
+        on_device_thread("peeps-share-sound", move || open_player(&output, player))
     }
 }
 
@@ -329,7 +329,7 @@ fn windows_loopback() -> Result<SoundCapture> {
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
     use cpal::SampleFormat;
     let (framer, frames) = Framer::new();
-    let guard = on_device_thread("hezipeep-loopback", move || {
+    let guard = on_device_thread("peeps-loopback", move || {
         let host = cpal::default_host();
         let dev = host.default_output_device().ok_or_else(|| anyhow!("No speakers found to take the sound from."))?;
         let sup = dev.default_output_config()?;
@@ -389,7 +389,7 @@ mod linux_impl {
         let (framer, frames) = Framer::new();
         let (quit, quit_rx) = pw::channel::channel::<()>();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<()>>();
-        std::thread::Builder::new().name("hezipeep-loopback".into()).spawn(move || {
+        std::thread::Builder::new().name("peeps-loopback".into()).spawn(move || {
             if let Err(e) = run(framer, quit_rx, &ready_tx) {
                 log::warn!("share sound capture stopped: {e:#}");
                 let _ = ready_tx.send(Err(e));
@@ -409,7 +409,7 @@ mod linux_impl {
 
         let stream = pw::stream::StreamRc::new(
             core,
-            "hezipeep-share-sound",
+            "peeps-share-sound",
             properties! {
                 *pw::keys::MEDIA_TYPE => "Audio",
                 *pw::keys::MEDIA_CATEGORY => "Capture",

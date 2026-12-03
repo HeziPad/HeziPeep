@@ -41,8 +41,8 @@ impl Default for Config {
             discovery: discovery::Config::default(),
             quic_base_port: transport::QUIC_BASE_PORT,
             quic_port_span: transport::QUIC_PORT_SPAN,
-            update_dir: std::env::temp_dir().join("hezipeep-updates"),
-            avatar_dir: std::env::temp_dir().join("hezipeep-avatars"),
+            update_dir: std::env::temp_dir().join("peeps-updates"),
+            avatar_dir: std::env::temp_dir().join("peeps-avatars"),
             release_key: crate::update::RELEASE_KEY.to_string(),
             version: env!("CARGO_PKG_VERSION").to_string(),
         }
@@ -392,7 +392,7 @@ mod tests {
     }
 
     fn ident(seed: u8) -> Identity {
-        let dir = std::env::temp_dir().join(format!("hezipeep-node-{}-{seed}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("peeps-node-{}-{seed}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let id = Identity::load_or_create(&dir).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
@@ -504,7 +504,7 @@ mod tests {
         let (gr, gm) = (group_views.clone(), group_msgs.clone());
         let logs = Arc::new(Mutex::new(Vec::new()));
         let lg = logs.clone();
-        let downloads = std::env::temp_dir().join(format!("hezipeep-dl-{}-{}", std::process::id(), id.id));
+        let downloads = std::env::temp_dir().join(format!("peeps-dl-{}-{}", std::process::id(), id.id));
         let _ = std::fs::remove_dir_all(&downloads);
         let events = Events {
             on_peers: Box::new(|_| {}),
@@ -542,7 +542,7 @@ mod tests {
     }
 
     fn test_file(name: &str, len: usize) -> (PathBuf, Vec<u8>) {
-        let dir = std::env::temp_dir().join(format!("hezipeep-src-{}-{name}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("peeps-src-{}-{name}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let data: Vec<u8> = (0..len).map(|i| (i * 7 + i / 251) as u8).collect();
         let p = dir.join(name);
@@ -1160,12 +1160,12 @@ mod tests {
     }
 
     /// Long run with a call, a screen share and steady chat; memory must level off.
-    /// Run with: HEZIPEEP_SOAK_SECS=300 cargo test soak -- --ignored --nocapture
+    /// Run with: PEEPS_SOAK_SECS=300 cargo test soak -- --ignored --nocapture
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[ignore]
     async fn soak_memory() {
         use crate::voice::Status as VS;
-        let secs: u64 = std::env::var("HEZIPEEP_SOAK_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(90);
+        let secs: u64 = std::env::var("PEEPS_SOAK_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(90);
         let (ia, ib) = (ident(17), ident(18));
         let a = start(cfg(35454, 35460), &ia, "A").await;
         let b = start(cfg(35454, 35460), &ib, "B").await;
@@ -1337,7 +1337,7 @@ mod tests {
         let a = start_media(cfg(47454, 47460), &ia, settings("A"), true, Arc::new(crate::capture::SceneCutSource)).await;
         let b = start_settings(cfg(47454, 47460), &ib, settings("B"), true).await;
         until("discovery", || a.node.disc.is_online(&ib.id) && b.node.disc.is_online(&ia.id)).await;
-        let kbps: u32 = std::env::var("HEZIPEEP_KBPS").ok().and_then(|k| k.parse().ok()).unwrap_or(BITRATE_AUTO);
+        let kbps: u32 = std::env::var("PEEPS_KBPS").ok().and_then(|k| k.parse().ok()).unwrap_or(BITRATE_AUTO);
         let share = a.node.screen.start_share(&ib.id, ShareMode::Smooth, kbps, false).await.unwrap();
         until("offer at B", || b.last_share().is_some_and(|s| s.id == share.id)).await;
         b.node.screen.watch(&share.id).unwrap();
@@ -2039,10 +2039,10 @@ mod tests {
         // Someone loads the released installer (with its .sig next to it) on A.
         let dir = a.downloads.with_extension("seed");
         std::fs::create_dir_all(&dir).unwrap();
-        let exe = dir.join("HeziPeep_9.9.9_x64-setup.exe");
+        let exe = dir.join("Peeps_9.9.9_x64-setup.exe");
         std::fs::write(&exe, NEW).unwrap();
         assert!(a.node.updates.load_file(&exe).await.is_err(), "no .sig next to it");
-        std::fs::write(dir.join("HeziPeep_9.9.9_x64-setup.exe.sig"), NEW_SIG).unwrap();
+        std::fs::write(dir.join("Peeps_9.9.9_x64-setup.exe.sig"), NEW_SIG).unwrap();
         let v = a.node.updates.load_file(&exe).await.unwrap();
         assert_eq!(v.held.as_deref(), Some("9.9.9"));
 
@@ -2051,7 +2051,7 @@ mod tests {
         assert_eq!(b.node.updates.view().from.as_deref(), Some(ia.id.as_str()));
         let c = start(cfg(25454, 25460), &ic, "C").await;
         until("C has it", || c.node.updates.view().held.as_deref() == Some("9.9.9")).await;
-        let kept = std::fs::read(b.downloads.with_extension("updates").join("HeziPeep_9.9.9_x64-setup.exe")).unwrap();
+        let kept = std::fs::read(b.downloads.with_extension("updates").join("Peeps_9.9.9_x64-setup.exe")).unwrap();
         assert_eq!(kept, NEW);
         let _ = std::fs::remove_dir_all(&dir);
     }

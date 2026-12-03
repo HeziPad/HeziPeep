@@ -94,7 +94,7 @@ impl Recording {
         let stop = Arc::new(AtomicBool::new(false));
         let st = stop.clone();
         let p = path.clone();
-        let spawned = std::thread::Builder::new().name("hezipeep-record".into()).spawn(move || {
+        let spawned = std::thread::Builder::new().name("peeps-record".into()).spawn(move || {
             let mut w = Writer::new(p, file, request_key);
             let r = w.run(&st, &video_rx, &sound_rx, &mic_rx);
             mic.detach(mic_token);
@@ -853,7 +853,7 @@ pub(crate) mod tests {
 
     #[test]
     fn writes_a_fragmented_mp4() {
-        let dir = std::env::temp_dir().join(format!("hezipeep-rec-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("peeps-rec-{}", std::process::id()));
         let saved = record(&dir, &[(320, 240, 60)], true);
         assert!(saved.error.is_none(), "{:?}", saved.error);
         assert_eq!(saved.files.len(), 1);
@@ -899,7 +899,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_new_picture_size_starts_a_new_part() {
-        let dir = std::env::temp_dir().join(format!("hezipeep-rec-parts-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("peeps-rec-parts-{}", std::process::id()));
         let saved = record(&dir, &[(320, 240, 15), (240, 160, 15)], false);
         assert!(saved.error.is_none(), "{:?}", saved.error);
         assert_eq!(saved.files.len(), 2, "{:?}", saved.files);
@@ -913,7 +913,7 @@ pub(crate) mod tests {
 
     #[test]
     fn nothing_recorded_leaves_no_file() {
-        let dir = std::env::temp_dir().join(format!("hezipeep-rec-empty-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("peeps-rec-empty-{}", std::process::id()));
         let saved = record(&dir, &[], false);
         assert!(saved.files.is_empty());
         assert!(saved.error.is_some());
@@ -926,7 +926,7 @@ pub(crate) mod tests {
     #[test]
     #[ignore]
     fn recording_sample() {
-        let dir = std::env::temp_dir().join("hezipeep-recording-sample");
+        let dir = std::env::temp_dir().join("peeps-recording-sample");
         let mic = Arc::new(MicTap::default());
         let _ = std::fs::remove_dir_all(&dir);
         let (tx, rx) = std::sync::mpsc::channel();

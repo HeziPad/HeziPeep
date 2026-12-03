@@ -1251,7 +1251,7 @@ impl Screen {
                 send.write_all(&f.head).await?;
                 send.write_all(&f.data).await?;
                 #[cfg(test)]
-                if let Some(mbps) = std::env::var("HEZIPEEP_TEST_LINK_MBPS").ok().and_then(|m| m.parse::<f64>().ok()) {
+                if let Some(mbps) = std::env::var("PEEPS_TEST_LINK_MBPS").ok().and_then(|m| m.parse::<f64>().ok()) {
                     // A slower link than loopback, for tests.
                     tokio::time::sleep(Duration::from_secs_f64(f.data.len() as f64 * 8.0 / (mbps * 1e6))).await;
                 }
@@ -1459,7 +1459,7 @@ impl Screen {
         let (pkt_tx, pkt_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(DECODE_QUEUE);
         let up3 = up.clone();
         let st = stats.clone();
-        std::thread::Builder::new().name("hezipeep-decoder".into()).spawn(move || {
+        std::thread::Builder::new().name("peeps-decoder".into()).spawn(move || {
             let mut dec = match VideoDecoder::new() {
                 Ok(d) => d,
                 Err(e) => return log::warn!("{e:#}"),

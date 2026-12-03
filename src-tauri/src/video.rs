@@ -333,11 +333,11 @@ mod bench {
 
     /// Writes a scrolling 1920×1200 share in the viewer's packet format (see
     /// `Screen::packets`), to check that a browser's WebCodecs decodes our H.264:
-    /// HEZIPEEP_DUMP=out.bin cargo test dump_packets -- --ignored
+    /// PEEPS_DUMP=out.bin cargo test dump_packets -- --ignored
     #[test]
     #[ignore]
     fn dump_packets() {
-        let path = std::env::var("HEZIPEEP_DUMP").expect("set HEZIPEEP_DUMP to the output file");
+        let path = std::env::var("PEEPS_DUMP").expect("set PEEPS_DUMP to the output file");
         let (w, h) = (1920, 1200);
         let page: Vec<u8> = (0..h * 2)
             .flat_map(|y| {

@@ -248,7 +248,7 @@
   );
 
   $effect(() => {
-    document.title = totalUnread ? `(${totalUnread}) HeziPeep` : "HeziPeep";
+    document.title = totalUnread ? `(${totalUnread}) Peeps` : "Peeps";
     setUnread(totalUnread).catch(() => {});
   });
 
@@ -435,7 +435,7 @@
         <div class="sonar"><Chick size={44} /></div>
         <p><strong>Looking for other computers…</strong></p>
         <p class="muted small">
-          Start HeziPeep on another computer. Computers on this network show up by themselves.
+          Start Peeps on another computer. Computers on this network show up by themselves.
           For computers on other subnets, add their IP range in
           <button class="link inline" onclick={() => (showSettings = true)}>Settings</button>.
         </p>
@@ -466,7 +466,7 @@
       {:else}
         <div class="placeholder muted">
           <Chick size={72} />
-          {peers.length ? "Pick a computer on the left to start chatting, or press Ctrl+K to jump to anyone." : "Other computers running HeziPeep will appear on the left."}
+          {peers.length ? "Pick a computer on the left to start chatting, or press Ctrl+K to jump to anyone." : "Other computers running Peeps will appear on the left."}
         </div>
       {/if}
     </div>

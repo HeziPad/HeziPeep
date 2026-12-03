@@ -32,8 +32,8 @@
 {#if upd?.can_install && later !== upd.held}
   <div class="bar" role="status">
     <span>
-      <strong>HeziPeep {upd.held}</strong> is ready to install{upd.from ? ` (from ${nameOf(upd.from)})` : ""}.
-      HeziPeep closes and restarts; Windows asks for permission first.
+      <strong>Peeps {upd.held}</strong> is ready to install{upd.from ? ` (from ${nameOf(upd.from)})` : ""}.
+      Peeps closes and restarts; Windows asks for permission first.
     </span>
     <span class="spacer"></span>
     <button class="ghost" onclick={() => (later = upd?.held ?? null)}>Later</button>

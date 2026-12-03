@@ -1,28 +1,34 @@
-; HeziPeep installer hooks: Windows Firewall rules so other computers on the network can
+; Peeps installer hooks: Windows Firewall rules so other computers on the network can
 ; reach the app, done the same way as BeeBEEP's installer (per-machine install, run as
 ; administrator, rules tied to the program and allowed on every network profile).
 ; Every profile, because Windows labels offline networks ("Unidentified network") and its
 ; own Mobile Hotspot as Public, and a private-only rule blocks peers there.
 
-!macro HZP_DELETE_RULES
+!macro PEEPS_DELETE_RULES
   ; netsh doesn't replace a rule, it adds another: remove everything for this program first,
-  ; plus the single rule older versions (and HeziBoop) used, and any block rules Windows made
+  ; plus the single rule older versions used, and any block rules Windows made
   ; when someone cancelled its "allow access?" prompt.
   nsExec::Exec 'netsh advfirewall firewall delete rule name=all program="$INSTDIR\${MAINBINARYNAME}.exe"'
+  ; Peeps replaced HeziPeep (2026-12-03, a fresh start that doesn't talk to it), and HeziPeep
+  ; replaced HeziBoop: their rules go too, so a leftover old copy isn't reachable.
   nsExec::Exec 'netsh advfirewall firewall delete rule name="HeziPeep"'
+  nsExec::Exec 'netsh advfirewall firewall delete rule name="HeziPeep (Discovery UDP-In)"'
+  nsExec::Exec 'netsh advfirewall firewall delete rule name="HeziPeep (Connections UDP-In)"'
+  nsExec::Exec 'netsh advfirewall firewall delete rule name="HeziPeep (Relay UDP-In)"'
+  nsExec::Exec 'netsh advfirewall firewall delete rule name="HeziPeep (Out)"'
   nsExec::Exec 'netsh advfirewall firewall delete rule name="HeziBoop"'
 !macroend
 
 !macro NSIS_HOOK_POSTINSTALL
-  !insertmacro HZP_DELETE_RULES
+  !insertmacro PEEPS_DELETE_RULES
   ; Inbound: finding computers (discovery beacons) ...
-  nsExec::Exec 'netsh advfirewall firewall add rule name="HeziPeep (Discovery UDP-In)" program="$INSTDIR\${MAINBINARYNAME}.exe" dir=in action=allow enable=yes protocol=UDP localport=45454-45457 profile=any'
+  nsExec::Exec 'netsh advfirewall firewall add rule name="Peeps (Discovery UDP-In)" program="$INSTDIR\${MAINBINARYNAME}.exe" dir=in action=allow enable=yes protocol=UDP localport=45454-45457 profile=any'
   ; ... and connections (QUIC: chat, files, calls, screen sharing).
-  nsExec::Exec 'netsh advfirewall firewall add rule name="HeziPeep (Connections UDP-In)" program="$INSTDIR\${MAINBINARYNAME}.exe" dir=in action=allow enable=yes protocol=UDP localport=45460-45463 profile=any'
+  nsExec::Exec 'netsh advfirewall firewall add rule name="Peeps (Connections UDP-In)" program="$INSTDIR\${MAINBINARYNAME}.exe" dir=in action=allow enable=yes protocol=UDP localport=45460-45463 profile=any'
   ; ... and the relay ports, used only when "Relay between networks" is on.
-  nsExec::Exec 'netsh advfirewall firewall add rule name="HeziPeep (Relay UDP-In)" program="$INSTDIR\${MAINBINARYNAME}.exe" dir=in action=allow enable=yes protocol=UDP localport=45500-45999 profile=any'
+  nsExec::Exec 'netsh advfirewall firewall add rule name="Peeps (Relay UDP-In)" program="$INSTDIR\${MAINBINARYNAME}.exe" dir=in action=allow enable=yes protocol=UDP localport=45500-45999 profile=any'
   ; Outbound, for networks whose policy blocks outgoing traffic by default.
-  nsExec::Exec 'netsh advfirewall firewall add rule name="HeziPeep (Out)" program="$INSTDIR\${MAINBINARYNAME}.exe" dir=out action=allow enable=yes profile=any'
+  nsExec::Exec 'netsh advfirewall firewall add rule name="Peeps (Out)" program="$INSTDIR\${MAINBINARYNAME}.exe" dir=out action=allow enable=yes profile=any'
   ; Windows keeps showing a program's old icon after a reinstall to the same place (pinned
   ; taskbar shortcuts especially): tell the shell icons changed and refresh its icon cache.
   System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
@@ -35,9 +41,9 @@
   ; (Variables of Tauri's installer template; an update never deletes data.)
   ${If} $DeleteAppDataCheckboxState = 1
   ${AndIf} $UpdateMode <> 1
-    MessageBox MB_YESNO|MB_ICONEXCLAMATION|MB_DEFBUTTON2 "Deleting the application data erases your chats and gives this computer a new identity: groups will no longer recognize it.$\n$\nTo keep it, choose No, open HeziPeep and use Settings > Your identity > Back up first.$\n$\nDelete the application data anyway?" /SD IDYES IDYES hzp_delete_ok
+    MessageBox MB_YESNO|MB_ICONEXCLAMATION|MB_DEFBUTTON2 "Deleting the application data erases your chats and gives this computer a new identity: groups will no longer recognize it.$\n$\nTo keep it, choose No, open Peeps and use Settings > Your identity > Back up first.$\n$\nDelete the application data anyway?" /SD IDYES IDYES peeps_delete_ok
     StrCpy $DeleteAppDataCheckboxState 0
-    hzp_delete_ok:
+    peeps_delete_ok:
   ${EndIf}
-  !insertmacro HZP_DELETE_RULES
+  !insertmacro PEEPS_DELETE_RULES
 !macroend

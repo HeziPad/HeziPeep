@@ -2,7 +2,7 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
-HeziPeep (formerly HeziBoop) is a 100% offline LAN messenger (Tauri 2 + Rust backend, SvelteKit/Svelte 5 UI): peer
+Peeps (formerly HeziPeep, before that HeziBoop) is a 100% offline LAN messenger (Tauri 2 + Rust backend, SvelteKit/Svelte 5 UI): peer
 discovery across routed subnets, chat, file transfer, voice calls and screen sharing. All
 networking and media live in Rust; the web view only draws the UI.
 
@@ -15,19 +15,19 @@ downloads use `CARGO_NET_RETRY=10 CARGO_HTTP_TIMEOUT=120`.
 ```sh
 npm run check                                   # svelte-check / TypeScript (no linter configured; no clippy installed)
 npm run build                                   # UI into build/ — required before `cargo test` (generate_context! embeds it)
-npm run tauri build -- --debug --no-bundle      # debug app -> src-tauri/target/debug/hezipeep
+npm run tauri build -- --debug --no-bundle      # debug app -> src-tauri/target/debug/peeps
 npm run tauri build -- --bundles deb            # release .deb (built here; CI builds only the Windows nsis installers)
 cd src-tauri && cargo test                      # all Rust tests (~6 s)
 cd src-tauri && cargo test node::tests::voice   # single test or module by name filter
 cargo test real_devices -- --ignored --nocapture         # real mic/speakers
 cargo test real_screen_capture -- --ignored --nocapture  # real portal capture; user must pick in GNOME dialog
 cargo test bench_1080p -- --ignored --nocapture          # H.264 encode speed
-HEZIPEEP_SOAK_SECS=300 cargo test soak -- --ignored --nocapture  # memory soak (call+share+chat)
-HEZIPEEP_KBPS=0 HEZIPEEP_TEST_LINK_MBPS=25 cargo test scene_cut_share -- --ignored --nocapture  # 1080p scene cuts: longest viewer freeze (link limit optional)
+PEEPS_SOAK_SECS=300 cargo test soak -- --ignored --nocapture  # memory soak (call+share+chat)
+PEEPS_KBPS=0 PEEPS_TEST_LINK_MBPS=25 cargo test scene_cut_share -- --ignored --nocapture  # 1080p scene cuts: longest viewer freeze (link limit optional)
 ```
 
-Two independent copies on one machine: `HEZIPEEP_PROFILE=a …/hezipeep & HEZIPEEP_PROFILE=b …/hezipeep &`
-(separate identity/db/settings under `profiles/<name>`, downloads to `Downloads/HeziPeep (<name>)`).
+Two independent copies on one machine: `PEEPS_PROFILE=a …/peeps & PEEPS_PROFILE=b …/peeps &`
+(separate identity/db/settings under `profiles/<name>`, downloads to `Downloads/Peeps (<name>)`).
 Calling between two local copies causes speaker→mic feedback; use headphones.
 
 Windows can't be built here (no MSVC/lld). Windows compile + tests run only in GitHub Actions
@@ -47,8 +47,8 @@ building, launch under gdb (ptrace_scope=1, so gdb must start the process) and c
 thread is idle in GTK's loop:
 
 ```sh
-HEZIPEEP_PROFILE=b timeout -s INT 15 gdb -q -batch -ex run -ex "thread 1" -ex "bt 6" --args src-tauri/target/debug/hezipeep
-# thread 1 should be in poll / g_main_context_iteration, not in hezipeep_lib code
+PEEPS_PROFILE=b timeout -s INT 15 gdb -q -batch -ex run -ex "thread 1" -ex "bt 6" --args src-tauri/target/debug/peeps
+# thread 1 should be in poll / g_main_context_iteration, not in peeps_lib code
 ```
 
 ## Rules learned the hard way
@@ -77,7 +77,7 @@ Tauri events (`peers-changed`, `chat-message`, `transfer`, `call`, `screen`). `l
 not `tauri.conf.json`, and only after `AppState` is managed, because the page calls commands on load).
 
 **Layers**
-- `discovery.rs` (UDP, plain JSON with `HZB1` magic, `protocol.rs`): each copy binds the first free
+- `discovery.rs` (UDP, plain JSON with `PPS1` magic, `protocol.rs`): each copy binds the first free
   port in 45454–45457 and beacons to all of them via multicast 239.255.42.99, subnet broadcast and
   127.0.0.1. Also IP-range probes (`ranges.rs`), gossip (`PeersReq`/`Peers`), manual peers.
   Discovery data is unauthenticated; identity is enforced later by TLS.
@@ -175,7 +175,7 @@ not `tauri.conf.json`, and only after `AppState` is managed, because the page ca
   (`--disable-gpu`) decodes our stream: `dump_packets` test writes one.
 
 - Share sound (`sound.rs`, optional, off by default, toggled on the sharing bar): everything the
-  sharer's PC plays (the user chose that over excluding HeziPeep's own sounds, so a call's voices
+  sharer's PC plays (the user chose that over excluding Peeps's own sounds, so a call's voices
   are included). Windows = cpal opening the default output device as an input stream (WASAPI
   loopback); Linux = PipeWire stream with `stream.capture.sink=true`. Stereo Opus 128 kbit/s, 20 ms,
   sent to each watcher (`Shared.watchers`) only while on and watched. Viewer: `Player` (reuses
@@ -184,7 +184,7 @@ not `tauri.conf.json`, and only after `AppState` is managed, because the page ca
   injected via `Media.sound` (`FakeSound` in tests). Calls: you can mute a person for yourself
   (`Engine::set_silenced`; they are still decoded so they stay in step).
 - Recording (`record.rs`, decided 2026-12-02): only the **sharer** records their own share (Record
-  button on the sharing bar) into the `recordings_dir` setting (empty = Videos/HeziPeep). No second
+  button on the sharing bar) into the `recordings_dir` setting (empty = Videos/Peeps). No second
   encode: `encode_loop` hands each H.264 frame to the recorder (and keeps encoding with no viewers
   while recording); a full recorder queue skips to the next keyframe. Sound = PC sound (captured
   while recording even if the share's sound switch is off; the switch only decides what viewers hear)
@@ -208,7 +208,7 @@ not `tauri.conf.json`, and only after `AppState` is managed, because the page ca
   pause remote input for 1 s after the sharer's own (non-injected) input ("local wins"). The
   picker gives no HWND/HMONITOR, so `capture::find_target` matches its item against an item made
   per monitor/window (name + size); ambiguous = no control. Can't reach elevated windows (UIPI).
-  `HEZIPEEP_FAKE_CONTROL=1` on Linux logs input instead (`LogInput`) to try the flow locally;
+  `PEEPS_FAKE_CONTROL=1` on Linux logs input instead (`LogInput`) to try the flow locally;
   `FakeInput` in tests. Windows-only code can be type-checked here with a scratch crate that
   `#[path]`-includes `control.rs`/`capture.rs` and `cargo check --target x86_64-pc-windows-gnu`
   (target installed 2026-11-30).
@@ -243,7 +243,7 @@ not `tauri.conf.json`, and only after `AppState` is managed, because the page ca
   `presence` event. `desktop.rs`: Linux = D-Bus directly with zbus 6 (notifications with a
   default action → `open-chat` event; idle time from `org.gnome.Mutter.IdleMonitor`, none
   elsewhere = no auto-away); Windows = `tauri-winrt-notification` toasts under the installer's
-  AUMID `com.hezipeep.app` + `GetLastInputInfo` (type-check it with the scratch-crate trick).
+  AUMID `com.peeps.app` + `GetLastInputInfo` (type-check it with the scratch-crate trick).
   The **page decides** when to notify (`popUp` in `+page.svelte`: not for the chat on screen,
   muted chats, or Busy) and calls `notify`. `tray.rs`: menu (Open, presence, Invisible, Quit),
   unread badge drawn into the icon (`set_unread`); `apply_settings` keeps tray and page in step
@@ -281,9 +281,13 @@ main window; `src/lib/api.ts` wraps every command/event and holds shared types a
 
 ## Data and packaging
 
-- Data dir: `~/.config/com.hezipeep.app` (Linux) / `%APPDATA%\com.hezipeep.app`. Renamed from HeziBoop
-  (`com.heziboop.app`) on 2026-11-27 with no data migration; the new installer only removes the old
-  "HeziBoop" firewall rule. (A portable mode
+- Data dir: `~/.config/com.peeps.app` (Linux) / `%APPDATA%\com.peeps.app`. Renamed HeziPeep → Peeps
+  on 2026-12-03 (the user didn't want their own name in it): a **fresh start and a clean break** by
+  choice: new identifier, no data migration, and new wire names (discovery magic `PPS1`, ALPN
+  `peeps/1`, group-signature tag `PPS-GM1`), so Peeps and HeziPeep don't see each other. Ports are
+  unchanged. The installer doesn't uninstall HeziPeep, it only deletes the old HeziPeep/HeziBoop firewall
+  rules; old copies can't update to Peeps over the LAN (installer name prefix `Peeps_`). Earlier,
+  HeziBoop (`com.heziboop.app`) → HeziPeep on 2026-11-27, also without migration. (A portable mode
   existed briefly and was removed at the user's request — don't reintroduce it.)
 - Cargo profiles: dev builds use `opt-level = 1` for this crate and 3 for dependencies so media
   runs in real time in debug; `panic = "abort"` was removed on purpose.

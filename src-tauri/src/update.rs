@@ -1,10 +1,10 @@
-//! Updates over the LAN: a computer holding a newer HeziPeep installer passes it to the
+//! Updates over the LAN: a computer holding a newer Peeps installer passes it to the
 //! others, so updates spread without internet.
 //!
 //! Only installers signed with the release key are kept, offered or installed. The key's
 //! public half is built in (`update.pub`); the private half signs releases in CI. A `.sig`
 //! file (minisign, as made by `tauri signer sign`) names the installer it is for, and that
-//! name carries the version: `HeziPeep_<version>_x64-setup.exe`. A computer keeps only the
+//! name carries the version: `Peeps_<version>_x64-setup.exe`. A computer keeps only the
 //! newest verified installer (in `updates/` in its data folder) and announces its version
 //! in discovery beacons. Others fetch it over a `KIND_UPDATE` stream: request `{version}`
 //! (u32-length JSON), reply `[sig len u32][sig][size u64][bytes]`.
@@ -52,7 +52,7 @@ fn newer(a: &str, than: &str) -> bool {
 }
 
 pub fn file_name(version: &str) -> String {
-    format!("HeziPeep_{version}_x64-setup.exe")
+    format!("Peeps_{version}_x64-setup.exe")
 }
 
 /// Check an installer against its `.sig` file (base64 text, as `tauri signer sign` writes
@@ -70,10 +70,10 @@ pub fn verify(key_b64: &str, installer: &[u8], sig_b64: &str) -> Result<String> 
         .find_map(|p| p.strip_prefix("file:"))
         .ok_or_else(|| anyhow!("The signature doesn't name an installer."))?;
     let version = name
-        .strip_prefix("HeziPeep_")
+        .strip_prefix("Peeps_")
         .and_then(|r| r.strip_suffix("_x64-setup.exe"))
         .filter(|v| parse_version(v).is_some())
-        .ok_or_else(|| anyhow!("That's not a HeziPeep Windows installer."))?;
+        .ok_or_else(|| anyhow!("That's not a Peeps Windows installer."))?;
     Ok(version.to_string())
 }
 
@@ -346,7 +346,7 @@ impl Updates {
         Ok(())
     }
 
-    /// Run the newer installer: passive (a progress bar), and it restarts HeziPeep.
+    /// Run the newer installer: passive (a progress bar), and it restarts Peeps.
     pub fn install(&self) -> Result<()> {
         let path = {
             let held = self.0.held.lock().unwrap();
@@ -390,17 +390,17 @@ pub mod tests {
     use super::*;
 
     pub const TEST_KEY: &str = include_str!("update_fixtures/test.pub");
-    pub const NEW: &[u8] = include_bytes!("update_fixtures/HeziPeep_9.9.9_x64-setup.exe");
-    pub const NEW_SIG: &str = include_str!("update_fixtures/HeziPeep_9.9.9_x64-setup.exe.sig");
-    const OLD: &[u8] = include_bytes!("update_fixtures/HeziPeep_0.0.1_x64-setup.exe");
-    const OLD_SIG: &str = include_str!("update_fixtures/HeziPeep_0.0.1_x64-setup.exe.sig");
+    pub const NEW: &[u8] = include_bytes!("update_fixtures/Peeps_9.9.9_x64-setup.exe");
+    pub const NEW_SIG: &str = include_str!("update_fixtures/Peeps_9.9.9_x64-setup.exe.sig");
+    const OLD: &[u8] = include_bytes!("update_fixtures/Peeps_0.0.1_x64-setup.exe");
+    const OLD_SIG: &str = include_str!("update_fixtures/Peeps_0.0.1_x64-setup.exe.sig");
 
     /// Check a downloaded release against the built-in release key:
-    /// HEZIPEEP_VERIFY=path/to/HeziPeep_x.y.z_x64-setup.exe cargo test verify_release -- --ignored --nocapture
+    /// PEEPS_VERIFY=path/to/Peeps_x.y.z_x64-setup.exe cargo test verify_release -- --ignored --nocapture
     #[test]
     #[ignore]
     fn verify_release() {
-        let exe = std::env::var("HEZIPEEP_VERIFY").expect("set HEZIPEEP_VERIFY to the installer path");
+        let exe = std::env::var("PEEPS_VERIFY").expect("set PEEPS_VERIFY to the installer path");
         let bytes = std::fs::read(&exe).unwrap();
         let sig = std::fs::read_to_string(format!("{exe}.sig")).unwrap();
         println!("verified as version {}", verify(RELEASE_KEY, &bytes, &sig).unwrap());

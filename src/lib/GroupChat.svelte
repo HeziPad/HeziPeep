@@ -459,7 +459,7 @@
             {#if m.id === me?.id ? me?.version : p?.version}
               {@const v = (m.id === me?.id ? me?.version : p?.version) ?? ""}
               {@const old = !!me && m.id !== me.id && olderVersion(v, me.version)}
-              <span class="muted small" class:old title={old ? "An older version than yours: they haven't updated yet" : "HeziPeep version"}>v{v}</span>
+              <span class="muted small" class:old title={old ? "An older version than yours: they haven't updated yet" : "Peeps version"}>v{v}</span>
             {/if}
             {#if group.joined && m.id !== me?.id}
               <button class="link small danger remove" onclick={() => remove(m.id)}>Remove</button>

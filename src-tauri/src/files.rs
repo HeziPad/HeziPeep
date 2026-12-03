@@ -691,7 +691,7 @@ mod tests {
 
     #[test]
     fn unique_paths() {
-        let dir = std::env::temp_dir().join(format!("hezipeep-uniq-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("peeps-uniq-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         assert_eq!(unique_path(&dir, "a.txt"), dir.join("a.txt"));

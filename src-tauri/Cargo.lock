@@ -1957,50 +1957,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
-name = "hezipeep"
-version = "0.4.6"
-dependencies = [
- "anyhow",
- "ashpd",
- "base64 0.23.1",
- "bytes",
- "cpal",
- "ed25519-dalek",
- "env_logger",
- "futures-util",
- "gethostname",
- "getrandom 0.4.3",
- "hex",
- "if-addrs",
- "ipnet",
- "log",
- "minisign-verify",
- "openh264",
- "openh264-sys2",
- "opus",
- "pipewire",
- "quinn",
- "rayon",
- "rcgen",
- "rusqlite",
- "rustls",
- "serde",
- "serde_json",
- "sha2 0.11.2",
- "socket2",
- "sonora",
- "tauri",
- "tauri-build",
- "tauri-plugin-dialog",
- "tauri-plugin-opener",
- "tauri-winrt-notification",
- "tokio",
- "windows",
- "windows-capture",
- "zbus 6.5.0",
-]
-
-[[package]]
 name = "html5ever"
 version = "0.39.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3380,6 +3336,50 @@ dependencies = [
  "redox_syscall",
  "smallvec",
  "windows-link",
+]
+
+[[package]]
+name = "peeps"
+version = "0.4.6"
+dependencies = [
+ "anyhow",
+ "ashpd",
+ "base64 0.23.1",
+ "bytes",
+ "cpal",
+ "ed25519-dalek",
+ "env_logger",
+ "futures-util",
+ "gethostname",
+ "getrandom 0.4.3",
+ "hex",
+ "if-addrs",
+ "ipnet",
+ "log",
+ "minisign-verify",
+ "openh264",
+ "openh264-sys2",
+ "opus",
+ "pipewire",
+ "quinn",
+ "rayon",
+ "rcgen",
+ "rusqlite",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.11.2",
+ "socket2",
+ "sonora",
+ "tauri",
+ "tauri-build",
+ "tauri-plugin-dialog",
+ "tauri-plugin-opener",
+ "tauri-winrt-notification",
+ "tokio",
+ "windows",
+ "windows-capture",
+ "zbus 6.5.0",
 ]
 
 [[package]]

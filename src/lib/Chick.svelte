@@ -1,5 +1,5 @@
 <script lang="ts">
-  // The HeziPeep chick, for empty states. Fixed colors: it's the same bird in every theme.
+  // The Peeps chick, for empty states. Fixed colors: it's the same bird in every theme.
   let { size = 48 }: { size?: number } = $props();
 </script>
 

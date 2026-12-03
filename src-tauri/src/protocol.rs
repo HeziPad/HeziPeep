@@ -1,9 +1,9 @@
-//! Discovery wire format: `HZP1` magic followed by a JSON message.
+//! Discovery wire format: `PPS1` magic followed by a JSON message.
 
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddrV4;
 
-pub const MAGIC: &[u8; 4] = b"HZP1";
+pub const MAGIC: &[u8; 4] = b"PPS1";
 pub const MAX_PACKET: usize = 2048;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -162,7 +162,7 @@ mod tests {
     #[test]
     fn rejects_junk() {
         assert_eq!(decode(b"nope"), None);
-        assert_eq!(decode(b"HZP1{not json"), None);
+        assert_eq!(decode(b"PPS1{not json"), None);
         assert_eq!(decode(b"XXXX{\"t\":\"peers_req\",\"from\":\"a\"}"), None);
     }
 

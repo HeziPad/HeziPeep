@@ -53,18 +53,18 @@ pub fn sync(app: &AppHandle, s: &crate::Settings, unread: u32) {
 }
 
 fn create(app: &AppHandle) -> tauri::Result<()> {
-    let open = MenuItem::with_id(app, "open", "Open HeziPeep", true, None::<&str>)?;
+    let open = MenuItem::with_id(app, "open", "Open Peeps", true, None::<&str>)?;
     let available = CheckMenuItem::with_id(app, "available", "Available", true, false, None::<&str>)?;
     let busy = CheckMenuItem::with_id(app, "busy", "Busy (no ringing or pop-ups)", true, false, None::<&str>)?;
     let away = CheckMenuItem::with_id(app, "away", "Away", true, false, None::<&str>)?;
     let invisible = CheckMenuItem::with_id(app, "invisible", "Invisible", true, false, None::<&str>)?;
-    let quit = MenuItem::with_id(app, "quit", "Quit HeziPeep", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "Quit Peeps", true, None::<&str>)?;
     let sep1 = PredefinedMenuItem::separator(app)?;
     let sep2 = PredefinedMenuItem::separator(app)?;
     let menu = Menu::with_items(app, &[&open, &sep1, &available, &busy, &away, &invisible, &sep2, &quit])?;
     let mut b = TrayIconBuilder::with_id(ID)
         .menu(&menu)
-        .tooltip("HeziPeep")
+        .tooltip("Peeps")
         .show_menu_on_left_click(false)
         .on_menu_event(|app, e| match e.id().as_ref() {
             "open" => show_main(app),
@@ -99,9 +99,9 @@ fn create(app: &AppHandle) -> tauri::Result<()> {
 pub fn set_unread(app: &AppHandle, n: u32) {
     let Some(t) = tray(app) else { return };
     let _ = t.set_tooltip(Some(match n {
-        0 => "HeziPeep".to_string(),
-        1 => "HeziPeep: 1 unread".to_string(),
-        n => format!("HeziPeep: {n} unread"),
+        0 => "Peeps".to_string(),
+        1 => "Peeps: 1 unread".to_string(),
+        n => format!("Peeps: {n} unread"),
     }));
     let Some(base) = app.default_window_icon() else { return };
     let icon = if n == 0 { base.clone() } else { badge(base, n) };

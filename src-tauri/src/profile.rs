@@ -68,7 +68,7 @@ impl Profiles {
             bail!("The picture is too big (at most {} KB).", MAX_BYTES / 1024);
         }
         if !looks_like_image(bytes) {
-            bail!("That isn't a picture HeziPeep can use.");
+            bail!("That isn't a picture Peeps can use.");
         }
         let key = key_of(bytes);
         std::fs::create_dir_all(&self.dir)?;

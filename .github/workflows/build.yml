@@ -1,6 +1,6 @@
 name: Build
 
-# Tests and builds HeziPeep for Windows only, and publishes a GitHub release. Linux packages
+# Tests and builds Peeps for Windows only, and publishes a GitHub release. Linux packages
 # are built on the dev machine; macOS is never built unless the user asks for it.
 # Runs ONLY for a pushed tag like v0.4.0 (or a manual run): plain pushes to master don't
 # build, to save CI minutes (free plan). A release build runs the tests first, since
@@ -72,7 +72,7 @@ jobs:
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item src-tauri/target/release/bundle/nsis/*-setup.exe dist/
 
-      # The .sig file lets HeziPeep pass this installer between computers as an update.
+      # The .sig file lets Peeps pass this installer between computers as an update.
       - name: Sign installer for LAN updates
         if: runner.os == 'Windows' && env.HAS_SIGNING_KEY == 'true'
         shell: pwsh
@@ -100,7 +100,7 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: HeziPeep-${{ matrix.name }}
+          name: Peeps-${{ matrix.name }}
           path: dist/*
           if-no-files-found: error
 

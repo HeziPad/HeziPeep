@@ -61,7 +61,7 @@ export interface Settings {
   manual_peers: string[];
   multicast_ttl: number;
   download_dir: string;
-  /** Where recordings of my shares go; "" = Videos/HeziPeep. */
+  /** Where recordings of my shares go; "" = Videos/Peeps. */
   recordings_dir: string;
   input_device: string;
   output_device: string;
@@ -204,7 +204,7 @@ export function accentFrom(color: string, dark: boolean): { accent: string; stro
   return { accent: hexOf(fill), strong: hexOf(strong), on };
 }
 
-/** Up to two letters for a name: "Hezi Peep" → "HP", "reception" → "R". */
+/** Up to two letters for a name: "Dana Levi" → "DL", "reception" → "R". */
 export function initials(name: string): string {
   const words = name.trim().split(/[\s._-]+/).filter(Boolean);
   if (!words.length) return "?";
@@ -357,7 +357,7 @@ export interface UpdateInfo {
 export const getUpdate = () => invoke<UpdateInfo>("get_update");
 /** An installer file from a release; its .sig must be next to it. */
 export const loadUpdateFile = (path: string) => invoke<UpdateInfo>("load_update_file", { path });
-/** Run the newer installer; HeziPeep closes and restarts. */
+/** Run the newer installer; Peeps closes and restarts. */
 export const installUpdate = () => invoke<void>("install_update");
 export const onUpdate = (cb: (u: UpdateInfo) => void): Promise<UnlistenFn> => listen<UpdateInfo>("update", (e) => cb(e.payload));
 

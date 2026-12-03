@@ -1,4 +1,4 @@
-# HeziPeep
+# Peeps
 
 An offline messenger for local networks: find the other computers, chat, send files,
 make voice calls and share your screen — with no internet and no server.
@@ -21,17 +21,17 @@ Artifacts**. Tagged versions (`v0.2.0`, …) are also published under **Releases
 
 | | File | Notes |
 |---|---|---|
-| Windows | `HeziPeep_x.y.z_x64-setup.exe` (~7 MB) | Use this one. Needs Microsoft WebView2, which Windows 11 and updated Windows 10 already have. |
-| Windows | `HeziPeep_x.y.z_x64-setup-offline-full.exe` (~290 MB) | Same app, plus WebView2 for PCs that lack it and have no internet. |
-| Linux | `HeziPeep_x.y.z_amd64.deb` | `sudo apt install ./HeziPeep_*.deb` (Ubuntu/Debian) |
-| Linux | `HeziPeep_x.y.z_amd64.AppImage` | Other distributions: `chmod +x` and run. |
+| Windows | `Peeps_x.y.z_x64-setup.exe` (~7 MB) | Use this one. Needs Microsoft WebView2, which Windows 11 and updated Windows 10 already have. |
+| Windows | `Peeps_x.y.z_x64-setup-offline-full.exe` (~290 MB) | Same app, plus WebView2 for PCs that lack it and have no internet. |
+| Linux | `Peeps_x.y.z_amd64.deb` | `sudo apt install ./Peeps_*.deb` (Ubuntu/Debian) |
+| Linux | `Peeps_x.y.z_amd64.AppImage` | Other distributions: `chmod +x` and run. |
 
-**Installing** needs administrator rights (like BeeBEEP): HeziPeep is installed for all users in
+**Installing** needs administrator rights (like BeeBEEP): Peeps is installed for all users in
 Program Files, and the installer adds Windows Firewall rules so other computers can reach it.
 
-**Firewall:** HeziPeep uses UDP ports **45454–45457** (finding computers) and
+**Firewall:** Peeps uses UDP ports **45454–45457** (finding computers) and
 **45460–45463** (connections). The Windows installer allows them on every network type
-(rules "HeziPeep (Discovery UDP-In)", "HeziPeep (Connections UDP-In)" and "HeziPeep (Out)").
+(rules "Peeps (Discovery UDP-In)", "Peeps (Connections UDP-In)" and "Peeps (Out)").
 
 **Networks:** computers find each other on the same network, and on other subnets that are
 routed to it (add their IP range in Settings). A computer behind a hotspot or home router (NAT),
@@ -40,9 +40,9 @@ put all computers on the same network, or all on the same hotspot.
 
 **Updating:** run the new installer over the old one; your chats, groups and identity are kept.
 Or let computers update each other: on one computer open Settings → Updates → *Load update
-file…* and pick `HeziPeep_x.y.z_x64-setup.exe` (with its `.sig` file from the release in the same
+file…* and pick `Peeps_x.y.z_x64-setup.exe` (with its `.sig` file from the release in the same
 folder). The others get it over the network and show *Install now*. Only installers signed by the
-HeziPeep release key are accepted.
+Peeps release key are accepted.
 
 **Your identity:** other computers know yours by its identity, not its name. Back it up in
 Settings → Your identity, and restore it after a reinstall or on a new computer; groups then
@@ -75,8 +75,8 @@ cd src-tauri && cargo test             # tests
 To try two copies on one machine, give each its own profile:
 
 ```sh
-HEZIPEEP_PROFILE=a src-tauri/target/debug/hezipeep &
-HEZIPEEP_PROFILE=b src-tauri/target/debug/hezipeep &
+PEEPS_PROFILE=a src-tauri/target/debug/peeps &
+PEEPS_PROFILE=b src-tauri/target/debug/peeps &
 ```
 
 Manual checks with real hardware (skipped by default):
