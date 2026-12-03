@@ -13,11 +13,12 @@
   import Avatar from "$lib/Avatar.svelte";
   import Welcome from "$lib/Welcome.svelte";
   import QuickSwitcher from "$lib/QuickSwitcher.svelte";
+  import { playSound, soundPrefs } from "$lib/sounds";
   import ProfileDialog from "$lib/ProfileDialog.svelte";
   import StatusMenu from "$lib/StatusMenu.svelte";
   import { looks, setLooks } from "$lib/looks.svelte";
   import {
-    colorOf, getPresence, notify, onOpenChat, onPresence, onSettingsChanged, presenceLabel, setUnread, size, type PresenceView, elapsed, getCalls, getGroupCalls, getGroups, onGroupCalls, type GroupCall, getPeers, getSelf, getShares, onCalls, onCallEnded, onCallLog,
+    colorOf, onPeep, getPresence, notify, onOpenChat, onPresence, onSettingsChanged, presenceLabel, setUnread, size, type PresenceView, elapsed, getCalls, getGroupCalls, getGroups, onGroupCalls, type GroupCall, getPeers, getSelf, getShares, onCalls, onCallEnded, onCallLog,
     onGroup, onGroupMessage, onMessage, onPeers, onRecording, onShare, getSettings, saveSettings, type RecordingView,
     onTransfer, osLabel, rescan, watchShare, type Calls, type CallView, type Group, type Peer, type SelfInfo, type Settings, type ShareView,
   } from "$lib/api";
@@ -60,7 +61,9 @@
     return true;
   }
 
-  type NotifyKind = "notify_messages" | "notify_groups" | "notify_files" | "notify_calls";
+  type NotifyKind = "notify_messages" | "notify_groups" | "notify_files" | "notify_calls" | "notify_peeps";
+  /** The window content shakes for a Peep (the window itself too, where the system allows it). */
+  let shaking = $state(false);
   /** Show a desktop notification if the settings allow it and the chat isn't on screen. */
   /** `mention`: they named me, so it shows even in a muted group. */
   function popUp(kind: NotifyKind, chat: { peer_id?: string; group_id?: string }, title: string, body: string, urgent = false, mention = false) {
@@ -92,7 +95,7 @@
   // Everyone's name, color and picture, for every Avatar.
   $effect(() => {
     setLooks(groups.flatMap((g) => g.members.map((m) => ({ id: m.id, name: m.name }))));
-    setLooks(groups.map((g) => ({ id: g.id, name: g.name })));
+    setLooks(groups.map((g) => ({ id: g.id, name: g.name, color: g.color ?? "", avatar: g.avatar ?? "" })));
     setLooks(peers);
     if (me) {
       looks.me = me.id;
@@ -107,6 +110,12 @@
     looks.showPictures = settings?.show_pictures ?? true;
     looks.inlineImages = settings?.inline_images ?? true;
     looks.showReactions = settings?.show_reactions ?? true;
+    if (settings) {
+      Object.assign(soundPrefs, {
+        on: settings.sounds, volume: settings.sound_volume / 100, message: settings.sound_message, sent: settings.sound_sent,
+        ringtone: settings.ringtone, calls: settings.sound_calls, peep: settings.sound_peep, busy: settings.presence === "busy",
+      });
+    }
     if (me && (settings?.accent_from_color ?? true)) {
       root.style.setProperty("--user-color", colorOf(me.id, me.color));
       root.dataset.accent = "user";
@@ -189,6 +198,14 @@
 
   function handleCalls(c: Calls) {
     const isNewIncoming = c.waiting !== null && c.waiting.status === "ringing" && calls.waiting?.id !== c.waiting.id;
+    // A blip when someone joins or leaves the call I'm talking in.
+    const was = calls.active, now = c.active;
+    if (now?.status === "active") {
+      const before = new Set(was?.id === now.id && was.status === "active" ? was.participants.map((p) => p.id) : []);
+      const after = new Set(now.participants.map((p) => p.id));
+      if ([...after].some((id) => !before.has(id))) playSound("join");
+      else if ([...before].some((id) => !after.has(id))) playSound("leave");
+    }
     calls = c;
     if (isNewIncoming && c.waiting && !quiet) {
       const w = c.waiting;
@@ -201,6 +218,7 @@
   }
 
   function handleCallEnded(c: CallView) {
+    if (c.started_ms) playSound("leave");
     const dur = c.started_ms ? ` · ${elapsed(c.started_ms)}` : "";
     showToast(`${callTitle(c)}: ${c.ended_reason ?? "Call ended."}${dur}`);
   }
@@ -238,6 +256,16 @@
       settings = await getSettings();
       calls = await getCalls();
       unlisten.push(await onCalls(handleCalls));
+      unlisten.push(await onPeep((id) => {
+        if (settings?.presence === "busy") return;
+        playSound("peep");
+        if (settings?.shake_on_peep) {
+          shaking = false;
+          requestAnimationFrame(() => (shaking = true));
+          setTimeout(() => (shaking = false), 700);
+        }
+        popUp("notify_peeps", { peer_id: id }, `${nameOf(id)} peeped you!`, "🐥 Peep!");
+      }));
       unlisten.push(await onCallEnded(handleCallEnded));
       // Missed calls count as unread.
       unlisten.push(await onCallLog((e) => {
@@ -268,6 +296,8 @@
         if (m.outgoing || m.read) return;
         refreshGroups();
         if (!firstTime(`g/${m.group_id}/${m.id}`) || m.deleted) return;
+        const muted = settings?.muted_chats.includes(m.group_id) && !(me && m.mentions.includes(me.id));
+        if (!muted && !chatOnScreen(m.group_id)) playSound("message");
         const mention = !!me && m.mentions.includes(me.id);
         popUp("notify_groups", { group_id: m.group_id }, `${nameOf(m.sender)} ${mention ? "mentioned you" : ""} in ${groupName(m.group_id)}`.replace("  ", " "),
           settings?.notify_preview ? m.text : mention ? "You were mentioned" : "New message", false, mention);
@@ -277,6 +307,7 @@
         if (m.outgoing || m.read) return;
         refreshPeers();
         if (!firstTime(`p/${m.peer_id}/${m.id}`) || m.deleted) return;
+        if (!settings?.muted_chats.includes(m.peer_id) && !chatOnScreen(m.peer_id)) playSound("message");
         popUp("notify_messages", { peer_id: m.peer_id }, nameOf(m.peer_id), settings?.notify_preview ? m.text : "New message");
       }));
       // File offers count as unread until answered.
@@ -303,7 +334,7 @@
 
 <svelte:window onkeydown={(e) => { if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") { e.preventDefault(); switcher = !switcher; } }} />
 
-<div class="app">
+<div class="app" class:shaking>
   <aside>
     <header class="me">
       <button class="me-av" title="Edit your profile" aria-label="Edit your profile" onclick={() => (editingProfile = true)} disabled={!me}>
@@ -547,6 +578,12 @@
   :global(.dot.on) { background: var(--ok); }
 
   .app { display: grid; grid-template-columns: 300px 1fr; height: 100vh; }
+  .app.shaking { animation: shake 0.6s; }
+  @keyframes shake {
+    15% { transform: translateX(-9px) rotate(-0.4deg); } 30% { transform: translateX(8px) rotate(0.4deg); }
+    45% { transform: translateX(-6px); } 60% { transform: translateX(5px); } 75% { transform: translateX(-2px); }
+  }
+  @media (prefers-reduced-motion: reduce) { .app.shaking { animation: none; } }
   aside { background: var(--panel); border-right: 1px solid var(--line); display: flex; flex-direction: column; min-height: 0; }
   main { display: flex; flex-direction: column; min-height: 0; min-width: 0; }
   .content { flex: 1; min-height: 0; overflow: auto; }

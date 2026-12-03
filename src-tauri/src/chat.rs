@@ -9,13 +9,13 @@
 
 use crate::discovery::Discovery;
 use crate::group::{is_joined, valid_ref};
-use crate::store::{now_ms, scope_group, scope_peer, GroupMessage, Message, Store};
+use crate::store::{now_ms, scope_group, scope_peer, CallLogEntry, GroupMessage, Message, Store};
 use crate::transport::{ChatEv, Request, Response, Transport};
 use anyhow::{anyhow, bail, Context, Result};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const MAX_TEXT_CHARS: usize = 16_000;
 const RETRY_EVERY: Duration = Duration::from_secs(3);
@@ -26,6 +26,8 @@ pub type OnGroupMessage = Arc<dyn Fn(&GroupMessage) + Send + Sync>;
 pub type OnRead = Arc<dyn Fn(&str, i64) + Send + Sync>;
 /// Someone is typing (to me, or in a group).
 pub type OnTyping = Arc<dyn Fn(&str, Option<&str>) + Send + Sync>;
+pub type OnCallLog = Arc<dyn Fn(&CallLogEntry) + Send + Sync>;
+pub type OnPeep = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// Callbacks for the page.
 pub struct ChatEvents {
@@ -33,7 +35,16 @@ pub struct ChatEvents {
     pub on_group_message: OnGroupMessage,
     pub on_read: OnRead,
     pub on_typing: OnTyping,
+    /// Peeps go into the call log (a line in the chat).
+    pub on_call_log: OnCallLog,
+    /// Someone peeped me (and I accept Peeps).
+    pub on_peep: OnPeep,
 }
+
+/// At most one Peep per person this often, each way.
+pub const PEEP_EVERY: Duration = Duration::from_secs(10);
+const PEEP_TIMEOUT: Duration = Duration::from_secs(5);
+const PEEPS_OFF: &str = "peeps off";
 
 const MAX_EMOJI_BYTES: usize = 32;
 const TYPING_TIMEOUT: Duration = Duration::from_secs(3);
@@ -47,6 +58,9 @@ struct Inner {
     delivering: Mutex<HashSet<String>>,
     /// Send read receipts (setting); off = theirs are ignored too.
     receipts: AtomicBool,
+    accept_peeps: AtomicBool,
+    /// Last Peep sent to ("out:<id>") or accepted from ("in:<id>") each person.
+    peeps: Mutex<HashMap<String, Instant>>,
 }
 
 #[derive(Clone)]
@@ -60,7 +74,92 @@ fn new_id() -> Result<String> {
 
 impl Chat {
     pub fn new(store: Arc<Store>, transport: Transport, disc: Discovery, me: String, ev: ChatEvents) -> Self {
-        Self(Arc::new(Inner { store, transport, disc, me, ev, delivering: Mutex::default(), receipts: AtomicBool::new(true) }))
+        Self(Arc::new(Inner {
+            store,
+            transport,
+            disc,
+            me,
+            ev,
+            delivering: Mutex::default(),
+            receipts: AtomicBool::new(true),
+            accept_peeps: AtomicBool::new(true),
+            peeps: Mutex::default(),
+        }))
+    }
+
+    pub fn set_accept_peeps(&self, on: bool) {
+        self.0.accept_peeps.store(on, Ordering::Relaxed);
+    }
+
+    /// Claim the Peep slot for `key`; false if one went less than `PEEP_EVERY` ago.
+    fn peep_slot(&self, key: String) -> bool {
+        let mut m = self.0.peeps.lock().unwrap();
+        let now = Instant::now();
+        m.retain(|_, t| now.duration_since(*t) < PEEP_EVERY);
+        if m.contains_key(&key) {
+            return false;
+        }
+        m.insert(key, now);
+        true
+    }
+
+    fn log_peep(&self, peer: &str, outgoing: bool) -> Result<()> {
+        let e = CallLogEntry {
+            id: new_id()?,
+            peer_id: peer.into(),
+            group_id: String::new(),
+            outgoing,
+            outcome: "peep".into(),
+            ts: now_ms(),
+            duration_ms: 0,
+            read: true,
+        };
+        self.0.store.insert_call_log(&e)?;
+        (self.0.ev.on_call_log)(&e);
+        Ok(())
+    }
+
+    /// Nudge someone: their window shakes and peeps (if they allow it).
+    pub async fn peep(&self, peer: &str) -> Result<()> {
+        if !self.0.disc.is_online(peer) {
+            bail!("They're offline.");
+        }
+        if !self.peep_slot(format!("out:{peer}")) {
+            bail!("You just peeped them. Give them a few seconds.");
+        }
+        let r = tokio::time::timeout(PEEP_TIMEOUT, self.0.transport.request(peer, &Request::Peep)).await;
+        let r = match r {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => {
+                self.0.peeps.lock().unwrap().remove(&format!("out:{peer}"));
+                return Err(e).context("couldn't reach them");
+            }
+            Err(_) => {
+                self.0.peeps.lock().unwrap().remove(&format!("out:{peer}"));
+                bail!("They didn't answer.");
+            }
+        };
+        if matches!(r, Response::Error { .. }) {
+            self.0.peeps.lock().unwrap().remove(&format!("out:{peer}"));
+        }
+        match r {
+            Response::Error { message } if message == PEEPS_OFF => bail!("They've switched Peeps off."),
+            Response::Error { message } if message.contains("unknown request") => bail!("Their HeziPeep is too old for Peeps."),
+            Response::Error { message } => bail!("{message}"),
+            _ => self.log_peep(peer, true),
+        }
+    }
+
+    pub fn on_peep(&self, from: &str) -> Response {
+        if !self.0.accept_peeps.load(Ordering::Relaxed) {
+            return Response::Error { message: PEEPS_OFF.into() };
+        }
+        // Too soon after the last one: quietly ignored (their side limits this too).
+        if self.peep_slot(format!("in:{from}")) {
+            let _ = self.log_peep(from, false);
+            (self.0.ev.on_peep)(from);
+        }
+        Response::Ok
     }
 
     pub fn set_receipts(&self, on: bool) {

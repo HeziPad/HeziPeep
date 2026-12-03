@@ -9,7 +9,8 @@
   import { getCurrentWebview } from "@tauri-apps/api/webview";
   import FileCard from "$lib/FileCard.svelte";
   import CallLogLine from "$lib/CallLogLine.svelte";
-  import { presenceLabel, deleteMessage, editMessage, onChatRead, onTyping, react, searchMessages, shownText,
+  import { playSound } from "$lib/sounds";
+  import { peep, presenceLabel, deleteMessage, editMessage, onChatRead, onTyping, react, searchMessages, shownText,
     clock, day, getCallLog, onCallLog, type CallLogEntry, getMessages, mergeMessage, mergeTransfer, getTransfers, markRead, onMessage, onTransfer, osLabel, seen, sendFiles, sendMessage,
     olderVersion, setVerified, startCall, startShare, viaLabel, type Message, type Peer, type SelfInfo, type Transfer,
   } from "$lib/api";
@@ -131,7 +132,21 @@
     error = "";
     const m = await sendMessage(peer.id, t, reply?.id ?? null);
     upsert(m);
+    playSound("sent");
     await toBottom();
+  }
+
+  let peeping = $state(false);
+  async function sendPeep() {
+    error = "";
+    peeping = true;
+    setTimeout(() => (peeping = false), 600);
+    try {
+      await peep(peer.id);
+      playSound("peep");
+    } catch (e) {
+      error = String(e);
+    }
   }
 
   const nameFor = (m: Message) => (m.outgoing ? "You" : peer.name);
@@ -319,6 +334,8 @@
       <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="3" width="20" height="14" rx="2" /><path d="M8 21h8M12 17v4" /></svg>
       {choosing ? "Choosing…" : "Share screen"}
     </button>
+    <button class="ghost icon-btn peep-btn" class:bounce={peeping} disabled={!peer.online} onclick={sendPeep}
+      title={peer.online ? `Peep! — nudge ${peer.name} (their window shakes)` : `${peer.name} is offline`} aria-label="Peep">🐥</button>
     <button class="ghost icon-btn" class:active={showSearch} onclick={() => (showSearch = !showSearch)} title="Search this chat (Ctrl+F)" aria-label="Search this chat">
       <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7" /><path d="M21 21l-4.3-4.3" /></svg>
     </button>
@@ -366,7 +383,7 @@
       {#if showDay(i)}<div class="day muted small">{day(item.ts)}</div>{/if}
       {#if item.kind === "c"}
         {@const c = item.c}
-        <CallLogLine e={c} action={!c.outgoing && c.outcome === "missed" || c.outgoing && c.outcome !== "answered" ? "Call back" : null}
+        <CallLogLine e={c} name={peer.name} action={c.outcome !== "peep" && (!c.outgoing && c.outcome === "missed" || c.outgoing && c.outcome !== "answered") ? "Call back" : null}
           onAction={callPeer} />
       {:else if item.kind === "t"}
         <FileCard t={item.t} peerName={peer.name} onError={(e) => (error = e)} />
@@ -435,6 +452,10 @@
 
   .messages { flex: 1; overflow-y: auto; padding: 16px 20px; display: flex; flex-direction: column; gap: 6px; }
   .tick { letter-spacing: -2px; }
+  .peep-btn { font-size: 16px; line-height: 1; padding: 4px 8px; }
+  .peep-btn.bounce { animation: hop 0.5s; }
+  @keyframes hop { 30% { transform: translateY(-5px) rotate(-12deg); } 60% { transform: translateY(0) rotate(8deg); } }
+  @media (prefers-reduced-motion: reduce) { .peep-btn.bounce { animation: none; } }
   .tick.read { color: #8fd3ff; font-weight: 700; }
   .icon-btn { display: grid; place-items: center; padding: 6px 9px; }
   .typing { padding: 4px 20px; display: flex; align-items: center; gap: 8px; }

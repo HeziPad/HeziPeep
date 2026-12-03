@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { startRinging } from "$lib/sounds";
   import Avatar from "$lib/Avatar.svelte";
   import { onMount } from "svelte";
   import { acceptCall, declineCall } from "$lib/api";
@@ -29,42 +30,12 @@
     }
   }
 
-  // A soft two-tone ring made with Web Audio (no sound files, works offline). During a
-  // call it's a quiet "call waiting" beep instead, so it doesn't drown out the call.
+  // The ringtone from Settings (sounds.ts). During a call it's a quiet "call waiting" beep
+  // instead, so it doesn't drown out the call.
   let stopRing = () => {};
   onMount(() => {
     if (quiet) return;
-    let ctx: AudioContext | null = null;
-    let timer: ReturnType<typeof setInterval> | undefined;
-    try {
-      ctx = new AudioContext();
-      const tones = inCall ? [520] : [660, 880];
-      const peak = inCall ? 0.05 : 0.15;
-      const ring = () => {
-        if (!ctx) return;
-        const t0 = ctx.currentTime;
-        for (const [i, f] of tones.entries()) {
-          const o = ctx.createOscillator();
-          const g = ctx.createGain();
-          o.frequency.value = f;
-          g.gain.setValueAtTime(0, t0 + i * 0.25);
-          g.gain.linearRampToValueAtTime(peak, t0 + i * 0.25 + 0.03);
-          g.gain.linearRampToValueAtTime(0, t0 + i * 0.25 + 0.22);
-          o.connect(g).connect(ctx.destination);
-          o.start(t0 + i * 0.25);
-          o.stop(t0 + i * 0.25 + 0.25);
-        }
-      };
-      ring();
-      timer = setInterval(ring, inCall ? 3000 : 2000);
-    } catch {
-      // No audio for the ringtone; the dialog still shows.
-    }
-    stopRing = () => {
-      clearInterval(timer);
-      ctx?.close().catch(() => {});
-      ctx = null;
-    };
+    stopRing = startRinging(inCall);
     return () => stopRing();
   });
 

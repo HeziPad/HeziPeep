@@ -1,6 +1,8 @@
 <script lang="ts">
+  import { playSound } from "$lib/sounds";
   import Avatar from "$lib/Avatar.svelte";
   import MuteButton from "$lib/MuteButton.svelte";
+  import GroupLooksDialog from "$lib/GroupLooksDialog.svelte";
   import MessageBubble from "$lib/MessageBubble.svelte";
   import Composer from "$lib/Composer.svelte";
   import ChatSearch from "$lib/ChatSearch.svelte";
@@ -66,6 +68,7 @@
   let showInfo = $state(false);
   let showSearch = $state(false);
   let newName = $state("");
+  let editingLooks = $state(false);
   let scroller: HTMLDivElement | undefined = $state();
   let composer: Composer | undefined = $state();
   let reply = $state<{ id: string; name: string; text: string } | null>(null);
@@ -149,6 +152,7 @@
   async function send(t: string, mentions: string[]) {
     error = "";
     messages = mergeGroupMessage(messages, await sendGroupMessage(group.id, t, reply?.id ?? null, mentions));
+    playSound("sent");
     await toBottom();
   }
 
@@ -391,6 +395,10 @@
 
 <svelte:window onkeydown={(e) => { if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") { e.preventDefault(); showSearch = true; } }} />
 
+{#if editingLooks}
+  <GroupLooksDialog {group} onClose={() => (editingLooks = false)} onSaved={() => { editingLooks = false; onChange(); }} />
+{/if}
+
 <section class="chat">
   <header>
     <Avatar id={group.id} group size={38} />
@@ -464,6 +472,7 @@
           <input bind:value={newName} maxlength="64" aria-label="Group name" />
           <button class="ghost" disabled={!newName.trim() || newName.trim() === group.name}>Rename</button>
         </form>
+        <button class="ghost" onclick={() => (editingLooks = true)}>Change picture and color…</button>
         <button class="ghost danger" onclick={leave}>Leave group</button>
       {/if}
     </div>

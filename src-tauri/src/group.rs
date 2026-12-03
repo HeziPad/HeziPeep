@@ -63,6 +63,8 @@ pub struct GroupView {
     pub joined: bool,
     pub unread: u32,
     pub last_ts: i64,
+    pub color: String,
+    pub avatar: String,
 }
 
 /// A group message as its author signed it; any member can pass it on.
@@ -179,7 +181,7 @@ fn new_id() -> Result<String> {
 
 /// The newest change in a group copy.
 fn rev(g: &GroupInfo) -> i64 {
-    g.members.iter().map(|m| m.ts).chain([g.name_ts]).max().unwrap_or(0)
+    g.members.iter().map(|m| m.ts).chain([g.name_ts, g.looks_ts]).max().unwrap_or(0)
 }
 
 /// A timestamp newer than anything in the group, even if this clock is behind.
@@ -206,7 +208,9 @@ pub fn merge(local: &GroupInfo, incoming: &GroupInfo) -> GroupInfo {
     } else {
         (local.name.clone(), local.name_ts)
     };
-    GroupInfo { id: local.id.clone(), name, name_ts, members }
+    let looks = |g: &GroupInfo| (g.looks_ts, g.avatar.clone(), g.color.clone());
+    let (looks_ts, avatar, color) = looks(local).max(looks(incoming));
+    GroupInfo { id: local.id.clone(), name, name_ts, members, color, avatar, looks_ts }
 }
 
 fn normalized(mut g: GroupInfo) -> GroupInfo {
@@ -234,8 +238,11 @@ fn joined_count(g: &GroupInfo) -> usize {
 /// Make a group received from the network safe to store. `None` if unusable.
 fn sanitize(mut g: GroupInfo) -> Option<GroupInfo> {
     let limit = now_ms() + MAX_CLOCK_SKEW_MS;
-    if !valid_id(&g.id) || g.members.len() > MAX_ENTRIES || g.name_ts > limit {
+    if !valid_id(&g.id) || g.members.len() > MAX_ENTRIES || g.name_ts > limit || g.looks_ts > limit {
         return None;
+    }
+    if !crate::profile::valid_color(&g.color) || !crate::profile::valid_avatar(&g.avatar) {
+        (g.color, g.avatar, g.looks_ts) = (String::new(), String::new(), 0);
     }
     g.name = clean(&g.name, MAX_NAME);
     if g.name.is_empty() {
@@ -501,6 +508,8 @@ impl Groups {
             joined: is_joined(g, &self.0.me),
             unread,
             last_ts,
+            color: g.color.clone(),
+            avatar: g.avatar.clone(),
         }
     }
 
@@ -557,7 +566,7 @@ impl Groups {
             }
             list.push(Member { id: id.clone(), name: clean(n, MAX_NAME), joined: true, ts, history_from: 0 });
         }
-        let g = normalized(GroupInfo { id: new_id()?, name, name_ts: ts, members: list });
+        let g = normalized(GroupInfo { id: new_id()?, name, name_ts: ts, members: list, ..Default::default() });
         self.save_and_announce(&g)
     }
 
@@ -604,6 +613,20 @@ impl Groups {
         }
         g.name_ts = stamp(&g);
         g.name = name;
+        self.save_and_announce(&g)
+    }
+
+    /// Change the group's color and picture (any member can).
+    pub fn set_looks(&self, group_id: &str, color: &str, avatar: &str) -> Result<GroupView> {
+        let mut g = self.get(group_id)?;
+        if !is_joined(&g, &self.0.me) {
+            bail!("You're no longer in this group.");
+        }
+        if !crate::profile::valid_color(color) || !crate::profile::valid_avatar(avatar) {
+            bail!("That color or picture can't be used.");
+        }
+        g.looks_ts = stamp(&g);
+        (g.color, g.avatar) = (color.into(), avatar.into());
         self.save_and_announce(&g)
     }
 
@@ -876,7 +899,32 @@ mod tests {
     }
 
     fn g(name: &str, name_ts: i64, members: Vec<Member>) -> GroupInfo {
-        normalized(GroupInfo { id: "0".repeat(16), name: name.into(), name_ts, members })
+        normalized(GroupInfo { id: "0".repeat(16), name: name.into(), name_ts, members, ..Default::default() })
+    }
+
+    #[test]
+    fn looks_merge_and_survive_old_copies() {
+        let mut pic = g("T", 1, vec![]);
+        (pic.color, pic.avatar, pic.looks_ts) = ("#123456".into(), "b:owl".into(), 5);
+        // A copy from an older version has no looks: it doesn't erase them.
+        let old = g("T", 1, vec![]);
+        assert_eq!(merge(&pic, &old).avatar, "b:owl");
+        assert_eq!(merge(&old, &pic).avatar, "b:owl");
+        let mut newer = pic.clone();
+        (newer.avatar, newer.looks_ts) = ("b:fox".into(), 6);
+        assert_eq!(merge(&pic, &newer).avatar, "b:fox");
+        assert_eq!(rev(&newer), 6);
+        // Bad looks from the network are dropped, the group kept.
+        let mut bad = pic.clone();
+        bad.avatar = "c:../../etc".into();
+        let clean = sanitize(bad).unwrap();
+        assert_eq!((clean.avatar.as_str(), clean.looks_ts), ("", 0));
+        // Old versions read a group with looks (unknown fields are ignored) and we read theirs.
+        let json = serde_json::to_string(&pic).unwrap();
+        assert!(json.contains("looks_ts"));
+        assert!(!serde_json::to_string(&old).unwrap().contains("looks_ts"));
+        let back: GroupInfo = serde_json::from_str(&serde_json::to_string(&old).unwrap()).unwrap();
+        assert_eq!(back, old);
     }
 
     #[test]

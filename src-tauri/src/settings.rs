@@ -86,6 +86,20 @@ pub struct Settings {
     pub inline_images: bool,
     /// Show emoji reactions under messages.
     pub show_reactions: bool,
+    /// Sounds (master switch), their volume 0–100, and each kind.
+    pub sounds: bool,
+    pub sound_volume: u32,
+    pub sound_message: bool,
+    pub sound_sent: bool,
+    /// `chirp`, `classic`, `marimba` or `none`.
+    pub ringtone: String,
+    /// Someone joins or leaves a call I'm in.
+    pub sound_calls: bool,
+    pub sound_peep: bool,
+    /// Let people Peep! me (off = theirs are refused and they're told so).
+    pub accept_peeps: bool,
+    pub shake_on_peep: bool,
+    pub notify_peeps: bool,
 }
 
 impl Default for Settings {
@@ -134,6 +148,16 @@ impl Default for Settings {
             auto_images_mb: 10,
             inline_images: true,
             show_reactions: true,
+            sounds: true,
+            sound_volume: 70,
+            sound_message: true,
+            sound_sent: false,
+            ringtone: "chirp".into(),
+            sound_calls: true,
+            sound_peep: true,
+            accept_peeps: true,
+            shake_on_peep: true,
+            notify_peeps: true,
         }
     }
 }
@@ -213,6 +237,10 @@ impl Settings {
         self.status_text = self.status_text.trim().chars().filter(|c| !c.is_control()).take(80).collect();
         self.away_minutes = self.away_minutes.clamp(1, 240);
         self.auto_images_mb = self.auto_images_mb.clamp(1, 500);
+        self.sound_volume = self.sound_volume.min(100);
+        if !matches!(self.ringtone.as_str(), "chirp" | "classic" | "marimba" | "none") {
+            self.ringtone = "chirp".into();
+        }
         self.muted_chats = dedupe(self.muted_chats);
         if !matches!(self.theme.as_str(), "system" | "light" | "dark") {
             self.theme = "system".into();

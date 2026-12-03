@@ -305,6 +305,14 @@ fn migrate(db: &Connection) -> Result<()> {
              CREATE INDEX IF NOT EXISTS events_out_peer ON events_out(peer_id, seq);",
         )?;
     }
+    if !has_column(db, "groups", "looks_ts")? {
+        // A group's color and picture, merged like its name.
+        db.execute_batch(
+            "ALTER TABLE groups ADD COLUMN color TEXT NOT NULL DEFAULT '';
+             ALTER TABLE groups ADD COLUMN avatar TEXT NOT NULL DEFAULT '';
+             ALTER TABLE groups ADD COLUMN looks_ts INTEGER NOT NULL DEFAULT 0;",
+        )?;
+    }
     let has_group: bool = db
         .prepare("SELECT 1 FROM pragma_table_info('transfers') WHERE name = 'group_id'")?
         .exists([])?;
@@ -706,10 +714,13 @@ impl Store {
     /// The group and its local version, read together.
     pub fn group_versioned(&self, id: &str) -> Result<Option<(GroupInfo, i64)>> {
         let db = self.db.lock().unwrap();
-        let head: Option<(String, i64, i64)> = db
-            .query_row("SELECT name, name_ts, version FROM groups WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        type Head = (String, i64, i64, String, String, i64);
+        let head: Option<Head> = db
+            .query_row("SELECT name, name_ts, version, color, avatar, looks_ts FROM groups WHERE id = ?1", [id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+            })
             .optional()?;
-        let Some((name, name_ts, version)) = head else { return Ok(None) };
+        let Some((name, name_ts, version, color, avatar, looks_ts)) = head else { return Ok(None) };
         let mut st =
             db.prepare("SELECT peer_id, name, joined, ts, history_from FROM group_members WHERE group_id = ?1 ORDER BY peer_id")?;
         let members = st
@@ -717,7 +728,7 @@ impl Store {
                 Ok(Member { id: r.get(0)?, name: r.get(1)?, joined: r.get(2)?, ts: r.get(3)?, history_from: r.get(4)? })
             })?
             .collect::<rusqlite::Result<_>>()?;
-        Ok(Some((GroupInfo { id: id.to_string(), name, name_ts, members }, version)))
+        Ok(Some((GroupInfo { id: id.to_string(), name, name_ts, members, color, avatar, looks_ts }, version)))
     }
 
     pub fn group_ids(&self) -> Result<Vec<String>> {
@@ -732,9 +743,9 @@ impl Store {
         let mut db = self.db.lock().unwrap();
         let tx = db.transaction()?;
         tx.execute(
-            "INSERT INTO groups (id, name, name_ts, created_ms, version) VALUES (?1, ?2, ?3, ?4, 1)
-             ON CONFLICT(id) DO UPDATE SET name = ?2, name_ts = ?3, version = version + 1",
-            params![g.id, g.name, g.name_ts, now_ms()],
+            "INSERT INTO groups (id, name, name_ts, created_ms, version, color, avatar, looks_ts) VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, ?7)
+             ON CONFLICT(id) DO UPDATE SET name = ?2, name_ts = ?3, version = version + 1, color = ?5, avatar = ?6, looks_ts = ?7",
+            params![g.id, g.name, g.name_ts, now_ms(), g.color, g.avatar, g.looks_ts],
         )?;
         for m in &g.members {
             // Someone (re)joining starts over: they need every group copy from now on.
@@ -953,17 +964,25 @@ pub struct Member {
     pub history_from: i64,
 }
 
-fn is_zero(v: &i64) -> bool {
-    *v == 0
-}
-
 /// A group as stored and as sent between members.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct GroupInfo {
     pub id: String,
     pub name: String,
     pub name_ts: i64,
     pub members: Vec<Member>,
+    /// Its color and picture (like a person's: `""`, `b:<name>` or `c:<hash>`), and when they
+    /// last changed. Older versions drop these and pass the group on without them.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub color: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub avatar: String,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub looks_ts: i64,
+}
+
+fn is_zero(v: &i64) -> bool {
+    *v == 0
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq, Default)]

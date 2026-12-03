@@ -112,7 +112,23 @@ export interface Settings {
   auto_images_mb: number;
   inline_images: boolean;
   show_reactions: boolean;
+  sounds: boolean;
+  sound_volume: number;
+  sound_message: boolean;
+  sound_sent: boolean;
+  ringtone: "chirp" | "classic" | "marimba" | "none";
+  sound_calls: boolean;
+  sound_peep: boolean;
+  accept_peeps: boolean;
+  shake_on_peep: boolean;
+  notify_peeps: boolean;
 }
+
+/** Nudge someone: their window shakes and peeps. */
+export const peep = (peerId: string) => invoke<void>("peep", { peerId });
+export const onPeep = (cb: (peerId: string) => void) => listen<string>("peep", (e) => cb(e.payload));
+export const setGroupLooks = (groupId: string, color: string, avatar: string) =>
+  invoke<Group>("set_group_looks", { groupId, color, avatar });
 
 /** How others see me right now (the chosen presence, or away after no input). */
 export interface PresenceView {
@@ -222,7 +238,7 @@ export interface Calls {
   waiting: CallView | null;
 }
 
-export type CallOutcome = "answered" | "missed" | "declined" | "no_answer" | "busy" | "canceled" | "failed";
+export type CallOutcome = "answered" | "missed" | "declined" | "no_answer" | "busy" | "canceled" | "failed" | "peep";
 
 /** A call that ended, shown in the chat with that person or group. */
 export interface CallLogEntry {
@@ -386,7 +402,9 @@ export const onCallLog = (cb: (e: CallLogEntry) => void): Promise<UnlistenFn> =>
   listen<CallLogEntry>("call-log", (e) => cb(e.payload));
 
 /** How a call-log line reads, from your side. */
-export function callLogText(e: CallLogEntry, group: boolean): string {
+/** `name`: the other person (used for Peeps). */
+export function callLogText(e: CallLogEntry, group: boolean, name = "They"): string {
+  if (e.outcome === "peep") return e.outgoing ? `You peeped ${name === "They" ? "them" : name}` : `${name} peeped you!`;
   const kind = group ? "group call" : "call";
   const dur = e.duration_ms > 0 ? ` · ${duration(e.duration_ms)}` : "";
   switch (e.outcome) {
@@ -694,6 +712,9 @@ export interface Group {
   joined: boolean;
   unread: number;
   last_ts: number;
+  /** Its color and picture, like a person's ("" = from its id / initials). */
+  color: string;
+  avatar: string;
 }
 
 export interface GroupMessage {

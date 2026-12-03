@@ -123,6 +123,8 @@ pub struct Events {
     pub on_chat_read: Box<dyn Fn(&str, i64) + Send + Sync>,
     /// Someone is typing to me (group id when in a group).
     pub on_typing: Box<dyn Fn(&str, Option<&str>) + Send + Sync>,
+    /// Someone peeped me (a nudge).
+    pub on_peep: Box<dyn Fn(&str) + Send + Sync>,
 }
 
 pub fn peer_views(found: Vec<discovery::Peer>, store: &Store) -> Vec<PeerView> {
@@ -215,7 +217,9 @@ impl Node {
             on_group_message,
             on_chat_read,
             on_typing,
+            on_peep,
         } = events;
+        let on_call_log: crate::chat::OnCallLog = Arc::from(on_call_log);
         let Media { audio, screen: screen_source, sound, control } = media;
         let speaker = settings.output_device.clone();
         let devices = Devices {
@@ -246,6 +250,8 @@ impl Node {
                 on_group_message: on_group_message.clone(),
                 on_read: Arc::from(on_chat_read),
                 on_typing: Arc::from(on_typing),
+                on_call_log: on_call_log.clone(),
+                on_peep: Arc::from(on_peep),
             },
         );
         let files = Files::new(store.clone(), transport.clone(), disc.clone(), identity.id.clone(), download_dir, Arc::from(on_transfer));
@@ -260,7 +266,7 @@ impl Node {
                 on_call: Arc::from(on_call),
                 on_calls: Arc::from(on_calls),
                 on_group_calls: Arc::from(on_group_calls),
-                on_call_log: Arc::from(on_call_log),
+                on_call_log,
             },
         );
         let screen = Screen::new(
@@ -307,6 +313,7 @@ impl Node {
                 Request::Chat { id, ts, text, reply_to } => c.receive(&from, id, ts, text, reply_to),
                 Request::ChatEvent { group_id, ev } => c.on_event(&from, group_id, ev),
                 Request::Typing { group_id } => c.on_typing(&from, group_id),
+                Request::Peep => c.on_peep(&from),
                 Request::FileOffer { id, name, size, group_id } => f.receive_offer(&from, id, name, size, group_id),
                 Request::FileCancel { id, declined } => f.receive_cancel(&from, &id, declined),
                 Request::CallInvite { id } => v.on_invite(&from, id),
@@ -510,6 +517,7 @@ mod tests {
             on_group_message: Box::new(move |x| gm.lock().unwrap().push(x.clone())),
             on_chat_read: Box::new(|_, _| {}),
             on_typing: Box::new(|_, _| {}),
+            on_peep: Box::new(|_| {}),
         };
         let sound_played = Arc::new(Mutex::new(Vec::new()));
         let input = crate::control::FakeInput::default();
@@ -602,6 +610,27 @@ mod tests {
         a.node.chat.delete(None, Some(&g.id), &gm.id).unwrap();
         until("group delete", || gmsg(&b).is_some_and(|m| m.deleted)).await;
         assert!(b.node.store.events_for(&ia.id).unwrap().is_empty() && a.node.store.events_for(&ib.id).unwrap().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn peep_limits_and_switch() {
+        let (ia, ib) = (ident(78), ident(79));
+        let a = start(cfg(16454, 16460), &ia, "A").await;
+        let b = start(cfg(16454, 16460), &ib, "B").await;
+        until("discovery", || a.node.disc.is_online(&ib.id) && b.node.disc.is_online(&ia.id)).await;
+        let peeps = |n: &TestNode, peer: &str| {
+            n.node.store.call_log(Some(peer), None).unwrap().into_iter().filter(|e| e.outcome == "peep").count()
+        };
+        a.node.chat.peep(&ib.id).await.unwrap();
+        assert_eq!((peeps(&a, &ib.id), peeps(&b, &ia.id)), (1, 1));
+        assert!(a.node.chat.peep(&ib.id).await.is_err(), "one Peep per 10 s");
+        a.node.chat.set_accept_peeps(false);
+        let e = b.node.chat.peep(&ia.id).await.unwrap_err().to_string();
+        assert!(e.contains("switched Peeps off"), "{e}");
+        assert_eq!(peeps(&a, &ib.id), 1, "a refused Peep isn't logged");
+        a.node.chat.set_accept_peeps(true);
+        b.node.chat.peep(&ia.id).await.unwrap();
+        assert_eq!(peeps(&a, &ib.id), 2, "a refused Peep doesn't use up the sender's turn");
     }
 
     #[tokio::test(flavor = "multi_thread")]

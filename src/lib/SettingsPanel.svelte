@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { RINGTONES, playSound, previewRingtone, soundPrefs, type SoundKind } from "$lib/sounds";
   import { onMount } from "svelte";
   import { ask, open, save as saveDialog } from "@tauri-apps/plugin-dialog";
   import {
@@ -13,7 +14,9 @@
   let form = $state({ theme: "system" as Settings["theme"], accent: true, pictures: true, ranges: "", manual: "", ttl: 1, downloads: "", recordings: "", input: "", output: "", processing: true, bitrate: 0, relay: false,
     autoAway: true, awayMinutes: 10, autoActivity: true,
     notifications: true, nMessages: true, nGroups: true, nFiles: true, nCalls: true, nPreview: true, flash: true, tray: true, closeToTray: false,
-    receipts: true, typing: true, autoImages: true, imagesMb: 10, inlineImages: true, reactions: true });
+    receipts: true, typing: true, autoImages: true, imagesMb: 10, inlineImages: true, reactions: true,
+    sounds: true, volume: 70, sMessage: true, sSent: false, ringtone: "chirp" as Settings["ringtone"], sCalls: true, sPeep: true,
+    acceptPeeps: true, shake: true, nPeeps: true });
   let relay = $state<RelayStats | null>(null);
   let inputs = $state<AudioDevice[]>([]);
   let outputs = $state<AudioDevice[]>([]);
@@ -52,9 +55,31 @@
       imagesMb: s.auto_images_mb,
       inlineImages: s.inline_images,
       reactions: s.show_reactions,
+      sounds: s.sounds,
+      volume: s.sound_volume,
+      sMessage: s.sound_message,
+      sSent: s.sound_sent,
+      ringtone: s.ringtone,
+      sCalls: s.sound_calls,
+      sPeep: s.sound_peep,
+      acceptPeeps: s.accept_peeps,
+      shake: s.shake_on_peep,
+      nPeeps: s.notify_peeps,
       bitrate: s.screen_bitrate_kbps,
       relay: s.relay,
     };
+  }
+
+  const soundRows: { key: "sMessage" | "sSent" | "sCalls" | "sPeep"; label: string; sound: SoundKind }[] = [
+    { key: "sMessage", label: "New message", sound: "message" },
+    { key: "sSent", label: "Message sent", sound: "sent" },
+    { key: "sCalls", label: "Someone joins or leaves my call", sound: "join" },
+    { key: "sPeep", label: "Peep!", sound: "peep" },
+  ];
+  function preview(k: SoundKind) {
+    soundPrefs.volume = form.volume / 100;
+    playSound(k, true);
+    if (k === "join") setTimeout(() => playSound("leave", true), 500);
   }
 
   const lines = (t: string) => t.split("\n").map((l) => l.trim()).filter(Boolean);
@@ -98,6 +123,16 @@
         auto_images_mb: Number(form.imagesMb) || 10,
         inline_images: form.inlineImages,
         show_reactions: form.reactions,
+        sounds: form.sounds,
+        sound_volume: Number(form.volume),
+        sound_message: form.sMessage,
+        sound_sent: form.sSent,
+        ringtone: form.ringtone,
+        sound_calls: form.sCalls,
+        sound_peep: form.sPeep,
+        accept_peeps: form.acceptPeeps,
+        shake_on_peep: form.shake,
+        notify_peeps: form.nPeeps,
         screen_bitrate_kbps: Number(form.bitrate),
         relay: form.relay,
       }));
@@ -272,6 +307,7 @@
       <label class="check"><input type="checkbox" bind:checked={form.nGroups} disabled={!form.notifications} /><span>Group messages</span></label>
       <label class="check"><input type="checkbox" bind:checked={form.nFiles} disabled={!form.notifications} /><span>Files sent to you</span></label>
       <label class="check"><input type="checkbox" bind:checked={form.nCalls} disabled={!form.notifications} /><span>Incoming and missed calls</span></label>
+      <label class="check"><input type="checkbox" bind:checked={form.nPeeps} disabled={!form.notifications} /><span>Peeps</span></label>
       <label class="check"><input type="checkbox" bind:checked={form.nPreview} disabled={!form.notifications} /><span>Show the message text (off: only who wrote)</span></label>
     </div>
     <label class="check">
@@ -316,6 +352,48 @@
       <input type="checkbox" bind:checked={form.reactions} />
       <span>Show emoji reactions under messages</span>
     </label>
+    <label class="check">
+      <input type="checkbox" bind:checked={form.acceptPeeps} />
+      <span>Let people Peep! me (a nudge with the 🐥 button in a chat)</span>
+    </label>
+    <label class="check">
+      <input type="checkbox" bind:checked={form.shake} disabled={!form.acceptPeeps} />
+      <span>Shake the window when someone peeps me</span>
+    </label>
+    <small class="muted">Off: their Peep is refused and they're told you switched Peeps off. Nobody can peep you more than once every 10 seconds.</small>
+  </fieldset>
+
+  <fieldset>
+    <legend>Sounds</legend>
+    <label class="check">
+      <input type="checkbox" bind:checked={form.sounds} />
+      <span>Play sounds</span>
+    </label>
+    <div class="sub" class:off={!form.sounds}>
+      <label class="vol">
+        <span>Volume</span>
+        <input type="range" min="0" max="100" step="5" bind:value={form.volume} disabled={!form.sounds} aria-label="Volume"
+          onchange={() => { soundPrefs.volume = form.volume / 100; playSound("message", true); }} />
+        <span class="muted small">{form.volume}%</span>
+      </label>
+      {#each soundRows as r (r.key)}
+        <div class="srow">
+          <label class="check"><input type="checkbox" bind:checked={form[r.key]} disabled={!form.sounds} /><span>{r.label}</span></label>
+          <button type="button" class="ghost play" title="Listen" aria-label={`Listen: ${r.label}`} onclick={() => preview(r.sound)}>▶</button>
+        </div>
+      {/each}
+      <div class="srow">
+        <label class="ring">
+          <span>Ringtone</span>
+          <select bind:value={form.ringtone} disabled={!form.sounds}>
+            {#each RINGTONES as t (t.id)}<option value={t.id}>{t.label}</option>{/each}
+          </select>
+        </label>
+        <button type="button" class="ghost play" title="Listen" aria-label="Listen to the ringtone" disabled={form.ringtone === "none"}
+          onclick={() => { soundPrefs.volume = form.volume / 100; previewRingtone(form.ringtone); }}>▶</button>
+      </div>
+    </div>
+    <small class="muted">Nothing plays while you're Busy. New-message sounds skip the chat you're looking at and muted chats.</small>
   </fieldset>
 
   <fieldset>
@@ -456,6 +534,11 @@
   .idbuttons { display: flex; gap: 8px; margin-bottom: 10px; }
   fieldset { border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px 14px; margin: 0; display: flex; flex-direction: column; gap: 12px; }
   legend { font-weight: 600; padding: 0 6px; }
+  .srow { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+  .play { padding: 2px 9px; font-size: 11px; }
+  .vol, .ring { display: flex; flex-direction: row; align-items: center; gap: 10px; }
+  .vol > span, .ring > span { font-weight: 500; }
+  .vol input { flex: 1; max-width: 220px; }
   select { font: inherit; color: var(--text); background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; }
   label.check { flex-direction: row; align-items: center; gap: 8px; }
   label.check span { font-weight: 500; }

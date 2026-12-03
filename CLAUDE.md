@@ -257,6 +257,17 @@ not `tauri.conf.json`, and only after `AppState` is managed, because the page ca
   (`emoji.ts`, recent in localStorage), `ChatSearch` (Ctrl+F, SQL LIKE), `QuickSwitcher` (Ctrl+K).
   A mention notifies even in a muted group; the page dedupes notifications per message, because
   edits and reactions re-send the message event.
+- Sounds, Peep!, group pictures (phase 4, 2026-12-03). `src/lib/sounds.ts` synthesizes every sound
+  with Web Audio (no files): message, sent, call join/leave, Peep, ringtones `chirp`/`classic`/
+  `marimba`/`none`; `soundPrefs` mirrors the settings (`sounds`, `sound_volume`, `sound_*`,
+  `ringtone`), silent while Busy. Peep = `Request::Peep` (`chat.rs`): one per 10 s per person each
+  way, refused with "peeps off" when `accept_peeps` is off (a refusal frees the sender's turn),
+  logged in `call_log` with outcome `peep` (a line in the chat); `on_peep` → `peep` event, page
+  plays the sound + CSS shake, Rust shakes the window (`shake`, skipped when maximized; GNOME
+  Wayland ignores window moves). Group looks: `GroupInfo.color/avatar/looks_ts` (serde-default,
+  newest `looks_ts` wins, included in `rev`; old versions drop them, which can't erase them);
+  `set_group_looks`; a group photo is fetched from any online member (`avatar_image` with a
+  group id), since `Profiles::serve` answers for every cached picture.
 
 **UI** (`src/`): one SvelteKit SPA (adapter-static, `ssr = false`). `src/routes/+page.svelte` is the
 main window; `src/lib/api.ts` wraps every command/event and holds shared types and helpers.

@@ -11,6 +11,7 @@
     avatar = $bindable(),
     part = "both",
     subtitle = "",
+    group = false,
   }: {
     meId: string;
     name: string;
@@ -20,6 +21,8 @@
     part?: "name" | "picture" | "both";
     /** Second line of the preview card. */
     subtitle?: string;
+    /** Editing a group's look (group-shaped pictures, other wording). */
+    group?: boolean;
   } = $props();
 
   let cropping = $state<File | null>(null);
@@ -52,17 +55,17 @@
 
 <div class="editor">
   <div class="card" style:--c={shownColor}>
-    <Avatar id={meId} name={name || "?"} {color} {avatar} size={64} online={true} />
+    <Avatar {group} id={meId} name={name || "?"} {color} {avatar} size={64} online={group ? undefined : true} />
     <div class="card-text">
-      <div class="card-name">{name.trim() || "Your name"}</div>
-      <div class="muted small">{subtitle || "This is how others see you"}</div>
+      <div class="card-name">{name.trim() || (group ? "Group name" : "Your name")}</div>
+      <div class="muted small">{subtitle || (group ? "Everyone in the group sees this" : "This is how others see you")}</div>
     </div>
   </div>
 
   {#if part !== "picture"}
     <label class="field">
       <span>Name</span>
-      <input bind:value={name} maxlength="64" placeholder="e.g. Dana from Accounts" />
+      <input bind:value={name} maxlength="64" placeholder={group ? "e.g. Accounts team" : "e.g. Dana from Accounts"} />
     </label>
     <div class="field">
       <span>Color</span>
@@ -88,7 +91,7 @@
         <div class="pictures" role="radiogroup" aria-label="Picture">
           <button type="button" class="pic" role="radio" aria-checked={avatar === ""} class:sel={avatar === ""}
             title="Initials" onclick={() => (avatar = "")}>
-            <Avatar id={meId} name={name || "?"} {color} avatar="" size={48} />
+            <Avatar {group} id={meId} name={name || "?"} {color} avatar="" size={48} />
           </button>
           <button type="button" class="pic upload" title="Upload a photo…" onclick={() => fileInput?.click()}>
             <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3M12 4v12M7 9l5-5 5 5" /></svg>
@@ -97,13 +100,13 @@
           {#if ownPhoto}
             <button type="button" class="pic" role="radio" aria-checked={avatar === ownPhoto} class:sel={avatar === ownPhoto}
               title="Your photo" onclick={() => (avatar = ownPhoto)}>
-              <Avatar id={meId} name={name || "?"} {color} avatar={ownPhoto} size={48} />
+              <Avatar {group} id={meId} name={name || "?"} {color} avatar={ownPhoto} size={48} />
             </button>
           {/if}
           {#each BUILTIN as b (b.id)}
             <button type="button" class="pic" role="radio" aria-checked={avatar === `b:${b.id}`} class:sel={avatar === `b:${b.id}`}
               title={b.label} onclick={() => (avatar = `b:${b.id}`)}>
-              <Avatar id={meId} name={name || "?"} {color} avatar={`b:${b.id}`} size={48} />
+              <Avatar {group} id={meId} name={name || "?"} {color} avatar={`b:${b.id}`} size={48} />
             </button>
           {/each}
         </div>

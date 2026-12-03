@@ -112,6 +112,8 @@ pub enum Request {
     },
     /// A profile picture by key (`profile.rs`); answer `Avatar`.
     GetAvatar { key: String },
+    /// A nudge: "Peep!" (`chat.rs`). Old versions answer "unknown request".
+    Peep,
 }
 
 /// What changed about an earlier message.

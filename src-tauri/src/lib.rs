@@ -146,6 +146,7 @@ fn apply_settings(app: &AppHandle, settings: Settings) -> CmdResult<Settings> {
     state.node.files.set_download_dir(download_dir(&s, &state.default_downloads));
     state.node.files.set_auto_accept_images(s.auto_image_bytes());
     state.node.chat.set_receipts(s.send_receipts);
+    state.node.chat.set_accept_peeps(s.accept_peeps);
     state.node.screen.set_speaker(&s.output_device);
     state.node.voice.set_devices(voice::Devices {
         input: s.input_device.clone(),
@@ -254,8 +255,52 @@ async fn set_custom_avatar(state: State<'_, AppState>, data: Vec<u8>) -> CmdResu
 /// A custom profile picture, fetched from `peer_id` the first time.
 #[tauri::command]
 async fn avatar_image(state: State<'_, AppState>, key: String, peer_id: Option<String>) -> Result<tauri::ipc::Response, String> {
-    let b = state.node.profiles.image(&key, peer_id.as_deref()).await.map_err(err)?;
-    Ok(tauri::ipc::Response::new(b))
+    // A group's picture can come from any member who is online.
+    let sources: Vec<String> = match peer_id {
+        Some(id) => match state.node.store.group(&id) {
+            Ok(Some(g)) => g
+                .members
+                .iter()
+                .filter(|m| m.joined && m.id != state.identity.id && state.node.disc.is_online(&m.id))
+                .map(|m| m.id.clone())
+                .collect(),
+            _ => vec![id],
+        },
+        None => vec![],
+    };
+    let mut last = state.node.profiles.image(&key, None).await;
+    for p in &sources {
+        if last.is_ok() {
+            break;
+        }
+        last = state.node.profiles.image(&key, Some(p)).await;
+    }
+    Ok(tauri::ipc::Response::new(last.map_err(err)?))
+}
+
+/// Nudge someone.
+#[tauri::command]
+async fn peep(state: State<'_, AppState>, peer_id: String) -> CmdResult<()> {
+    state.node.chat.peep(&peer_id).await.map_err(err)
+}
+
+/// Shake the main window briefly (a Peep!). Not when maximized or full screen.
+async fn shake(app: AppHandle) {
+    let Some(w) = app.get_webview_window("main") else { return };
+    if !w.is_visible().unwrap_or(false) || w.is_maximized().unwrap_or(true) || w.is_fullscreen().unwrap_or(true) {
+        return;
+    }
+    let Ok(start) = w.outer_position() else { return };
+    for dx in [10, -10, 8, -8, 6, -6, 3, -3, 0] {
+        let _ = w.set_position(tauri::PhysicalPosition::new(start.x + dx, start.y));
+        tokio::time::sleep(std::time::Duration::from_millis(35)).await;
+    }
+    let _ = w.set_position(start);
+}
+
+#[tauri::command]
+async fn set_group_looks(state: State<'_, AppState>, group_id: String, color: String, avatar: String) -> CmdResult<group::GroupView> {
+    state.node.groups.set_looks(&group_id, &color, &avatar).map_err(err)
 }
 
 /// The relay's numbers while "Relay between networks" is on.
@@ -845,6 +890,8 @@ pub fn run() {
             search_group_messages,
             save_pasted,
             picture,
+            peep,
+            set_group_looks,
             get_presence,
             notify,
             set_unread,
@@ -952,7 +999,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             None => "HeziPeep".into(),
         });
     let (h6, h7, h8) = (app.handle().clone(), app.handle().clone(), app.handle().clone());
-    let (h12, h13, h14) = (app.handle().clone(), app.handle().clone(), app.handle().clone());
+    let (h12, h13, h14, h15) = (app.handle().clone(), app.handle().clone(), app.handle().clone(), app.handle().clone());
     let (h9, h10, h11) = (app.handle().clone(), app.handle().clone(), app.handle().clone());
     let (h1, h2, h3, h4, h5) = (
         app.handle().clone(),
@@ -1012,6 +1059,13 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         on_typing: Box::new(move |peer_id, group_id| {
             let _ = h14.emit("typing", serde_json::json!({ "peer_id": peer_id, "group_id": group_id }));
         }),
+        on_peep: Box::new(move |peer_id| {
+            let _ = h15.emit("peep", peer_id);
+            let s = h15.state::<AppState>().settings.lock().unwrap().clone();
+            if s.shake_on_peep && s.presence != "busy" {
+                tauri::async_runtime::spawn(shake(h15.clone()));
+            }
+        }),
     };
     let node = tauri::async_runtime::block_on(Node::start(
         node::Config { update_dir: dir.join("updates"), avatar_dir: dir.join("avatars"), ..node::Config::default() },
@@ -1041,6 +1095,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         let state = app.state::<AppState>();
         state.node.files.set_auto_accept_images(settings.auto_image_bytes());
         state.node.chat.set_receipts(settings.send_receipts);
+        state.node.chat.set_accept_peeps(settings.accept_peeps);
     }
     tauri::async_runtime::spawn(presence_loop(app.handle().clone()));
     // Create the window last: its page calls commands that need the state above.
