@@ -94,13 +94,14 @@
 
   // Everyone's name, color and picture, for every Avatar.
   $effect(() => {
-    setLooks(groups.flatMap((g) => g.members.map((m) => ({ id: m.id, name: m.name }))));
-    setLooks(groups.map((g) => ({ id: g.id, name: g.name, color: g.color ?? "", avatar: g.avatar ?? "" })));
-    setLooks(peers);
-    if (me) {
-      looks.me = me.id;
-      setLooks([me]);
-    }
+    // One call, most current last: a member's stored name loses to the person's live one.
+    setLooks([
+      ...groups.flatMap((g) => g.members.map((m) => ({ id: m.id, name: m.name }))),
+      ...groups.map((g) => ({ id: g.id, name: g.name, color: g.color ?? "", avatar: g.avatar ?? "" })),
+      ...peers,
+      ...(me ? [me] : []),
+    ]);
+    if (me) looks.me = me.id;
   });
 
   // Theme and accent color.
