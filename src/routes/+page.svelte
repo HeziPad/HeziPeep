@@ -11,6 +11,7 @@
   import { getCurrentWindow, UserAttentionType } from "@tauri-apps/api/window";
   import UpdateBar from "$lib/UpdateBar.svelte";
   import Avatar from "$lib/Avatar.svelte";
+  import Chick from "$lib/Chick.svelte";
   import Welcome from "$lib/Welcome.svelte";
   import QuickSwitcher from "$lib/QuickSwitcher.svelte";
   import { playSound, soundPrefs } from "$lib/sounds";
@@ -18,7 +19,7 @@
   import StatusMenu from "$lib/StatusMenu.svelte";
   import { looks, setLooks } from "$lib/looks.svelte";
   import {
-    colorOf, onPeep, getPresence, notify, onOpenChat, onPresence, onSettingsChanged, presenceLabel, setUnread, size, type PresenceView, elapsed, getCalls, getGroupCalls, getGroups, onGroupCalls, type GroupCall, getPeers, getSelf, getShares, onCalls, onCallEnded, onCallLog,
+    accentFrom, colorOf, onPeep, getPresence, notify, onOpenChat, onPresence, onSettingsChanged, presenceLabel, setUnread, size, type PresenceView, elapsed, getCalls, getGroupCalls, getGroups, onGroupCalls, type GroupCall, getPeers, getSelf, getShares, onCalls, onCallEnded, onCallLog,
     onGroup, onGroupMessage, onMessage, onPeers, onRecording, onShare, getSettings, saveSettings, type RecordingView,
     onTransfer, osLabel, rescan, watchShare, type Calls, type CallView, type Group, type Peer, type SelfInfo, type Settings, type ShareView,
   } from "$lib/api";
@@ -105,9 +106,18 @@
   });
 
   // Theme and accent color.
+  const darkQuery = window.matchMedia("(prefers-color-scheme: dark)");
+  let systemDark = $state(darkQuery.matches);
+  darkQuery.addEventListener("change", (e) => (systemDark = e.matches));
+  // Set before the first paint so a dark system doesn't flash light while settings load.
+  document.documentElement.dataset.scheme = darkQuery.matches ? "dark" : "light";
   $effect(() => {
     const root = document.documentElement;
-    root.dataset.theme = settings?.theme ?? "system";
+    const theme = settings?.theme ?? "system";
+    const dark = theme === "dark" || (theme === "system" && systemDark);
+    root.dataset.theme = theme;
+    root.dataset.scheme = dark ? "dark" : "light";
+    root.dataset.pattern = (settings?.chat_pattern ?? true) ? "on" : "off";
     looks.showPictures = settings?.show_pictures ?? true;
     looks.inlineImages = settings?.inline_images ?? true;
     looks.showReactions = settings?.show_reactions ?? true;
@@ -117,11 +127,14 @@
         ringtone: settings.ringtone, calls: settings.sound_calls, peep: settings.sound_peep, busy: settings.presence === "busy",
       });
     }
-    if (me && (settings?.accent_from_color ?? true)) {
-      root.style.setProperty("--user-color", colorOf(me.id, me.color));
+    const mine = me && (settings?.accent_from_color ?? true) ? accentFrom(colorOf(me.id, me.color), dark) : null;
+    if (mine) {
+      root.style.setProperty("--accent", mine.accent);
+      root.style.setProperty("--accent-strong", mine.strong);
+      root.style.setProperty("--on-accent", mine.on);
       root.dataset.accent = "user";
     } else {
-      root.style.removeProperty("--user-color");
+      for (const v of ["--accent", "--accent-strong", "--on-accent"]) root.style.removeProperty(v);
       delete root.dataset.accent;
     }
   });
@@ -419,7 +432,7 @@
 
     {#if peers.length === 0}
       <div class="empty">
-        <div class="pulse"></div>
+        <div class="sonar"><Chick size={44} /></div>
         <p><strong>Looking for other computers…</strong></p>
         <p class="muted small">
           Start HeziPeep on another computer. Computers on this network show up by themselves.
@@ -452,6 +465,7 @@
         <Chat peer={selected} {me} muted={settings?.muted_chats.includes(selected.id) ?? false} onToggleMute={() => toggleMute(selected.id)} canCall={!(calls.active && calls.held)} sharing={shares.some((s) => s.outgoing)} onChange={refreshPeers} />
       {:else}
         <div class="placeholder muted">
+          <Chick size={72} />
           {peers.length ? "Pick a computer on the left to start chatting, or press Ctrl+K to jump to anyone." : "Other computers running HeziPeep will appear on the left."}
         </div>
       {/if}
@@ -489,62 +503,55 @@
 </div>
 
 <style>
+  /* Light: three warm surfaces, so the sidebar, the chat and its header/composer read as separate areas. */
   :global(:root) {
-    --bg: #f6f7f9;
-    --panel: #ffffff;
-    --line: #e3e6ea;
-    --text: #1c2026;
-    --muted: #69717d;
-    --accent: #2f6fde;
-    --accent-soft: #e6eefc;
+    --bg: #f3ebdd;       /* chat area */
+    --side: #fbf7f0;     /* sidebar */
+    --panel: #ffffff;    /* header, composer, dialogs, incoming bubbles */
+    --raised: #f1e8d8;   /* hover */
+    --line: #e7dcc8;
+    --text: #2a2118;
+    --muted: #7d705f;
+    --accent: #f2a900;
+    --accent-strong: #966000;  /* accent as text on light surfaces */
+    --accent-soft: #fdeec4;
+    --on-accent: #2a2118;      /* text on an accent fill */
     --ok: #1f9d55;
     --err: #c62f2f;
-    font-family: system-ui, -apple-system, "Segoe UI", Ubuntu, sans-serif;
+    --shadow-1: 0 1px 2px rgba(90, 60, 10, 0.08), 0 1px 6px rgba(90, 60, 10, 0.06);
+    --shadow-2: 0 6px 24px rgba(90, 60, 10, 0.14);
+    --pattern: url("data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 width=%22160%22 height=%22160%22 viewBox=%220 0 160 160%22 fill=%22none%22 stroke=%22%23e9dcc4%22 stroke-width=%222%22 stroke-linecap=%22round%22%3E %3Cg fill=%22%23e9dcc4%22 stroke=%22none%22%3E%3Ccircle cx=%2212%22 cy=%2214%22 r=%222%22/%3E%3Ccircle cx=%2292%22 cy=%2230%22 r=%221.6%22/%3E%3Ccircle cx=%22140%22 cy=%2288%22 r=%222%22/%3E%3Ccircle cx=%2256%22 cy=%22104%22 r=%221.6%22/%3E%3Ccircle cx=%22110%22 cy=%22146%22 r=%222%22/%3E%3Ccircle cx=%2220%22 cy=%22140%22 r=%221.4%22/%3E%3C/g%3E %3Cpath d=%22M36 44a8 8 0 0 1 0 12M42 40a14 14 0 0 1 0 20M48 36a20 20 0 0 1 0 28%22/%3E %3Cpath d=%22M118 60v8M118 68l-5 6M118 68l5 6M118 68v8%22/%3E %3Cpath d=%22M76 128a8 8 0 0 0 0-12M70 132a14 14 0 0 0 0-20%22/%3E %3Cpath d=%22M136 18l3 3m0-3l-3 3%22/%3E%3Cpath d=%22M14 88l3 3m0-3l-3 3%22/%3E %3C/svg%3E");
+    font-family: "Nunito Variable", "Varela Round", system-ui, -apple-system, "Segoe UI", Ubuntu, sans-serif;
     font-size: 14px;
     color: var(--text);
     background: var(--bg);
   }
-  /* Dark: chosen, or following the system. */
-  :global(:root[data-theme="dark"]) {
-    --bg: #15181c;
-    --panel: #1d2126;
-    --line: #2c3238;
-    --text: #e7e9ec;
-    --muted: #949ca7;
-    --accent: #5b92f0;
-    --accent-soft: #23324a;
+  /* Dark ("system" is resolved to light/dark in the script). */
+  :global(:root[data-scheme="dark"]) {
+    --bg: #15120e;
+    --side: #1e1a15;
+    --panel: #29241d;
+    --raised: #332d25;
+    --line: #3b342a;
+    --text: #f1ebe1;
+    --muted: #a5998a;
+    --accent: #ffc23d;
+    --accent-strong: #ffc23d;
+    --accent-soft: #3d3015;
+    --on-accent: #2a2118;
     --ok: #3cc47c;
     --err: #f07070;
+    --shadow-1: 0 1px 2px rgba(0, 0, 0, 0.3), 0 1px 6px rgba(0, 0, 0, 0.2);
+    --shadow-2: 0 6px 24px rgba(0, 0, 0, 0.45);
+    --pattern: url("data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 width=%22160%22 height=%22160%22 viewBox=%220 0 160 160%22 fill=%22none%22 stroke=%22%23221d17%22 stroke-width=%222%22 stroke-linecap=%22round%22%3E %3Cg fill=%22%23221d17%22 stroke=%22none%22%3E%3Ccircle cx=%2212%22 cy=%2214%22 r=%222%22/%3E%3Ccircle cx=%2292%22 cy=%2230%22 r=%221.6%22/%3E%3Ccircle cx=%22140%22 cy=%2288%22 r=%222%22/%3E%3Ccircle cx=%2256%22 cy=%22104%22 r=%221.6%22/%3E%3Ccircle cx=%22110%22 cy=%22146%22 r=%222%22/%3E%3Ccircle cx=%2220%22 cy=%22140%22 r=%221.4%22/%3E%3C/g%3E %3Cpath d=%22M36 44a8 8 0 0 1 0 12M42 40a14 14 0 0 1 0 20M48 36a20 20 0 0 1 0 28%22/%3E %3Cpath d=%22M118 60v8M118 68l-5 6M118 68l5 6M118 68v8%22/%3E %3Cpath d=%22M76 128a8 8 0 0 0 0-12M70 132a14 14 0 0 0 0-20%22/%3E %3Cpath d=%22M136 18l3 3m0-3l-3 3%22/%3E%3Cpath d=%22M14 88l3 3m0-3l-3 3%22/%3E %3C/svg%3E");
     color-scheme: dark;
   }
-  @media (prefers-color-scheme: dark) {
-    :global(:root[data-theme="system"]) {
-      --bg: #15181c;
-      --panel: #1d2126;
-      --line: #2c3238;
-      --text: #e7e9ec;
-      --muted: #949ca7;
-      --accent: #5b92f0;
-      --accent-soft: #23324a;
-      --ok: #3cc47c;
-      --err: #f07070;
-      color-scheme: dark;
-    }
-  }
-  /* My color as the accent (a bit lighter on dark backgrounds). */
+  /* My color as the accent: --accent, --accent-strong and --on-accent are set by the script. */
   :global(:root[data-accent="user"]) {
-    --accent: var(--user-color);
-    --accent-soft: color-mix(in srgb, var(--user-color) 13%, var(--panel));
+    --accent-soft: color-mix(in srgb, var(--accent) 16%, var(--panel));
   }
-  :global(:root[data-accent="user"][data-theme="dark"]) {
-    --accent: color-mix(in srgb, var(--user-color) 80%, white);
-    --accent-soft: color-mix(in srgb, var(--user-color) 24%, var(--panel));
-  }
-  @media (prefers-color-scheme: dark) {
-    :global(:root[data-accent="user"][data-theme="system"]) {
-      --accent: color-mix(in srgb, var(--user-color) 80%, white);
-      --accent-soft: color-mix(in srgb, var(--user-color) 24%, var(--panel));
-    }
+  :global(:root[data-accent="user"][data-scheme="dark"]) {
+    --accent-soft: color-mix(in srgb, var(--accent) 22%, var(--panel));
   }
   :global(body) { margin: 0; }
   :global(*) { box-sizing: border-box; }
@@ -555,19 +562,21 @@
   :global(button:disabled) { cursor: default; }
   :global(input), :global(textarea) {
     font: inherit; color: var(--text); background: var(--panel); border: 1px solid var(--line);
-    border-radius: 8px; padding: 8px 10px;
+    border-radius: 10px; padding: 8px 10px;
   }
   :global(input:focus), :global(textarea:focus), :global(button:focus-visible) { outline: 2px solid var(--accent); outline-offset: 1px; }
   :global(.primary) {
-    padding: 8px 14px; border-radius: 8px; border: 1px solid var(--accent);
-    background: var(--accent); color: #fff; font-weight: 600;
+    padding: 8px 16px; border-radius: 999px; border: 1px solid var(--accent);
+    background: var(--accent); color: var(--on-accent); font-weight: 700;
+    box-shadow: 0 2px 0 color-mix(in srgb, var(--accent) 60%, black); transition: transform 0.08s;
   }
+  :global(.primary:active:not(:disabled)) { transform: translateY(1px); box-shadow: none; }
   :global(.primary:disabled) { opacity: 0.7; }
-  :global(.ghost) { padding: 6px 12px; border-radius: 8px; border: 1px solid var(--line); background: var(--panel); }
-  :global(.ghost.active) { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
-  :global(.link) { border: 0; background: none; color: var(--accent); padding: 0; font-size: 12.5px; }
+  :global(.ghost) { padding: 6px 14px; border-radius: 999px; border: 1px solid var(--line); background: var(--panel); }
+  :global(.ghost.active) { background: var(--accent-soft); border-color: var(--accent); color: var(--accent-strong); }
+  :global(.link) { border: 0; background: none; color: var(--accent-strong); padding: 0; font-size: 12.5px; }
   :global(.link:disabled) { color: var(--muted); }
-  :global(h2) { margin: 0 0 4px; font-size: 20px; }
+  :global(h2) { margin: 0 0 4px; font-size: 21px; font-weight: 800; }
   :global(h3) { margin: 0 0 10px; font-size: 14px; }
   :global(dl) { display: grid; grid-template-columns: 140px 1fr; gap: 8px 16px; margin: 20px 0; }
   :global(dt) { color: var(--muted); }
@@ -585,8 +594,14 @@
     45% { transform: translateX(-6px); } 60% { transform: translateX(5px); } 75% { transform: translateX(-2px); }
   }
   @media (prefers-reduced-motion: reduce) { .app.shaking { animation: none; } }
-  aside { background: var(--panel); border-right: 1px solid var(--line); display: flex; flex-direction: column; min-height: 0; }
-  main { display: flex; flex-direction: column; min-height: 0; min-width: 0; }
+  .app { background: var(--side); }
+  aside { background: var(--side); display: flex; flex-direction: column; min-height: 0; }
+  /* The chat side is a card set into the sidebar's color: the two areas read apart in both themes. */
+  main {
+    display: flex; flex-direction: column; min-height: 0; min-width: 0; background: var(--bg);
+    margin-top: 8px; border-top-left-radius: 18px; overflow: hidden;
+    box-shadow: inset 0 0 0 1px var(--line), var(--shadow-1);
+  }
   .content { flex: 1; min-height: 0; overflow: auto; }
   .toast {
     position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%); z-index: 60;
@@ -594,9 +609,9 @@
     box-shadow: 0 8px 30px rgba(0, 0, 0, 0.25); max-width: 80vw;
   }
 
-  .me { display: flex; align-items: center; gap: 10px; padding: 14px; border-bottom: 1px solid var(--line); }
+  .me { display: flex; align-items: center; gap: 10px; padding: 14px; margin: 8px 8px 0; border-radius: 14px; background: var(--panel); box-shadow: var(--shadow-1); }
   .me-text { flex: 1; min-width: 0; border: 0; background: none; padding: 4px 6px; margin: -4px -6px; border-radius: 8px; text-align: left; }
-  .me-text:hover { background: var(--bg); }
+  .me-text:hover { background: var(--raised); }
   .me-status { display: flex; align-items: center; gap: 5px; white-space: nowrap; overflow: hidden; }
   .me-status em { overflow: hidden; text-overflow: ellipsis; }
   .sdot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); flex: none; }
@@ -610,9 +625,13 @@
   .me-av { border: 0; padding: 0; background: none; border-radius: 50%; display: grid; transition: transform 0.15s; }
   .me-av:hover { transform: scale(1.06); }
   .icon { border: 0; background: none; padding: 6px; border-radius: 6px; color: var(--muted); display: grid; }
-  .icon:hover, .icon.active { background: var(--accent-soft); color: var(--accent); }
+  .icon:hover, .icon.active { background: var(--accent-soft); color: var(--accent-strong); }
 
-  .list-head { display: flex; justify-content: space-between; align-items: center; padding: 14px 14px 6px; font-weight: 600; font-size: 13px; }
+  .list-head {
+    display: flex; justify-content: space-between; align-items: center; padding: 16px 14px 6px;
+    font-weight: 800; font-size: 11.5px; letter-spacing: 0.07em; text-transform: uppercase; color: var(--muted);
+  }
+  .list-head .link { text-transform: none; letter-spacing: 0; font-weight: 600; }
   .link.inline { font-size: inherit; }
   .filter { margin: 4px 14px 8px; }
 
@@ -622,30 +641,34 @@
   .hint { margin: 0; padding: 0 14px 6px; }
   .peer {
     width: 100%; display: flex; align-items: center; gap: 10px; padding: 8px; border: 0;
-    border-radius: 8px; background: none; text-align: left;
+    border-radius: 12px; background: none; text-align: left;
   }
-  .peer:hover { background: var(--bg); }
-  .peer.sel { background: var(--accent-soft); }
+  .peer:hover { background: var(--raised); }
+  .peer.sel { background: var(--accent-soft); box-shadow: inset 3px 0 0 var(--accent); }
   .peer.off .peer-name { color: var(--muted); }
   .peer.off :global(.av) { opacity: 0.6; filter: saturate(0.5); }
   .peer-text { min-width: 0; flex: 1; }
   .peer-name { font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .unread {
-    min-width: 20px; height: 20px; padding: 0 6px; border-radius: 999px; background: var(--accent); color: #fff;
+    min-width: 20px; height: 20px; padding: 0 6px; border-radius: 999px; background: var(--accent); color: var(--on-accent);
     font-size: 11px; font-weight: 700; display: grid; place-items: center;
   }
 
   .empty { padding: 20px 20px 28px; text-align: center; }
   .empty p { margin: 6px 0; }
-  .pulse {
-    width: 14px; height: 14px; margin: 6px auto 14px; border-radius: 50%; background: var(--accent);
-    animation: pulse 1.8s ease-out infinite;
+  /* Looking for computers: the chick sends out sonar rings. */
+  .sonar { position: relative; isolation: isolate; width: 44px; height: 44px; margin: 10px auto 16px; display: grid; color: var(--text); }
+  .sonar::before, .sonar::after {
+    content: ""; position: absolute; inset: 4px; border-radius: 50%; border: 2px solid #f2a900;
+    animation: sonar 2.4s ease-out infinite; z-index: -1;
   }
-  @keyframes pulse {
-    0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent) 50%, transparent); }
-    100% { box-shadow: 0 0 0 18px transparent; }
-  }
-  @media (prefers-reduced-motion: reduce) { .pulse { animation: none; } }
+  .sonar::after { animation-delay: 1.2s; }
+  @keyframes sonar { 0% { transform: scale(0.8); opacity: 0.7; } 100% { transform: scale(2.4); opacity: 0; } }
+  @media (prefers-reduced-motion: reduce) { .sonar::before, .sonar::after { animation: none; opacity: 0; } }
 
-  .placeholder { height: 100%; display: grid; place-items: center; padding: 20px; text-align: center; }
+  .placeholder {
+    height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px;
+    padding: 20px; text-align: center; color: var(--muted);
+  }
+  .placeholder :global(svg) { color: var(--text); }
 </style>

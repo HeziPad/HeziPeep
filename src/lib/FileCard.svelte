@@ -109,7 +109,7 @@
   .row.out .card { border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); }
   .muted-card { opacity: 0.7; }
   .top { display: flex; gap: 10px; align-items: center; }
-  .icon { width: 38px; height: 38px; border-radius: 10px; display: grid; place-items: center; background: var(--accent-soft); color: var(--accent); flex: none; }
+  .icon { width: 38px; height: 38px; border-radius: 10px; display: grid; place-items: center; background: var(--accent-soft); color: var(--accent-strong); flex: none; }
   .info { min-width: 0; }
   .name { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .sub, .status { color: var(--muted); }

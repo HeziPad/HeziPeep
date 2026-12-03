@@ -225,7 +225,13 @@ not `tauri.conf.json`, and only after `AppState` is managed, because the page ca
   looks for offline peers (`update_looks` on every discovery change). The welcome window
   (`Welcome.svelte`) shows while `!onboarded` (existing users see it once too). Every picture is
   `Avatar.svelte`, given only an id: looks come from `looks.svelte.ts`, filled by `+page.svelte`.
-  Theme = `data-theme`/`data-accent` on `<html>`. The Settings form spreads `getSettings()` when
+  Theme = `data-theme`/`data-scheme` (resolved light/dark: CSS keys only on scheme)/`data-accent`/
+  `data-pattern` on `<html>`. Look (2026-12-03, "Peep"): warm layered surfaces `--side` (sidebar) /
+  `--bg` (chat, card inset) / `--panel` (header, composer, incoming bubbles), amber default accent;
+  text on an accent fill is `--on-accent`, accent as text is `--accent-strong` (never `#fff` on
+  accent: the user's color can be light; `accentFrom` in `api.ts` computes all three). Fonts bundled
+  via fontsource in `+layout.ts` (Nunito + Varela Round for Hebrew). `chat_pattern` = SVG tile in
+  `--pattern`. Groups are rounded squares, people round: keep that distinction. The Settings form spreads `getSettings()` when
   saving, so fields it doesn't show survive: keep it that way.
 - Presence, notifications, tray (phase 2, 2026-12-03). Settings `presence` (`available`/`busy`/
   `away`; old `do_not_disturb` turns into `busy` in `normalized()`; Busy = no ringing, no pop-ups),

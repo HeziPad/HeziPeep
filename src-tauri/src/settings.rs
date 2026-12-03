@@ -48,6 +48,8 @@ pub struct Settings {
     pub accent_from_color: bool,
     /// Show other people's pictures (off = initials only).
     pub show_pictures: bool,
+    /// A faint pattern behind the messages (off = plain color).
+    pub chat_pattern: bool,
     /// `available`, `busy` (no ringing, no notifications) or `away`. Replaces `do_not_disturb`.
     pub presence: String,
     /// A short status like "At lunch" (empty = none).
@@ -125,6 +127,7 @@ impl Default for Settings {
             theme: "system".into(),
             accent_from_color: true,
             show_pictures: true,
+            chat_pattern: true,
             presence: "available".into(),
             status_text: String::new(),
             auto_away: true,
@@ -294,7 +297,7 @@ mod tests {
         let old: Settings = serde_json::from_str(r#"{"display_name":"A"}"#).unwrap();
         assert_eq!(old.screen_bitrate_kbps, 0);
         // …and haven't seen the welcome window yet; new switches are on.
-        assert!(!old.onboarded && old.show_pictures && old.accent_from_color);
+        assert!(!old.onboarded && old.show_pictures && old.accent_from_color && old.chat_pattern);
         assert!(Settings { color: "red".into(), ..base.clone() }.normalized().is_err());
         assert!(Settings { avatar: "x:1".into(), ..base.clone() }.normalized().is_err());
         let s = Settings { color: " #12ABEF".into(), avatar: "b:fox".into(), ..base.clone() }.normalized().unwrap();

@@ -433,11 +433,14 @@
   .drop {
     position: absolute; inset: 8px; border: 2px dashed var(--accent); border-radius: 14px;
     background: color-mix(in srgb, var(--accent) 10%, var(--bg)); display: grid; place-items: center;
-    font-weight: 600; color: var(--accent); pointer-events: none;
+    font-weight: 600; color: var(--accent-strong); pointer-events: none;
   }
   .call { display: flex; align-items: center; gap: 6px; }
   .call:disabled { opacity: 0.5; }
-  header { display: flex; align-items: center; gap: 12px; padding: 12px 20px; border-bottom: 1px solid var(--line); background: var(--panel); }
+  header {
+    display: flex; align-items: center; gap: 12px; padding: 12px 20px; background: var(--panel);
+    box-shadow: var(--shadow-1); position: relative; z-index: 2;
+  }
   .who { flex: 1; min-width: 0; }
   .name { font-weight: 600; font-size: 15px; display: flex; align-items: center; gap: 8px; }
   .said { font-style: italic; }
@@ -446,17 +449,18 @@
   .badge.ok { background: color-mix(in srgb, var(--ok) 15%, transparent); color: var(--ok); }
   .old { color: #c77d00; font-weight: 600; }
 
-  .info { padding: 14px 20px; border-bottom: 1px solid var(--line); background: var(--panel); }
+  .info { padding: 14px 20px; border-top: 1px solid var(--line); background: var(--panel); box-shadow: var(--shadow-1); position: relative; z-index: 1; }
   .info dl { margin: 0 0 10px; }
   .info p { margin: 0 0 10px; max-width: 560px; }
 
   .messages { flex: 1; overflow-y: auto; padding: 16px 20px; display: flex; flex-direction: column; gap: 6px; }
+  :global(:root[data-pattern="on"]) .messages { background-image: var(--pattern); background-attachment: local; }
   .tick { letter-spacing: -2px; }
   .peep-btn { font-size: 16px; line-height: 1; padding: 4px 8px; }
   .peep-btn.bounce { animation: hop 0.5s; }
   @keyframes hop { 30% { transform: translateY(-5px) rotate(-12deg); } 60% { transform: translateY(0) rotate(8deg); } }
   @media (prefers-reduced-motion: reduce) { .peep-btn.bounce { animation: none; } }
-  .tick.read { color: #8fd3ff; font-weight: 700; }
+  .tick.read { font-weight: 800; }
   .icon-btn { display: grid; place-items: center; padding: 6px 9px; }
   .typing { padding: 4px 20px; display: flex; align-items: center; gap: 8px; }
   .dots { display: inline-flex; gap: 3px; }
@@ -467,7 +471,7 @@
   @media (prefers-reduced-motion: reduce) { .dots i { animation: none; } }
   .empty { margin: auto; }
   .older { align-self: center; margin-bottom: 8px; }
-  .day { align-self: center; margin: 12px 0 6px; }
+  .day { align-self: center; margin: 12px 0 6px; padding: 2px 12px; border-radius: 999px; background: var(--panel); box-shadow: var(--shadow-1); font-weight: 700; }
 
   .queued { padding: 6px 20px; color: var(--muted); background: var(--panel); border-top: 1px solid var(--line); }
   .error { padding: 6px 20px; color: var(--err); }

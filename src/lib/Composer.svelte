@@ -204,7 +204,7 @@
     <button type="button" class="tool" title="Send files" aria-label="Send files" onclick={onPickFiles}>
       <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2"><path d="M21.4 11.1 12.2 20.3a6 6 0 0 1-8.5-8.5l9.2-9.2a4 4 0 0 1 5.7 5.7l-9.2 9.2a2 2 0 0 1-2.8-2.8l8.5-8.5" /></svg>
     </button>
-    <textarea bind:this={input} bind:value={text} rows="1" {placeholder} onkeydown={onKey} oninput={onInput} onpaste={onPaste}
+    <textarea bind:this={input} bind:value={text} rows="1" dir="auto" {placeholder} onkeydown={onKey} oninput={onInput} onpaste={onPaste}
       onblur={() => setTimeout(() => (mention = null), 150)}></textarea>
     <span class="emoji-at">
       <button type="button" class="tool" title="Emoji" aria-label="Emoji" onclick={() => (emoji = !emoji)}>
@@ -217,19 +217,22 @@
 </div>
 
 <style>
-  .composer-wrap { position: relative; border-top: 1px solid var(--line); background: var(--panel); }
+  .composer-wrap { position: relative; background: var(--panel); box-shadow: 0 -1px 0 var(--line), 0 -4px 14px rgba(90, 60, 10, 0.05); }
   .composer { display: flex; gap: 6px; align-items: flex-end; padding: 12px 20px; }
-  .composer textarea { flex: 1; resize: none; font-family: inherit; font-size: 14px; max-height: 160px; line-height: 1.4; }
+  .composer textarea {
+    flex: 1; resize: none; font-family: inherit; font-size: 14px; max-height: 160px; line-height: 1.4;
+    border-radius: 20px; padding: 9px 16px; background: var(--bg); border-color: transparent;
+  }
   .tool { border: 0; background: none; color: var(--muted); padding: 8px; border-radius: 8px; display: grid; }
-  .tool:hover { background: var(--accent-soft); color: var(--accent); }
+  .tool:hover { background: var(--accent-soft); color: var(--accent-strong); }
   .primary:disabled { opacity: 0.5; }
   .emoji-at { position: relative; display: grid; }
-  .bar { display: flex; align-items: center; gap: 10px; padding: 8px 20px 0; color: var(--accent); }
+  .bar { display: flex; align-items: center; gap: 10px; padding: 8px 20px 0; color: var(--accent-strong); }
   .bar-text { flex: 1; min-width: 0; display: flex; flex-direction: column; font-size: 12.5px; border-left: 3px solid var(--accent); padding-left: 8px; }
   .bar-text strong { color: var(--text); }
   .quote { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .x { border: 0; background: none; color: var(--muted); padding: 4px 8px; border-radius: 6px; }
-  .x:hover { background: var(--bg); }
+  .x:hover { background: var(--raised); }
   .mentions {
     position: absolute; bottom: 100%; left: 56px; z-index: 20; min-width: 220px; padding: 4px; margin-bottom: 4px;
     background: var(--panel); border: 1px solid var(--line); border-radius: 10px; box-shadow: 0 8px 30px rgba(0, 0, 0, 0.18);

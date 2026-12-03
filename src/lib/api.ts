@@ -85,6 +85,8 @@ export interface Settings {
   accent_from_color: boolean;
   /** Show other people's pictures (off = initials). */
   show_pictures: boolean;
+  /** A faint pattern behind the messages. */
+  chat_pattern: boolean;
   /** Chosen presence; "busy" = no ringing and no pop-ups. */
   presence: "available" | "busy" | "away";
   /** Like "At lunch" (≤ 80 characters). */
@@ -171,6 +173,35 @@ export function colorOf(id: string, color?: string | null): string {
   let h = 0;
   for (const c of id) h = (h * 31 + c.charCodeAt(0)) >>> 0;
   return PALETTE[h % PALETTE.length];
+}
+
+function rgbOf(hex: string): [number, number, number] | null {
+  const m = /^#?([0-9a-f]{6})$/i.exec(hex.trim());
+  if (!m) return null;
+  const n = parseInt(m[1], 16);
+  return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+}
+const hexOf = (c: number[]) => "#" + c.map((v) => Math.round(v).toString(16).padStart(2, "0")).join("");
+const mixRgb = (a: number[], b: number[], t: number) => a.map((v, i) => v + (b[i] - v) * t);
+function luminance(c: number[]): number {
+  const [r, g, b] = c.map((v) => { v /= 255; return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; });
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+const contrast = (a: number, b: number) => (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+
+/** A person's color as the app accent: the fill, a version readable as text on the
+ *  theme's surfaces, and the text color to put on the fill. */
+export function accentFrom(color: string, dark: boolean): { accent: string; strong: string; on: string } | null {
+  const c = rgbOf(color);
+  if (!c) return null;
+  const white = [255, 255, 255], black = [0, 0, 0];
+  const fill = dark ? mixRgb(c, white, 0.2) : c;
+  const surface = luminance(dark ? [41, 36, 29] : white);
+  // Darken (light theme) or lighten (dark theme) until it reads as text on the panel.
+  let strong = fill;
+  for (let t = 0.1; contrast(luminance(strong), surface) < 4.5 && t <= 1; t += 0.1) strong = mixRgb(fill, dark ? white : black, t);
+  const on = contrast(luminance(fill), 1) >= contrast(luminance(fill), luminance([42, 33, 24])) ? "#ffffff" : "#2a2118";
+  return { accent: hexOf(fill), strong: hexOf(strong), on };
 }
 
 /** Up to two letters for a name: "Hezi Peep" → "HP", "reception" → "R". */

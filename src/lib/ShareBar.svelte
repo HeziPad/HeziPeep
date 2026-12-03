@@ -178,10 +178,10 @@
   .modes { display: flex; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
   .modes button { padding: 5px 10px; border: 0; border-radius: 0; background: var(--panel); color: inherit; }
   .modes button + button { border-left: 1px solid var(--line); }
-  .modes button.on { background: var(--accent); color: #fff; font-weight: 600; }
+  .modes button.on { background: var(--accent); color: var(--on-accent); font-weight: 600; }
   .rate { padding: 5px 6px; border-radius: 8px; }
   .sound { display: flex; align-items: center; gap: 5px; padding: 5px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--panel); color: inherit; }
-  .sound.on { background: var(--accent); color: #fff; border-color: var(--accent); font-weight: 600; }
+  .sound.on { background: var(--accent); color: var(--on-accent); border-color: var(--accent); font-weight: 600; }
   .warn { color: #d64545; opacity: 1; }
   .rec { display: flex; align-items: center; gap: 6px; padding: 5px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--panel); color: inherit; font-variant-numeric: tabular-nums; }
   .rec-dot { width: 10px; height: 10px; border-radius: 50%; background: #d64545; }

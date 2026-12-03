@@ -122,7 +122,7 @@
       {#if deleted}
         <div class="text gone">This message was deleted.</div>
       {:else}
-        <div class="text">{#each segments as seg, i (i)}{#if seg.t === "link"}<a href={seg.s} onclick={(e) => { e.preventDefault(); openUrl(seg.s).catch(() => {}); }}>{seg.s}</a>{:else if seg.t === "mention"}<span class="at">{seg.s}</span>{:else}{seg.s}{/if}{/each}</div>
+        <div class="text" dir="auto">{#each segments as seg, i (i)}{#if seg.t === "link"}<a href={seg.s} onclick={(e) => { e.preventDefault(); openUrl(seg.s).catch(() => {}); }}>{seg.s}</a>{:else if seg.t === "mention"}<span class="at">{seg.s}</span>{:else}{seg.s}{/if}{/each}</div>
       {/if}
       <div class="meta">{#if edited && !deleted}<span class="edited" title="Edited">edited</span>{/if}{@render meta()}</div>
     </div>
@@ -144,20 +144,24 @@
   .row.out { justify-content: flex-end; }
   .wrap { position: relative; max-width: min(70%, 560px); display: flex; flex-direction: column; }
   .row.out .wrap { align-items: flex-end; }
+  /* Bubbly: round, with the corner nearest the speaker tucked in. */
+  .row { animation: pop 0.14s ease-out; }
+  @keyframes pop { from { transform: scale(0.96) translateY(4px); opacity: 0; } }
+  @media (prefers-reduced-motion: reduce) { .row { animation: none; } }
   .bubble {
-    padding: 7px 11px 5px; border-radius: 14px; background: var(--panel); border: 1px solid var(--line); max-width: 100%;
-    transition: box-shadow 0.3s;
+    padding: 8px 13px 5px; border-radius: 18px 18px 18px 6px; background: var(--panel); border: 1px solid transparent; max-width: 100%;
+    box-shadow: var(--shadow-1); transition: box-shadow 0.3s;
   }
-  .row.out .bubble { background: var(--accent); color: #fff; border-color: var(--accent); }
+  .row.out .bubble { background: var(--accent); color: var(--on-accent); border-color: var(--accent); border-radius: 18px 18px 6px 18px; }
   .bubble.pending { opacity: 0.7; }
-  .bubble.mention { border-color: #e5a50a; box-shadow: inset 3px 0 0 #e5a50a; }
-  .bubble.deleted { background: none; border-style: dashed; color: var(--muted); }
+  .bubble.mention { border-color: #e5a50a; box-shadow: inset 3px 0 0 #e5a50a, var(--shadow-1); }
+  .bubble.deleted { background: none; border-color: var(--line); border-style: dashed; color: var(--muted); box-shadow: none; }
   .row.out .bubble.deleted { background: none; color: var(--muted); border-color: var(--line); }
-  .bubble.big { background: none; border-color: transparent; padding: 0 2px; }
+  .bubble.big { background: none; border-color: transparent; padding: 0 2px; box-shadow: none; }
   .row.out .bubble.big { background: none; border-color: transparent; color: var(--text); }
   .bubble.big .text { font-size: 38px; line-height: 1.15; }
   .row.flash .bubble { box-shadow: 0 0 0 3px color-mix(in srgb, #e5a50a 70%, transparent); }
-  .sender { font-size: 12px; font-weight: 600; color: var(--accent); margin-bottom: 2px; }
+  .sender { font-size: 12px; font-weight: 800; color: var(--accent-strong); margin-bottom: 2px; }
   .text { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.4; }
   .text.gone { font-style: italic; }
   .text a { color: inherit; text-decoration: underline; }
@@ -184,6 +188,9 @@
   .row:not(.out) .tools { left: 0; }
   .row.out .tools { right: 0; }
   .row:hover .tools, .tools:focus-within, .tools.open { visibility: visible; opacity: 1; transition: opacity 0.08s, visibility 0s; }
+  /* Only one at a time: once another message is hovered, every other bar goes at once (no
+     lingering, and a bar kept by focus after a click goes too). An open emoji picker stays. */
+  :global(.messages:has(.row:hover)) .row:not(:hover) .tools:not(.open) { visibility: hidden; opacity: 0; transition: none; }
   .tools button { border: 0; background: none; padding: 3px 5px; border-radius: 6px; color: var(--muted); display: grid; place-items: center; line-height: 1; }
   .tools button:hover { background: var(--bg); color: var(--text); }
   .tools .emo { font-size: 16px; transition: transform 0.1s; }
@@ -200,6 +207,6 @@
   }
   .chip.me { border-color: var(--accent); background: var(--accent-soft); }
   .chip .n { font-size: 11.5px; font-weight: 600; color: var(--muted); }
-  .chip.me .n { color: var(--accent); }
+  .chip.me .n { color: var(--accent-strong); }
   @media (prefers-reduced-motion: reduce) { .tools .emo { transition: none; } }
 </style>

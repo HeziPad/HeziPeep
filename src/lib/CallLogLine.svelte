@@ -33,7 +33,7 @@
   }
   .line.bad .pill { color: var(--err); border-color: color-mix(in srgb, var(--err) 35%, var(--line)); }
   .time { opacity: 0.75; }
-  .line.peep .pill { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 35%, var(--line)); }
+  .line.peep .pill { color: var(--accent-strong); border-color: color-mix(in srgb, var(--accent) 35%, var(--line)); }
   .chick { font-size: 14px; line-height: 1; }
   .pill .link { font-size: inherit; }
 </style>

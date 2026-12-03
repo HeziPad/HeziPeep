@@ -11,7 +11,7 @@
 
   let { me, onSaved, onEditProfile }: { me: SelfInfo | null; onSaved: () => void; onEditProfile: () => void } = $props();
 
-  let form = $state({ theme: "system" as Settings["theme"], accent: true, pictures: true, ranges: "", manual: "", ttl: 1, downloads: "", recordings: "", input: "", output: "", processing: true, bitrate: 0, relay: false,
+  let form = $state({ theme: "system" as Settings["theme"], accent: true, pictures: true, pattern: true, ranges: "", manual: "", ttl: 1, downloads: "", recordings: "", input: "", output: "", processing: true, bitrate: 0, relay: false,
     autoAway: true, awayMinutes: 10, autoActivity: true,
     notifications: true, nMessages: true, nGroups: true, nFiles: true, nCalls: true, nPreview: true, flash: true, tray: true, closeToTray: false,
     receipts: true, typing: true, autoImages: true, imagesMb: 10, inlineImages: true, reactions: true,
@@ -29,6 +29,7 @@
       theme: s.theme,
       accent: s.accent_from_color,
       pictures: s.show_pictures,
+      pattern: s.chat_pattern,
       ranges: s.scan_ranges.join("\n"),
       manual: s.manual_peers.join("\n"),
       ttl: s.multicast_ttl,
@@ -97,6 +98,7 @@
         theme: form.theme,
         accent_from_color: form.accent,
         show_pictures: form.pictures,
+        chat_pattern: form.pattern,
         scan_ranges: lines(form.ranges),
         manual_peers: lines(form.manual),
         multicast_ttl: Number(form.ttl) || 1,
@@ -272,6 +274,10 @@
     <label class="check">
       <input type="checkbox" bind:checked={form.pictures} />
       <span>Show other people's photos (off: their initials or built-in pictures instead)</span>
+    </label>
+    <label class="check">
+      <input type="checkbox" bind:checked={form.pattern} />
+      <span>Pattern behind the messages (off: a plain background)</span>
     </label>
   </fieldset>
 

@@ -80,7 +80,7 @@
   }
   .choices button:hover { background: var(--bg); }
   .choices .text { flex: 1; display: flex; flex-direction: column; }
-  .tick { color: var(--accent); font-weight: 700; }
+  .tick { color: var(--accent-strong); font-weight: 700; }
   .dot { position: static; width: 10px; height: 10px; border: 0; flex: none; }
   .dot.busy { background: var(--err); }
   .dot.away { background: #e5a50a; }
@@ -91,7 +91,7 @@
   .presets { display: flex; flex-wrap: wrap; gap: 5px; }
   .chip { border: 1px solid var(--line); background: var(--panel); border-radius: 999px; padding: 3px 9px; font-size: 12px; }
   .chip:hover { border-color: var(--accent); }
-  .chip.sel { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
+  .chip.sel { background: var(--accent-soft); border-color: var(--accent); color: var(--accent-strong); }
   .small-btn { align-self: flex-end; padding: 5px 12px; }
   @keyframes pop { from { opacity: 0; transform: translateY(-4px); } }
   @media (prefers-reduced-motion: reduce) { .menu { animation: none; } }

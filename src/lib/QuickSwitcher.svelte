@@ -83,7 +83,7 @@
   li button { width: 100%; display: flex; align-items: center; gap: 10px; border: 0; background: none; padding: 7px 10px; border-radius: 9px; text-align: left; }
   li button.sel { background: var(--accent-soft); }
   .name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .badge { background: var(--accent); color: #fff; border-radius: 999px; font-size: 11px; padding: 1px 7px; font-weight: 600; }
+  .badge { background: var(--accent); color: var(--on-accent); border-radius: 999px; font-size: 11px; padding: 1px 7px; font-weight: 600; }
   .none { padding: 10px; }
   .hint { padding: 6px 14px 10px; }
 </style>

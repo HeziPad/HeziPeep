@@ -559,7 +559,10 @@
 
 <style>
   .chat { display: flex; flex-direction: column; height: 100%; min-height: 0; position: relative; }
-  header { display: flex; align-items: center; gap: 12px; padding: 12px 20px; border-bottom: 1px solid var(--line); background: var(--panel); }
+  header {
+    display: flex; align-items: center; gap: 12px; padding: 12px 20px; background: var(--panel);
+    box-shadow: var(--shadow-1); position: relative; z-index: 2;
+  }
   .who { flex: 1; min-width: 0; }
   .name { font-weight: 600; font-size: 15px; }
   .members { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -572,7 +575,7 @@
   }
   .dot-live { width: 8px; height: 8px; border-radius: 50%; background: var(--ok); }
 
-  .info { padding: 14px 20px; border-bottom: 1px solid var(--line); background: var(--panel); display: flex; flex-direction: column; gap: 10px; align-items: flex-start; }
+  .info { padding: 14px 20px; border-top: 1px solid var(--line); background: var(--panel); box-shadow: var(--shadow-1); position: relative; z-index: 1; display: flex; flex-direction: column; gap: 10px; align-items: flex-start; }
   .info h3 { margin: 0; }
   .people { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
   .people li { display: flex; align-items: center; gap: 8px; }
@@ -587,6 +590,7 @@
   .wrow { display: flex; justify-content: space-between; gap: 10px; align-items: baseline; }
 
   .messages { flex: 1; overflow-y: auto; padding: 16px 20px; display: flex; flex-direction: column; gap: 6px; }
+  :global(:root[data-pattern="on"]) .messages { background-image: var(--pattern); background-attachment: local; }
   .icon-btn { display: grid; place-items: center; padding: 6px 9px; }
   .typing { padding: 4px 20px; display: flex; align-items: center; gap: 8px; }
   .dots { display: inline-flex; gap: 3px; }
@@ -597,7 +601,7 @@
   @media (prefers-reduced-motion: reduce) { .dots i { animation: none; } }
   .empty { margin: auto; }
   .older { align-self: center; margin-bottom: 8px; }
-  .day { align-self: center; margin: 12px 0 6px; }
+  .day { align-self: center; margin: 12px 0 6px; padding: 2px 12px; border-radius: 999px; background: var(--panel); box-shadow: var(--shadow-1); font-weight: 700; }
   .row { display: flex; }
   .row.out { justify-content: flex-end; }
 
@@ -606,6 +610,6 @@
   .drop {
     position: absolute; inset: 8px; border: 2px dashed var(--accent); border-radius: 14px;
     background: color-mix(in srgb, var(--accent) 10%, var(--bg)); display: grid; place-items: center;
-    font-weight: 600; color: var(--accent); pointer-events: none;
+    font-weight: 600; color: var(--accent-strong); pointer-events: none;
   }
 </style>
