@@ -13,9 +13,10 @@
   import Avatar from "$lib/Avatar.svelte";
   import Welcome from "$lib/Welcome.svelte";
   import ProfileDialog from "$lib/ProfileDialog.svelte";
+  import StatusMenu from "$lib/StatusMenu.svelte";
   import { looks, setLooks } from "$lib/looks.svelte";
   import {
-    colorOf, elapsed, getCalls, getGroupCalls, getGroups, onGroupCalls, type GroupCall, getPeers, getSelf, getShares, onCalls, onCallEnded, onCallLog,
+    colorOf, getPresence, notify, onOpenChat, onPresence, onSettingsChanged, presenceLabel, setUnread, size, type PresenceView, elapsed, getCalls, getGroupCalls, getGroups, onGroupCalls, type GroupCall, getPeers, getSelf, getShares, onCalls, onCallEnded, onCallLog,
     onGroup, onGroupMessage, onMessage, onPeers, onRecording, onShare, getSettings, saveSettings, type RecordingView,
     onTransfer, osLabel, rescan, watchShare, type Calls, type CallView, type Group, type Peer, type SelfInfo, type Settings, type ShareView,
   } from "$lib/api";
@@ -40,6 +41,41 @@
   /** "new" = create a group; a group = add people to it. */
   let groupDialog = $state<"new" | Group | null>(null);
   let editingProfile = $state(false);
+  let showStatus = $state(false);
+  /** How others see me right now (may be "away" by itself). */
+  let presence = $state<PresenceView | null>(null);
+
+  /** Is this chat on screen right now (window focused and the chat open)? */
+  const chatOnScreen = (id: string) =>
+    document.hasFocus() && !showSettings && (selectedId === id || selectedGroupId === id);
+
+  type NotifyKind = "notify_messages" | "notify_groups" | "notify_files" | "notify_calls";
+  /** Show a desktop notification if the settings allow it and the chat isn't on screen. */
+  function popUp(kind: NotifyKind, chat: { peer_id?: string; group_id?: string }, title: string, body: string, urgent = false) {
+    const s = settings;
+    const chatId = chat.group_id ?? chat.peer_id ?? "";
+    if (!s || s.presence === "busy") return;
+    if (chatOnScreen(chatId) && !urgent) return;
+    if (s.flash_taskbar && !document.hasFocus()) {
+      getCurrentWindow().requestUserAttention(urgent ? UserAttentionType.Critical : UserAttentionType.Informational).catch(() => {});
+    }
+    if (!s.notifications || !s[kind] || s.muted_chats.includes(chatId)) return;
+    if (urgent && document.hasFocus()) return; // the ringing dialog is already in front of them
+    notify(title, body, chat, urgent).catch(() => {});
+  }
+
+  async function toggleMute(id: string) {
+    try {
+      const cur = await getSettings();
+      const muted = cur.muted_chats.includes(id) ? cur.muted_chats.filter((x) => x !== id) : [...cur.muted_chats, id];
+      settings = await saveSettings({ ...cur, muted_chats: muted });
+    } catch (e) {
+      showToast(String(e));
+    }
+  }
+
+  /** File offers already announced (events repeat while they're waiting). */
+  const announcedOffers = new Set<string>();
 
   // Everyone's name, color and picture, for every Avatar.
   $effect(() => {
@@ -118,7 +154,8 @@
   /** What the call bar and messages call this call. */
   const callTitle = (c: CallView) => groupName(c.group_id) ?? nameOf(c.peer_id);
   const incoming = $derived(calls.waiting && calls.waiting.status === "ringing" ? calls.waiting : null);
-  const quiet = $derived(settings?.do_not_disturb ?? false);
+  /** Busy: calls show without ringing, no pop-ups. */
+  const quiet = $derived(settings?.presence === "busy");
   /** Group members I can ring into my group call: online, and not in it already. */
   const inviteable = $derived.by(() => {
     const g = call?.group_id ? groups.find((x) => x.id === call.group_id) : null;
@@ -129,15 +166,6 @@
       .map((m) => ({ id: m.id, name: nameOf(m.id) }));
   });
 
-  /** Flip do-not-disturb or invisible (re-reading settings first so nothing else is undone). */
-  async function toggle(key: "do_not_disturb" | "invisible") {
-    try {
-      const cur = await getSettings();
-      settings = await saveSettings({ ...cur, [key]: !cur[key] });
-    } catch (e) {
-      showToast(String(e));
-    }
-  }
 
   function showToast(msg: string) {
     toast = msg;
@@ -148,8 +176,13 @@
   function handleCalls(c: Calls) {
     const isNewIncoming = c.waiting !== null && c.waiting.status === "ringing" && calls.waiting?.id !== c.waiting.id;
     calls = c;
-    if (isNewIncoming && !quiet) {
+    if (isNewIncoming && c.waiting && !quiet) {
+      const w = c.waiting;
       getCurrentWindow().requestUserAttention(UserAttentionType.Critical).catch(() => {});
+      const who = nameOf(w.peer_id);
+      const g = groupName(w.group_id);
+      popUp("notify_calls", w.group_id ? { group_id: w.group_id } : { peer_id: w.peer_id },
+        g ? `Call in ${g}` : `${who} is calling`, g ? `${who} is calling the group` : "Click to answer", true);
     }
   }
 
@@ -170,6 +203,7 @@
 
   $effect(() => {
     document.title = totalUnread ? `(${totalUnread}) HeziPeep` : "HeziPeep";
+    setUnread(totalUnread).catch(() => {});
   });
 
   async function refreshPeers() {
@@ -194,8 +228,19 @@
       // Missed calls count as unread.
       unlisten.push(await onCallLog((e) => {
         if (e.read) return;
+        if (e.outcome === "missed") {
+          popUp("notify_calls", e.group_id ? { group_id: e.group_id } : { peer_id: e.peer_id },
+            "Missed call", e.group_id ? `${groupName(e.group_id)}${e.peer_id ? ` (${nameOf(e.peer_id)})` : ""}` : nameOf(e.peer_id));
+        }
         if (e.group_id) refreshGroups();
         else refreshPeers();
+      }));
+      presence = await getPresence();
+      unlisten.push(await onPresence((p) => (presence = p)));
+      unlisten.push(await onSettingsChanged((s) => (settings = s)));
+      unlisten.push(await onOpenChat((c) => {
+        if (c.group_id) selectGroup(c.group_id);
+        else if (c.peer_id) selectPeer(c.peer_id);
       }));
       shares = await getShares();
       unlisten.push(await onShare(handleShare));
@@ -205,12 +250,27 @@
       groupCalls = await getGroupCalls();
       unlisten.push(await onGroupCalls((c) => (groupCalls = c)));
       unlisten.push(await onGroup(() => refreshGroups()));
-      unlisten.push(await onGroupMessage((m) => { if (!m.outgoing) refreshGroups(); }));
+      unlisten.push(await onGroupMessage((m) => {
+        if (m.outgoing || m.read) return;
+        refreshGroups();
+        popUp("notify_groups", { group_id: m.group_id }, `${nameOf(m.sender)} in ${groupName(m.group_id)}`,
+          settings?.notify_preview ? m.text : "New message");
+      }));
       // New messages change unread counts.
-      unlisten.push(await onMessage((m) => { if (!m.outgoing) refreshPeers(); }));
+      unlisten.push(await onMessage((m) => {
+        if (m.outgoing || m.read) return;
+        refreshPeers();
+        popUp("notify_messages", { peer_id: m.peer_id }, nameOf(m.peer_id), settings?.notify_preview ? m.text : "New message");
+      }));
       // File offers count as unread until answered.
       unlisten.push(await onTransfer((t) => {
         if (t.outgoing || t.rate !== 0) return;
+        const key = `${t.peer_id}/${t.id}`;
+        if (t.status === "offered" && !announcedOffers.has(key)) {
+          announcedOffers.add(key);
+          popUp("notify_files", t.group_id ? { group_id: t.group_id } : { peer_id: t.peer_id },
+            t.group_id ? `${nameOf(t.peer_id)} in ${groupName(t.group_id)}` : nameOf(t.peer_id), `Wants to send you ${t.name} (${size(t.size)})`);
+        }
         if (t.group_id) refreshGroups();
         else refreshPeers();
       }));
@@ -230,29 +290,13 @@
       <button class="me-av" title="Edit your profile" aria-label="Edit your profile" onclick={() => (editingProfile = true)} disabled={!me}>
         {#if me}<Avatar id={me.id} size={40} />{/if}
       </button>
-      <div class="me-text">
+      <button class="me-text" onclick={() => (showStatus = !showStatus)} aria-expanded={showStatus} title="Set your status">
         <div class="me-name">{me?.name ?? "…"}</div>
-        <div class="muted small">
-          {#if settings?.invisible}<span class="mode">Invisible</span> ·
-          {:else if quiet}<span class="mode">Do not disturb</span> · {/if}
-          {#if me}{me.ips[0] ?? "No network"}{me.profile ? ` · profile ${me.profile}` : ""}{/if}
+        <div class="muted small me-status">
+          <span class="sdot {settings?.invisible ? '' : presence?.presence ?? 'available'}"></span>
+          {#if settings?.invisible}Invisible{:else}{presenceLabel(presence?.presence ?? "available", presence?.activity ?? "")}{/if}{#if settings?.status_text}{" · "}<em>{settings.status_text}</em>{:else if me}{" · "}{me.ips[0] ?? "No network"}{me.profile ? ` · ${me.profile}` : ""}{/if}
+          <svg class="chev" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M6 9l6 6 6-6" /></svg>
         </div>
-      </div>
-      <button class="icon" class:on={quiet} aria-pressed={quiet} onclick={() => toggle("do_not_disturb")}
-        title={quiet ? "Do not disturb is on: calls don't ring. Click to turn off." : "Do not disturb: calls show without ringing"}
-        aria-label="Do not disturb">
-        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-          <path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z" />
-        </svg>
-      </button>
-      <button class="icon" class:on={settings?.invisible} aria-pressed={settings?.invisible ?? false} onclick={() => toggle("invisible")}
-        title={settings?.invisible ? "Invisible: others see you as offline. Click to show yourself again." : "Go invisible: appear offline, still get messages and calls"}
-        aria-label="Invisible">
-        {#if settings?.invisible}
-          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M10.6 5.1A10 10 0 0 1 12 5c7 0 10 7 10 7a17 17 0 0 1-2.4 3.4M6.6 6.6A17 17 0 0 0 2 12s3 7 10 7a9.7 9.7 0 0 0 5.4-1.6M9.9 9.9a3 3 0 0 0 4.2 4.2M3 3l18 18" /></svg>
-        {:else}
-          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7z" /><circle cx="12" cy="12" r="3" /></svg>
-        {/if}
       </button>
       <button class="icon" title="Settings" aria-label="Settings" class:active={showSettings}
         onclick={() => (showSettings = !showSettings)}>
@@ -305,10 +349,16 @@
         <li>
           <button class="peer" class:sel={p.id === selectedId && !showSettings} class:off={!p.online}
             onclick={() => selectPeer(p.id)}>
-            <Avatar id={p.id} online={p.online} />
+            <Avatar id={p.id} online={p.online} presence={p.presence} />
             <div class="peer-text">
               <div class="peer-name">{p.name}</div>
-              <div class="muted small">{p.online ? `${p.ip} · ${osLabel(p.os)}` : "Offline"}</div>
+              <div class="muted small line2">
+                {#if !p.online}Offline
+                {:else if p.activity}<span class="doing">{presenceLabel(p.presence, p.activity)}</span>{p.status ? ` · ${p.status}` : ""}
+                {:else if p.status}{p.presence ? `${presenceLabel(p.presence)} · ` : ""}<em>{p.status}</em>
+                {:else if p.presence}{presenceLabel(p.presence)} · {p.ip}
+                {:else}{p.ip} · {osLabel(p.os)}{/if}
+              </div>
             </div>
             {#if p.unread}<span class="unread" aria-label={`${p.unread} unread`}>{p.unread > 99 ? "99+" : p.unread}</span>{/if}
           </button>
@@ -345,10 +395,10 @@
       {#if showSettings}
         <SettingsPanel {me} onSaved={profileSaved} onEditProfile={() => (editingProfile = true)} />
       {:else if selectedGroup}
-        <GroupChat group={selectedGroup} {peers} {me} {call} held={calls.held} sharing={shares.some((s) => s.outgoing)} groupCall={groupCalls.find((c) => c.group_id === selectedGroup.id) ?? null}
+        <GroupChat group={selectedGroup} {peers} {me} muted={settings?.muted_chats.includes(selectedGroup.id) ?? false} onToggleMute={() => toggleMute(selectedGroup.id)} {call} held={calls.held} sharing={shares.some((s) => s.outgoing)} groupCall={groupCalls.find((c) => c.group_id === selectedGroup.id) ?? null}
           onAddPeople={() => (groupDialog = selectedGroup)} onChange={refreshGroups} />
       {:else if selected}
-        <Chat peer={selected} {me} canCall={!(calls.active && calls.held)} sharing={shares.some((s) => s.outgoing)} onChange={refreshPeers} />
+        <Chat peer={selected} {me} muted={settings?.muted_chats.includes(selected.id) ?? false} onToggleMute={() => toggleMute(selected.id)} canCall={!(calls.active && calls.held)} sharing={shares.some((s) => s.outgoing)} onChange={refreshPeers} />
       {:else}
         <div class="placeholder muted">
           {peers.length ? "Pick a computer on the left to start chatting." : "Other computers running HeziPeep will appear on the left."}
@@ -367,6 +417,10 @@
       <IncomingCall peerId={incoming.peer_id} groupId={incoming.group_id} peerName={nameOf(incoming.peer_id)} groupName={groupName(incoming.group_id)}
         inCall={calls.active !== null} hasHeld={calls.held !== null} {quiet} onError={showToast} />
     {/key}
+  {/if}
+  {#if showStatus && settings}
+    <StatusMenu {settings} {presence} onClose={() => (showStatus = false)} onError={showToast}
+      onSaved={(s) => (settings = s)} />
   {/if}
   {#if editingProfile && me}
     <ProfileDialog {me} onClose={() => (editingProfile = false)} onSaved={async () => { editingProfile = false; await profileSaved(); }} />
@@ -480,14 +534,22 @@
   }
 
   .me { display: flex; align-items: center; gap: 10px; padding: 14px; border-bottom: 1px solid var(--line); }
-  .me-text { flex: 1; min-width: 0; }
+  .me-text { flex: 1; min-width: 0; border: 0; background: none; padding: 4px 6px; margin: -4px -6px; border-radius: 8px; text-align: left; }
+  .me-text:hover { background: var(--bg); }
+  .me-status { display: flex; align-items: center; gap: 5px; white-space: nowrap; overflow: hidden; }
+  .me-status em { overflow: hidden; text-overflow: ellipsis; }
+  .sdot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); flex: none; }
+  .sdot.available { background: var(--ok); }
+  .sdot.busy { background: var(--err); }
+  .sdot.away { background: #e5a50a; }
+  .chev { flex: none; opacity: 0.7; }
+  .line2 { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .doing { color: var(--err); font-weight: 600; }
   .me-name { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .me-av { border: 0; padding: 0; background: none; border-radius: 50%; display: grid; transition: transform 0.15s; }
   .me-av:hover { transform: scale(1.06); }
   .icon { border: 0; background: none; padding: 6px; border-radius: 6px; color: var(--muted); display: grid; }
   .icon:hover, .icon.active { background: var(--accent-soft); color: var(--accent); }
-  .icon.on { background: color-mix(in srgb, #7c5cff 16%, transparent); color: #7c5cff; }
-  .mode { color: #7c5cff; font-weight: 600; }
 
   .list-head { display: flex; justify-content: space-between; align-items: center; padding: 14px 14px 6px; font-weight: 600; font-size: 13px; }
   .link.inline { font-size: inherit; }

@@ -113,6 +113,9 @@ pub struct Peer {
     pub last_seen_secs: u64,
     pub color: String,
     pub avatar: String,
+    pub presence: String,
+    pub status: String,
+    pub activity: String,
 }
 
 struct Entry {
@@ -178,6 +181,9 @@ impl Discovery {
             relay: false,
             color: settings.color.clone(),
             avatar: settings.avatar.clone(),
+            presence: if settings.presence == "available" { String::new() } else { settings.presence.clone() },
+            status: settings.status_text.clone(),
+            activity: String::new(),
         };
         let relay_on = settings.relay;
         let inner = Arc::new(Inner {
@@ -236,6 +242,22 @@ impl Discovery {
 
     pub fn is_online(&self, id: &str) -> bool {
         self.0.is_online(id)
+    }
+
+    /// Announce how we are: `busy`/`away`/"" (available), a status text, and `call`/`share`/"".
+    pub fn set_presence(&self, presence: &str, status: &str, activity: &str) {
+        let changed = {
+            let mut me = self.0.me.lock().unwrap();
+            let p = if presence == "available" { "" } else { presence };
+            let changed = me.presence != p || me.status != status || me.activity != activity;
+            me.presence = p.into();
+            me.status = status.into();
+            me.activity = activity.into();
+            changed
+        };
+        if changed {
+            self.0.wake_beacon.notify_one();
+        }
     }
 
     /// Announce the installer version we can pass on.
@@ -470,6 +492,9 @@ impl Inner {
             last_seen_secs: (now - e.last_seen).as_secs(),
             color: e.info.color.clone(),
             avatar: e.info.avatar.clone(),
+            presence: e.info.presence.clone(),
+            status: e.info.status.clone(),
+            activity: e.info.activity.clone(),
         }
     }
 

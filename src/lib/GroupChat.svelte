@@ -1,5 +1,6 @@
 <script lang="ts">
   import Avatar from "$lib/Avatar.svelte";
+  import MuteButton from "$lib/MuteButton.svelte";
   import { onMount, tick } from "svelte";
   import { ask, open } from "@tauri-apps/plugin-dialog";
   import { getCurrentWebview } from "@tauri-apps/api/webview";
@@ -11,11 +12,13 @@
     type GroupMessage, type Peer, type SelfInfo, type Transfer,
   } from "$lib/api";
 
-  let { group, peers, me, call, held, groupCall, sharing, onAddPeople, onChange }: {
+  let { group, peers, me, call, held, groupCall, sharing, onAddPeople, onChange, muted, onToggleMute }: {
     group: Group; peers: Peer[]; me: SelfInfo | null; sharing: boolean;
     /** The call I'm talking in and the one on hold (any), and the call going on in this group that I'm not in. */
     call: CallView | null; held: CallView | null; groupCall: GroupCall | null;
     onAddPeople: () => void; onChange: () => void;
+    /** Notifications for this group are off. */
+    muted: boolean; onToggleMute: () => void;
   } = $props();
   let joining = $state(false);
   const inThisCall = $derived(call?.group_id === group.id);
@@ -365,6 +368,7 @@
       <button class="ghost" onclick={onAddPeople}>Add people</button>
     {/if}
     <button class="ghost" class:active={showInfo} onclick={() => { showInfo = !showInfo; newName = group.name; }}>Details</button>
+    <MuteButton {muted} onToggle={onToggleMute} />
   </header>
 
   {#if groupCall && group.joined && !inThisCall && !heldHere}
@@ -382,7 +386,7 @@
         {#each group.members as m (m.id)}
           {@const p = peerOf(m.id)}
           <li>
-            <Avatar id={m.id} name={nameOf(m.id)} size={26} online={m.id === me?.id || !!p?.online} />
+            <Avatar id={m.id} name={nameOf(m.id)} size={26} online={m.id === me?.id || !!p?.online} presence={p?.presence} />
             <span>{nameOf(m.id)}</span>
             <span class="muted small">{m.id === me?.id ? "You" : presence(m.id)}</span>
             {#if m.id === me?.id ? me?.version : p?.version}

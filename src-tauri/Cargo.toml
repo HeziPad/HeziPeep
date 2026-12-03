@@ -18,7 +18,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = [] }
+tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-opener = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -60,6 +60,8 @@ strip = true
 [target.'cfg(target_os = "linux")'.dependencies]
 ashpd = { version = "0.14.3", features = ["screencast"] }
 pipewire = "0.10.1"
+zbus = { version = "6", default-features = false, features = ["tokio", "proxy"] }
+futures-util = { version = "0.3", default-features = false }
 
 [target."cfg(windows)".dependencies]
 windows = { version = "0.62", features = [
@@ -68,6 +70,7 @@ windows = { version = "0.62", features = [
     "Win32_System_WinRT_Graphics_Capture", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging",
 ] }
 windows-capture = "2.0.1"
+tauri-winrt-notification = "0.8"
 
 # Media code (Opus, echo cancellation, H.264, colour conversion) must be fast
 # even in debug builds, or calls and screen sharing stutter.

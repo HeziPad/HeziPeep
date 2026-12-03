@@ -2,6 +2,7 @@ mod audio;
 mod capture;
 mod chat;
 mod control;
+mod desktop;
 mod devices;
 mod discovery;
 mod files;
@@ -19,6 +20,7 @@ mod settings;
 mod store;
 mod tls;
 mod transport;
+mod tray;
 mod update;
 mod video;
 mod voice;
@@ -40,6 +42,22 @@ struct AppState {
     profile: Option<String>,
     settings: Mutex<Settings>,
     node: Node,
+    desktop: desktop::Desktop,
+    /// Wakes the presence loop (settings changed).
+    presence_poke: Arc<tokio::sync::Notify>,
+    presence: Mutex<PresenceView>,
+    unread: std::sync::atomic::AtomicU32,
+}
+
+/// How others see me right now.
+#[derive(Serialize, Clone, PartialEq, Eq, Default)]
+struct PresenceView {
+    /// `available`, `busy` or `away`.
+    presence: String,
+    /// Away because of no input (not chosen).
+    auto_away: bool,
+    /// `call`, `share` or "".
+    activity: String,
 }
 
 #[derive(Serialize)]
@@ -115,7 +133,13 @@ async fn get_settings(state: State<'_, AppState>) -> CmdResult<Settings> {
 }
 
 #[tauri::command]
-async fn save_settings(state: State<'_, AppState>, settings: Settings) -> CmdResult<Settings> {
+async fn save_settings(app: AppHandle, settings: Settings) -> CmdResult<Settings> {
+    apply_settings(&app, settings)
+}
+
+/// Check, save and apply new settings (from the page or the tray menu).
+fn apply_settings(app: &AppHandle, settings: Settings) -> CmdResult<Settings> {
+    let state = app.state::<AppState>();
     let s = settings.normalized().map_err(err)?;
     s.save(&state.dir).map_err(|e| format!("Couldn't save settings: {e}"))?;
     state.node.disc.update_settings(s.clone());
@@ -127,7 +151,96 @@ async fn save_settings(state: State<'_, AppState>, settings: Settings) -> CmdRes
         processing: s.voice_processing,
     });
     *state.settings.lock().unwrap() = s.clone();
+    state.presence_poke.notify_one();
+    tray::sync(app, &s, state.unread.load(std::sync::atomic::Ordering::Relaxed));
+    let _ = app.emit("settings-changed", &s);
     Ok(s)
+}
+
+/// A presence picked in the tray menu.
+fn set_presence_from_tray(app: &AppHandle, choice: &str) {
+    let mut s = app.state::<AppState>().settings.lock().unwrap().clone();
+    if choice == "invisible" {
+        s.invisible = !s.invisible;
+    } else {
+        s.presence = choice.into();
+    }
+    if let Err(e) = apply_settings(app, s) {
+        log::warn!("tray: {e}");
+    }
+}
+
+#[tauri::command]
+async fn get_presence(state: State<'_, AppState>) -> CmdResult<PresenceView> {
+    Ok(state.presence.lock().unwrap().clone())
+}
+
+/// Keeps what others see (busy/away/in a call/presenting) current: every 5 s and on changes.
+async fn presence_loop(app: AppHandle) {
+    loop {
+        let state = app.state::<AppState>();
+        let s = state.settings.lock().unwrap().clone();
+        let idle = if s.auto_away && s.presence == "available" { state.desktop.idle_secs().await } else { None };
+        let auto_away = idle.is_some_and(|i| i >= u64::from(s.away_minutes) * 60);
+        let calls = state.node.voice.state();
+        let in_call = calls.active.as_ref().is_some_and(|c| c.status == voice::Status::Active);
+        let sharing = state.node.screen.list().iter().any(|x| x.outgoing && x.status != screen::Status::Ended);
+        let view = PresenceView {
+            presence: if auto_away { "away".into() } else { s.presence.clone() },
+            auto_away,
+            activity: match (s.auto_activity, sharing, in_call) {
+                (false, ..) => "",
+                (_, true, _) => "share",
+                (_, _, true) => "call",
+                _ => "",
+            }
+            .into(),
+        };
+        state.node.disc.set_presence(&view.presence, &s.status_text, &view.activity);
+        let changed = {
+            let mut cur = state.presence.lock().unwrap();
+            std::mem::replace(&mut *cur, view.clone()) != view
+        };
+        if changed {
+            let _ = app.emit("presence", &view);
+        }
+        let poke = state.presence_poke.clone();
+        drop(state);
+        tokio::select! {
+            _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
+            _ = poke.notified() => {}
+        }
+    }
+}
+
+/// Which chat a notification opens.
+#[derive(serde::Deserialize, Serialize, Clone)]
+struct ChatRef {
+    peer_id: Option<String>,
+    group_id: Option<String>,
+}
+
+/// Show a desktop notification (the page decides when); clicking it opens `chat`.
+#[tauri::command]
+async fn notify(app: AppHandle, state: State<'_, AppState>, title: String, body: String, chat: Option<ChatRef>, urgent: bool) -> CmdResult<bool> {
+    let a = app.clone();
+    let on_click: desktop::OnClick = Arc::new(move || {
+        tray::show_main(&a);
+        if let Some(c) = &chat {
+            let _ = a.emit("open-chat", c);
+        }
+    });
+    let urgency = if urgent { desktop::Urgency::Critical } else { desktop::Urgency::Normal };
+    Ok(state.desktop.notify(&title, &body, urgency, Some(on_click)).await)
+}
+
+/// Unread count for the tray icon.
+#[tauri::command]
+async fn set_unread(app: AppHandle, state: State<'_, AppState>, count: u32) -> CmdResult<()> {
+    if state.unread.swap(count, std::sync::atomic::Ordering::Relaxed) != count {
+        tray::set_unread(&app, count);
+    }
+    Ok(())
 }
 
 /// Keep a new picture of our own; returns its key, which the page then saves in the settings.
@@ -613,6 +726,32 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .on_window_event(|window, event| {
+            // With a tray icon, closing the main window only hides it.
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                if window.label() == "main" {
+                    let app = window.app_handle();
+                    if let Some(state) = app.try_state::<AppState>() {
+                        let s = state.settings.lock().unwrap().clone();
+                        if s.close_to_tray && app.tray_by_id("main").is_some() {
+                            api.prevent_close();
+                            let _ = window.hide();
+                            if !s.tray_hint_shown {
+                                let app = app.clone();
+                                tauri::async_runtime::spawn(async move {
+                                    let state = app.state::<AppState>();
+                                    let a = app.clone();
+                                    let open: desktop::OnClick = Arc::new(move || tray::show_main(&a));
+                                    state.desktop.notify("HeziPeep is still running", "You stay reachable. Open it again from the tray icon; quit from its menu.", desktop::Urgency::Normal, Some(open)).await;
+                                    let mut s = state.settings.lock().unwrap().clone();
+                                    s.tray_hint_shown = true;
+                                    drop(state);
+                                    let _ = apply_settings(&app, s);
+                                });
+                            }
+                        }
+                    }
+                }
+            }
             // Closing a viewer window stops receiving that share.
             if let WindowEvent::Destroyed = event {
                 if let Some(id) = window.label().strip_prefix("screen-") {
@@ -634,6 +773,9 @@ pub fn run() {
             get_peers,
             get_settings,
             save_settings,
+            get_presence,
+            notify,
+            set_unread,
             set_custom_avatar,
             avatar_image,
             relay_status,
@@ -809,9 +951,15 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         default_recordings,
         identity,
         profile,
-        settings: Mutex::new(settings),
+        settings: Mutex::new(settings.clone()),
         node,
+        desktop: desktop::Desktop::default(),
+        presence_poke: Arc::new(tokio::sync::Notify::new()),
+        presence: Mutex::new(PresenceView { presence: settings.presence.clone(), ..Default::default() }),
+        unread: std::sync::atomic::AtomicU32::new(0),
     });
+    tray::sync(app.handle(), &settings, 0);
+    tauri::async_runtime::spawn(presence_loop(app.handle().clone()));
     // Create the window last: its page calls commands that need the state above.
     WebviewWindowBuilder::new(app, "main", WebviewUrl::default())
         .title(match &app.state::<AppState>().profile {

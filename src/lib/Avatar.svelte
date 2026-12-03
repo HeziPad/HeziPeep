@@ -11,6 +11,7 @@
     size = 34,
     group = false,
     online,
+    presence = "",
     ring = false,
   }: {
     /** Person or group id; its look comes from the shared `looks` unless given here. */
@@ -23,6 +24,8 @@
     group?: boolean;
     /** Show the online dot (undefined = no dot). */
     online?: boolean;
+    /** "busy" or "away" colors the online dot (red, amber). */
+    presence?: string;
     /** A colored ring (speaking in a call). */
     ring?: boolean;
   } = $props();
@@ -59,7 +62,8 @@
       {initials(shownName)}
     {/if}
   </span>
-  {#if online !== undefined}<span class="dot" class:on={online}></span>{/if}
+  {#if online !== undefined}<span class="dot" class:on={online} class:busy={online && presence === "busy"}
+      class:away={online && presence === "away"}></span>{/if}
 </span>
 
 <style>
@@ -72,5 +76,7 @@
   .ring { box-shadow: 0 0 0 2px var(--panel), 0 0 0 4px var(--ok); }
   .av { transition: box-shadow 0.15s; }
   img, svg { width: 100%; height: 100%; display: block; object-fit: cover; }
+  .dot.busy { background: var(--err); }
+  .dot.away { background: #e5a50a; }
   .dot { width: 30%; height: 30%; min-width: 9px; min-height: 9px; max-width: 13px; max-height: 13px; }
 </style>

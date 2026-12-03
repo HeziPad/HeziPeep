@@ -357,6 +357,9 @@ mod tests {
             relay: false,
             color: String::new(),
             avatar: String::new(),
+            presence: String::new(),
+            status: String::new(),
+            activity: String::new(),
         }
     }
 

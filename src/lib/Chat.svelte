@@ -1,18 +1,21 @@
 <script lang="ts">
   import Avatar from "$lib/Avatar.svelte";
+  import MuteButton from "$lib/MuteButton.svelte";
   import { onMount, tick } from "svelte";
   import { open } from "@tauri-apps/plugin-dialog";
   import { getCurrentWebview } from "@tauri-apps/api/webview";
   import FileCard from "$lib/FileCard.svelte";
   import CallLogLine from "$lib/CallLogLine.svelte";
-  import {
+  import { presenceLabel,
     clock, day, getCallLog, onCallLog, type CallLogEntry, getMessages, mergeMessage, mergeTransfer, getTransfers, markRead, onMessage, onTransfer, osLabel, seen, sendFiles, sendMessage,
     olderVersion, setVerified, startCall, startShare, viaLabel, type Message, type Peer, type SelfInfo, type Transfer,
   } from "$lib/api";
 
   /** `canCall`: false while you already have a call going and another on hold. */
-  let { peer, me, canCall, sharing, onChange }: {
+  let { peer, me, canCall, sharing, onChange, muted, onToggleMute }: {
     peer: Peer; me: SelfInfo | null; canCall: boolean; sharing: boolean; onChange: () => void;
+    /** Notifications for this chat are off. */
+    muted: boolean; onToggleMute: () => void;
   } = $props();
   let choosing = $state(false);
 
@@ -237,14 +240,15 @@
 
 <section class="chat">
   <header>
-    <Avatar id={peer.id} online={peer.online} size={38} />
+    <Avatar id={peer.id} online={peer.online} presence={peer.presence} size={38} />
     <div class="who">
       <div class="name">
         {peer.name}
         {#if peer.verified}<span class="badge ok" title="You compared fingerprints">Verified</span>{/if}
       </div>
       <div class="status muted small" class:on={peer.online}>
-        {peer.online ? "Online" : `Offline · last seen ${seen(peer.last_seen_secs)}`}
+        {peer.online ? presenceLabel(peer.presence, peer.activity) : `Offline · last seen ${seen(peer.last_seen_secs)}`}
+        {#if peer.online && peer.status}· <span class="said">“{peer.status}”</span>{/if}
         {#if peer.version}
           {@const old = me ? olderVersion(peer.version, me.version) : false}
           · <span class:old title={old ? `They run an older version than yours (${me?.version}): they haven't updated yet` : "The HeziPeep version they run"}>v{peer.version}{old ? " (older)" : ""}</span>
@@ -261,6 +265,7 @@
       <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="3" width="20" height="14" rx="2" /><path d="M8 21h8M12 17v4" /></svg>
       {choosing ? "Choosing…" : "Share screen"}
     </button>
+    <MuteButton {muted} onToggle={onToggleMute} />
     <button class="ghost" class:active={showInfo} onclick={() => (showInfo = !showInfo)}>Details</button>
   </header>
 
@@ -365,6 +370,7 @@
   header { display: flex; align-items: center; gap: 12px; padding: 12px 20px; border-bottom: 1px solid var(--line); background: var(--panel); }
   .who { flex: 1; min-width: 0; }
   .name { font-weight: 600; font-size: 15px; display: flex; align-items: center; gap: 8px; }
+  .said { font-style: italic; }
   .status.on { color: var(--ok); }
   .badge { font-size: 11px; font-weight: 600; padding: 1px 7px; border-radius: 999px; }
   .badge.ok { background: color-mix(in srgb, var(--ok) 15%, transparent); color: var(--ok); }

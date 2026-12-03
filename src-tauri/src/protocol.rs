@@ -31,6 +31,15 @@ pub struct PeerInfo {
     /// Profile picture key (see `profile.rs`); empty = initials.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub avatar: String,
+    /// `busy` or `away`; empty = available.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub presence: String,
+    /// Their status text, like "At lunch".
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub status: String,
+    /// `call` or `share` while in a call or presenting.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub activity: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -92,6 +101,13 @@ impl PeerInfo {
         if !crate::profile::valid_avatar(&self.avatar) {
             self.avatar.clear();
         }
+        if !matches!(self.presence.as_str(), "busy" | "away") {
+            self.presence.clear();
+        }
+        self.status = clean(&self.status, 80);
+        if !matches!(self.activity.as_str(), "call" | "share") {
+            self.activity.clear();
+        }
         Some(self)
     }
 }
@@ -113,6 +129,9 @@ mod tests {
             relay: false,
             color: String::new(),
             avatar: String::new(),
+            presence: String::new(),
+            status: String::new(),
+            activity: String::new(),
         }
     }
 

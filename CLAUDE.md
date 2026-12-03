@@ -226,6 +226,21 @@ not `tauri.conf.json`, and only after `AppState` is managed, because the page ca
   `Avatar.svelte`, given only an id: looks come from `looks.svelte.ts`, filled by `+page.svelte`.
   Theme = `data-theme`/`data-accent` on `<html>`. The Settings form spreads `getSettings()` when
   saving, so fields it doesn't show survive: keep it that way.
+- Presence, notifications, tray (phase 2, 2026-12-03). Settings `presence` (`available`/`busy`/
+  `away`; old `do_not_disturb` turns into `busy` in `normalized()`; Busy = no ringing, no pop-ups),
+  `status_text`, `auto_away` + `away_minutes`, `auto_activity`, `notifications` + `notify_*`,
+  `flash_taskbar`, `tray`, `close_to_tray` (default on only on Windows: GNOME without the
+  AppIndicator extension has no tray, so closing must quit), `muted_chats`. `presence_loop` in
+  `lib.rs` (every 5 s and on `presence_poke`) works out what others see (away after idle, `call`/
+  `share` activity) → `disc.set_presence` → beacon `presence`/`status`/`activity`, and the
+  `presence` event. `desktop.rs`: Linux = D-Bus directly with zbus 6 (notifications with a
+  default action → `open-chat` event; idle time from `org.gnome.Mutter.IdleMonitor`, none
+  elsewhere = no auto-away); Windows = `tauri-winrt-notification` toasts under the installer's
+  AUMID `com.hezipeep.app` + `GetLastInputInfo` (type-check it with the scratch-crate trick).
+  The **page decides** when to notify (`popUp` in `+page.svelte`: not for the chat on screen,
+  muted chats, or Busy) and calls `notify`. `tray.rs`: menu (Open, presence, Invisible, Quit),
+  unread badge drawn into the icon (`set_unread`); `apply_settings` keeps tray and page in step
+  (`settings-changed` event). `cargo test real_desktop -- --ignored` shows a real notification.
 
 **UI** (`src/`): one SvelteKit SPA (adapter-static, `ssr = false`). `src/routes/+page.svelte` is the
 main window; `src/lib/api.ts` wraps every command/event and holds shared types and helpers.

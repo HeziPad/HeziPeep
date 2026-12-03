@@ -21,6 +21,10 @@ export interface Peer {
   /** Profile color ("" = from the id, see `colorOf`) and picture key ("" = initials). */
   color: string;
   avatar: string;
+  /** "busy" | "away" | "" (available); status text; "call" | "share" | "". Empty while offline. */
+  presence: string;
+  status: string;
+  activity: string;
 }
 
 export interface SelfInfo {
@@ -81,7 +85,56 @@ export interface Settings {
   accent_from_color: boolean;
   /** Show other people's pictures (off = initials). */
   show_pictures: boolean;
+  /** Chosen presence; "busy" = no ringing and no pop-ups. */
+  presence: "available" | "busy" | "away";
+  /** Like "At lunch" (≤ 80 characters). */
+  status_text: string;
+  auto_away: boolean;
+  away_minutes: number;
+  /** Show "In a call" / "Presenting" automatically. */
+  auto_activity: boolean;
+  notifications: boolean;
+  notify_messages: boolean;
+  notify_groups: boolean;
+  notify_files: boolean;
+  notify_calls: boolean;
+  notify_preview: boolean;
+  flash_taskbar: boolean;
+  tray: boolean;
+  close_to_tray: boolean;
+  tray_hint_shown: boolean;
+  /** Peer or group ids whose notifications are muted. */
+  muted_chats: string[];
 }
+
+/** How others see me right now (the chosen presence, or away after no input). */
+export interface PresenceView {
+  presence: "available" | "busy" | "away";
+  auto_away: boolean;
+  activity: "" | "call" | "share";
+}
+
+export const getPresence = () => invoke<PresenceView>("get_presence");
+export const onPresence = (cb: (p: PresenceView) => void) => listen<PresenceView>("presence", (e) => cb(e.payload));
+export const onSettingsChanged = (cb: (s: Settings) => void) => listen<Settings>("settings-changed", (e) => cb(e.payload));
+/** A notification was clicked: open this chat. */
+export const onOpenChat = (cb: (c: { peer_id: string | null; group_id: string | null }) => void) =>
+  listen<{ peer_id: string | null; group_id: string | null }>("open-chat", (e) => cb(e.payload));
+export const notify = (title: string, body: string, chat: { peer_id?: string; group_id?: string } | null, urgent = false) =>
+  invoke<boolean>("notify", { title, body, chat, urgent });
+export const setUnread = (count: number) => invoke<void>("set_unread", { count });
+
+/** Words for a presence: what a person is doing, or their mood. */
+export function presenceLabel(presence: string, activity = "", online = true): string {
+  if (!online) return "Offline";
+  if (activity === "call") return "In a call";
+  if (activity === "share") return "Presenting";
+  if (presence === "busy") return "Busy";
+  if (presence === "away") return "Away";
+  return "Available";
+}
+
+export const STATUS_PRESETS = ["In a meeting", "At lunch", "On a break", "Working from home", "Back soon", "Focusing"];
 
 /** Profile colors to choose from (all readable with white text). */
 export const PALETTE = [

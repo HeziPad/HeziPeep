@@ -48,6 +48,33 @@ pub struct Settings {
     pub accent_from_color: bool,
     /// Show other people's pictures (off = initials only).
     pub show_pictures: bool,
+    /// `available`, `busy` (no ringing, no notifications) or `away`. Replaces `do_not_disturb`.
+    pub presence: String,
+    /// A short status like "At lunch" (empty = none).
+    pub status_text: String,
+    /// Show "Away" after `away_minutes` without mouse or keyboard input.
+    pub auto_away: bool,
+    pub away_minutes: u32,
+    /// Show "In a call" / "Presenting" to others automatically.
+    pub auto_activity: bool,
+    /// Desktop notifications: all of them, then per kind.
+    pub notifications: bool,
+    pub notify_messages: bool,
+    pub notify_groups: bool,
+    pub notify_files: bool,
+    pub notify_calls: bool,
+    /// Show the message text in notifications (off = only who wrote).
+    pub notify_preview: bool,
+    /// Flash the taskbar button when something arrives.
+    pub flash_taskbar: bool,
+    /// Icon in the system tray (notification area).
+    pub tray: bool,
+    /// Closing the window keeps HeziPeep running in the tray.
+    pub close_to_tray: bool,
+    /// The "still running in the tray" hint was shown once.
+    pub tray_hint_shown: bool,
+    /// Chats (peer or group ids) whose notifications are muted.
+    pub muted_chats: Vec<String>,
 }
 
 impl Default for Settings {
@@ -73,6 +100,23 @@ impl Default for Settings {
             theme: "system".into(),
             accent_from_color: true,
             show_pictures: true,
+            presence: "available".into(),
+            status_text: String::new(),
+            auto_away: true,
+            away_minutes: 10,
+            auto_activity: true,
+            notifications: true,
+            notify_messages: true,
+            notify_groups: true,
+            notify_files: true,
+            notify_calls: true,
+            notify_preview: true,
+            flash_taskbar: true,
+            tray: true,
+            // GNOME without the AppIndicator extension shows no tray icon: closing must quit there.
+            close_to_tray: cfg!(windows),
+            tray_hint_shown: false,
+            muted_chats: vec![],
         }
     }
 }
@@ -136,6 +180,17 @@ impl Settings {
         if !crate::profile::valid_avatar(&self.avatar) {
             bail!("Unknown profile picture.");
         }
+        // "Do not disturb" became "Busy".
+        if self.do_not_disturb {
+            self.do_not_disturb = false;
+            self.presence = "busy".into();
+        }
+        if !matches!(self.presence.as_str(), "available" | "busy" | "away") {
+            self.presence = "available".into();
+        }
+        self.status_text = self.status_text.trim().chars().filter(|c| !c.is_control()).take(80).collect();
+        self.away_minutes = self.away_minutes.clamp(1, 240);
+        self.muted_chats = dedupe(self.muted_chats);
         if !matches!(self.theme.as_str(), "system" | "light" | "dark") {
             self.theme = "system".into();
         }
@@ -193,5 +248,8 @@ mod tests {
         assert!(Settings { avatar: "x:1".into(), ..base.clone() }.normalized().is_err());
         let s = Settings { color: " #12ABEF".into(), avatar: "b:fox".into(), ..base.clone() }.normalized().unwrap();
         assert_eq!(s.color, "#12abef");
+        let s = Settings { do_not_disturb: true, away_minutes: 0, presence: "x".into(), ..base.clone() }.normalized().unwrap();
+        assert_eq!((s.presence.as_str(), s.do_not_disturb, s.away_minutes), ("busy", false, 1));
+        assert_eq!(Settings { status_text: "a\nb".repeat(50), ..base.clone() }.normalized().unwrap().status_text.chars().count(), 80);
     }
 }

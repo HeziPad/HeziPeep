@@ -71,6 +71,10 @@ pub struct PeerView {
     /// Profile color and picture key (empty = default).
     pub color: String,
     pub avatar: String,
+    /// `busy`/`away`/"" (available), status text, and `call`/`share`/"" (only while shown online).
+    pub presence: String,
+    pub status: String,
+    pub activity: String,
 }
 
 #[derive(Clone)]
@@ -142,6 +146,9 @@ pub fn peer_views(found: Vec<discovery::Peer>, store: &Store) -> Vec<PeerView> {
                 version: (p.online && !p.hidden).then_some(p.version),
                 color: p.color,
                 avatar: p.avatar,
+                presence: if p.online && !p.hidden { p.presence } else { String::new() },
+                status: if p.online && !p.hidden { p.status } else { String::new() },
+                activity: if p.online && !p.hidden { p.activity } else { String::new() },
                 last_seen_secs: match k {
                     Some(k) if p.hidden => ((now - k.last_seen).max(0) / 1000) as u64,
                     _ => p.last_seen_secs,
@@ -169,6 +176,9 @@ pub fn peer_views(found: Vec<discovery::Peer>, store: &Store) -> Vec<PeerView> {
             version: None,
             color: k.color,
             avatar: k.avatar,
+            presence: String::new(),
+            status: String::new(),
+            activity: String::new(),
         });
     }
     out.sort_by(|a, b| b.online.cmp(&a.online).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));

@@ -10,7 +10,9 @@
 
   let { me, onSaved, onEditProfile }: { me: SelfInfo | null; onSaved: () => void; onEditProfile: () => void } = $props();
 
-  let form = $state({ theme: "system" as Settings["theme"], accent: true, pictures: true, ranges: "", manual: "", ttl: 1, downloads: "", recordings: "", input: "", output: "", processing: true, dnd: false, invisible: false, bitrate: 0, relay: false });
+  let form = $state({ theme: "system" as Settings["theme"], accent: true, pictures: true, ranges: "", manual: "", ttl: 1, downloads: "", recordings: "", input: "", output: "", processing: true, bitrate: 0, relay: false,
+    autoAway: true, awayMinutes: 10, autoActivity: true,
+    notifications: true, nMessages: true, nGroups: true, nFiles: true, nCalls: true, nPreview: true, flash: true, tray: true, closeToTray: false });
   let relay = $state<RelayStats | null>(null);
   let inputs = $state<AudioDevice[]>([]);
   let outputs = $state<AudioDevice[]>([]);
@@ -31,8 +33,18 @@
       input: s.input_device,
       output: s.output_device,
       processing: s.voice_processing,
-      dnd: s.do_not_disturb,
-      invisible: s.invisible,
+      autoAway: s.auto_away,
+      awayMinutes: s.away_minutes,
+      autoActivity: s.auto_activity,
+      notifications: s.notifications,
+      nMessages: s.notify_messages,
+      nGroups: s.notify_groups,
+      nFiles: s.notify_files,
+      nCalls: s.notify_calls,
+      nPreview: s.notify_preview,
+      flash: s.flash_taskbar,
+      tray: s.tray,
+      closeToTray: s.close_to_tray,
       bitrate: s.screen_bitrate_kbps,
       relay: s.relay,
     };
@@ -61,8 +73,18 @@
         input_device: form.input,
         output_device: form.output,
         voice_processing: form.processing,
-        do_not_disturb: form.dnd,
-        invisible: form.invisible,
+        auto_away: form.autoAway,
+        away_minutes: Number(form.awayMinutes) || 10,
+        auto_activity: form.autoActivity,
+        notifications: form.notifications,
+        notify_messages: form.nMessages,
+        notify_groups: form.nGroups,
+        notify_files: form.nFiles,
+        notify_calls: form.nCalls,
+        notify_preview: form.nPreview,
+        flash_taskbar: form.flash,
+        tray: form.tray,
+        close_to_tray: form.closeToTray,
         screen_bitrate_kbps: Number(form.bitrate),
         relay: form.relay,
       }));
@@ -227,6 +249,50 @@
   </div>
 
   <fieldset>
+    <legend>Notifications</legend>
+    <label class="check">
+      <input type="checkbox" bind:checked={form.notifications} />
+      <span>Show pop-up notifications</span>
+    </label>
+    <div class="sub" class:off={!form.notifications}>
+      <label class="check"><input type="checkbox" bind:checked={form.nMessages} disabled={!form.notifications} /><span>Messages</span></label>
+      <label class="check"><input type="checkbox" bind:checked={form.nGroups} disabled={!form.notifications} /><span>Group messages</span></label>
+      <label class="check"><input type="checkbox" bind:checked={form.nFiles} disabled={!form.notifications} /><span>Files sent to you</span></label>
+      <label class="check"><input type="checkbox" bind:checked={form.nCalls} disabled={!form.notifications} /><span>Incoming and missed calls</span></label>
+      <label class="check"><input type="checkbox" bind:checked={form.nPreview} disabled={!form.notifications} /><span>Show the message text (off: only who wrote)</span></label>
+    </div>
+    <label class="check">
+      <input type="checkbox" bind:checked={form.flash} />
+      <span>Flash the taskbar button when something arrives</span>
+    </label>
+    <small class="muted">Nothing pops up for the chat you're looking at, for chats you muted (the bell in the chat), or while you're Busy.</small>
+    <label class="check">
+      <input type="checkbox" bind:checked={form.tray} />
+      <span>Icon in the system tray, with the number of unread messages</span>
+    </label>
+    <label class="check">
+      <input type="checkbox" bind:checked={form.closeToTray} disabled={!form.tray} />
+      <span>Closing the window keeps HeziPeep running in the tray</span>
+    </label>
+    <small class="muted">So you stay reachable after closing the window. Quit from the tray icon's menu. (On Linux, the tray needs the AppIndicator extension, which Ubuntu has.)</small>
+  </fieldset>
+
+  <fieldset>
+    <legend>Status</legend>
+    <label class="check">
+      <input type="checkbox" bind:checked={form.autoAway} />
+      <span>Show me as Away after
+        <input class="mins" type="number" min="1" max="240" bind:value={form.awayMinutes} disabled={!form.autoAway} aria-label="Minutes" />
+        minutes without mouse or keyboard</span>
+    </label>
+    <label class="check">
+      <input type="checkbox" bind:checked={form.autoActivity} />
+      <span>Show “In a call” and “Presenting” to others automatically</span>
+    </label>
+    <small class="muted">Set Available, Busy, Away, Invisible or a status message by clicking your name at the top left (or from the tray icon). Busy: calls show without ringing and nothing pops up.</small>
+  </fieldset>
+
+  <fieldset>
     <legend>Calls</legend>
     <label>
       <span>Microphone</span>
@@ -246,14 +312,6 @@
     <label class="check">
       <input type="checkbox" bind:checked={form.processing} />
       <span>Echo cancellation and noise suppression</span>
-    </label>
-    <label class="check">
-      <input type="checkbox" bind:checked={form.dnd} />
-      <span>Do not disturb: incoming calls show without ringing (unanswered ones are kept as missed calls)</span>
-    </label>
-    <label class="check">
-      <input type="checkbox" bind:checked={form.invisible} />
-      <span>Invisible: others see you as offline, but you still get messages and calls</span>
     </label>
   </fieldset>
 
@@ -345,6 +403,9 @@
 </form>
 
 <style>
+  .sub { display: flex; flex-direction: column; gap: 8px; padding-left: 26px; }
+  .sub.off { opacity: 0.55; }
+  input.mins { width: 64px; padding: 3px 6px; margin: 0 4px; }
   .profile { display: flex; align-items: center; gap: 14px; padding: 12px 14px; border: 1px solid var(--line); border-radius: 12px; }
   .profile-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
   .settings { max-width: 560px; display: flex; flex-direction: column; gap: 18px; padding: 28px 32px; }
