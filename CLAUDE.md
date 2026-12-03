@@ -241,6 +241,22 @@ not `tauri.conf.json`, and only after `AppState` is managed, because the page ca
   muted chats, or Busy) and calls `notify`. `tray.rs`: menu (Open, presence, Invisible, Quit),
   unread badge drawn into the icon (`set_unread`); `apply_settings` keeps tray and page in step
   (`settings-changed` event). `cargo test real_desktop -- --ignored` shows a real notification.
+- Richer chat (phase 3, 2026-12-03). Replies (`reply_to`), edits, deletes ("deleted for everyone"),
+  emoji reactions, read receipts and typing. `Request::Chat.reply_to`; everything else is
+  `Request::ChatEvent{group_id, ev: ChatEv}` (`Edit`/`Delete`/`React`/`Read{ts}`), queued in the
+  `events_out` table and sent by the chat outbox loop **after** that peer's pending messages (for a
+  group: after that group's outbox to them), so an edit never overtakes its message; an old peer's
+  "unknown request" drops the event. Only the author edits/deletes. Group messages stay signed:
+  an edit goes to `edit_text` and a delete keeps the signed text hidden, so relaying still verifies;
+  group `reply_to`/`mentions` are unsigned extras on `SignedMsg`. `Typing` is fire-and-forget (UI
+  shows it 5 s). Receipts off (`send_receipts`) = I don't send them and don't get them either. Pictures
+  up to `auto_images_mb` are accepted without asking (`files::is_picture`) and shown in the chat
+  (`picture` command → `FileCard`); pasting a picture saves it under `<data>/pasted` and sends it.
+  UI: `MessageBubble` (hover actions, links via opener, big emoji, @mention highlight),
+  `Composer` (reply/edit bars, ↑ edits my last, @ autocomplete in groups), `EmojiPicker`
+  (`emoji.ts`, recent in localStorage), `ChatSearch` (Ctrl+F, SQL LIKE), `QuickSwitcher` (Ctrl+K).
+  A mention notifies even in a muted group; the page dedupes notifications per message, because
+  edits and reactions re-send the message event.
 
 **UI** (`src/`): one SvelteKit SPA (adapter-static, `ssr = false`). `src/routes/+page.svelte` is the
 main window; `src/lib/api.ts` wraps every command/event and holds shared types and helpers.

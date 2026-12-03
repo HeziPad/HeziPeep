@@ -1,12 +1,15 @@
 <script lang="ts">
   import Avatar from "$lib/Avatar.svelte";
   import MuteButton from "$lib/MuteButton.svelte";
+  import MessageBubble from "$lib/MessageBubble.svelte";
+  import Composer from "$lib/Composer.svelte";
+  import ChatSearch from "$lib/ChatSearch.svelte";
   import { onMount, tick } from "svelte";
-  import { open } from "@tauri-apps/plugin-dialog";
+  import { ask, open } from "@tauri-apps/plugin-dialog";
   import { getCurrentWebview } from "@tauri-apps/api/webview";
   import FileCard from "$lib/FileCard.svelte";
   import CallLogLine from "$lib/CallLogLine.svelte";
-  import { presenceLabel,
+  import { presenceLabel, deleteMessage, editMessage, onChatRead, onTyping, react, searchMessages, shownText,
     clock, day, getCallLog, onCallLog, type CallLogEntry, getMessages, mergeMessage, mergeTransfer, getTransfers, markRead, onMessage, onTransfer, osLabel, seen, sendFiles, sendMessage,
     olderVersion, setVerified, startCall, startShare, viaLabel, type Message, type Peer, type SelfInfo, type Transfer,
   } from "$lib/api";
@@ -47,11 +50,18 @@
   let dragging = $state(false);
   let hasMore = $state(false);
   let loading = $state(false);
-  let text = $state("");
   let error = $state("");
   let showInfo = $state(false);
+  let showSearch = $state(false);
   let scroller: HTMLDivElement | undefined = $state();
-  let input: HTMLTextAreaElement | undefined = $state();
+  let composer: Composer | undefined = $state();
+  let reply = $state<{ id: string; name: string; text: string } | null>(null);
+  let editing = $state<{ id: string; text: string } | null>(null);
+  /** They're typing until this time. */
+  let typingUntil = $state(0);
+  let now = $state(Date.now());
+  /** A message briefly highlighted after jumping to it. */
+  let flashId = $state("");
 
   const PAGE = 100;
 
@@ -107,26 +117,70 @@
       messages = [];
       transfers = [];
       callLog = [];
-      text = "";
+      reply = null;
+      editing = null;
+      typingUntil = 0;
       showInfo = false;
+      showSearch = false;
       load(id);
-      input?.focus();
+      composer?.focus();
     }
   });
 
-  async function send() {
-    const t = text.trim();
-    if (!t) return;
+  async function send(t: string) {
     error = "";
+    const m = await sendMessage(peer.id, t, reply?.id ?? null);
+    upsert(m);
+    await toBottom();
+  }
+
+  const nameFor = (m: Message) => (m.outgoing ? "You" : peer.name);
+
+  function startReply(m: Message) {
+    editing = null;
+    reply = { id: m.id, name: nameFor(m), text: shownText(m) };
+  }
+
+  function startEdit(m: Message) {
+    reply = null;
+    editing = { id: m.id, text: shownText(m) };
+  }
+
+  function editLast() {
+    const m = [...messages].reverse().find((x) => x.outgoing && !x.deleted);
+    if (m) startEdit(m);
+  }
+
+  async function remove(m: Message) {
+    const ok = await ask("Delete this message for everyone? They'll see that a message was deleted.", { title: "Delete message", kind: "warning" });
+    if (!ok) return;
     try {
-      const m = await sendMessage(peer.id, t);
-      upsert(m);
-      text = "";
-      autosize();
-      await toBottom();
+      await deleteMessage({ peerId: peer.id }, m.id);
     } catch (e) {
       error = String(e);
     }
+  }
+
+  async function reactTo(m: Message, emoji: string, on: boolean) {
+    try {
+      await react({ peerId: peer.id }, m.id, emoji, on);
+    } catch (e) {
+      error = String(e);
+    }
+  }
+
+  /** Scroll to a message, loading older pages if needed, and highlight it. */
+  async function jump(id: string) {
+    for (let i = 0; i < 20 && !messages.some((m) => m.id === id) && hasMore; i++) await loadOlder();
+    await tick();
+    const el = document.getElementById(`msg-${id}`);
+    if (!el) {
+      error = "That message isn't here any more.";
+      return;
+    }
+    el.scrollIntoView({ block: "center", behavior: "smooth" });
+    flashId = id;
+    setTimeout(() => flashId === id && (flashId = ""), 1600);
   }
 
   function upsert(m: Message) {
@@ -153,18 +207,6 @@
     if (picked) await send_paths(Array.isArray(picked) ? picked : [picked]);
   }
 
-  function onKey(e: KeyboardEvent) {
-    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
-      e.preventDefault();
-      send();
-    }
-  }
-
-  function autosize() {
-    if (!input) return;
-    input.style.height = "auto";
-    input.style.height = Math.min(input.scrollHeight, 160) + "px";
-  }
 
   async function toggleVerified() {
     try {
@@ -205,9 +247,19 @@
       }
       if (stick) await toBottom();
     }).then((u) => unlisten.push(u));
+    onChatRead((e) => {
+      if (e.peer_id !== peer.id) return;
+      messages = messages.map((m) => (m.outgoing && m.status === "sent" && m.ts <= e.ts ? { ...m, status: "read" } : m));
+    }).then((u) => unlisten.push(u));
+    onTyping((e) => {
+      if (e.peer_id === peer.id && !e.group_id) typingUntil = Date.now() + 5000;
+    }).then((u) => unlisten.push(u));
+    const clockTimer = setInterval(() => (now = Date.now()), 1000);
+    unlisten.push(() => clearInterval(clockTimer));
     onMessage(async (m) => {
       if (m.peer_id !== peer.id) return;
       const stick = nearBottom();
+      if (!m.outgoing && !messages.some((x) => x.id === m.id)) typingUntil = 0;
       upsert(m);
       if (!m.outgoing && document.hasFocus()) {
         await markRead(peer.id);
@@ -238,6 +290,8 @@
   );
 </script>
 
+<svelte:window onkeydown={(e) => { if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") { e.preventDefault(); showSearch = true; } }} />
+
 <section class="chat">
   <header>
     <Avatar id={peer.id} online={peer.online} presence={peer.presence} size={38} />
@@ -265,9 +319,17 @@
       <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="3" width="20" height="14" rx="2" /><path d="M8 21h8M12 17v4" /></svg>
       {choosing ? "Choosing…" : "Share screen"}
     </button>
+    <button class="ghost icon-btn" class:active={showSearch} onclick={() => (showSearch = !showSearch)} title="Search this chat (Ctrl+F)" aria-label="Search this chat">
+      <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7" /><path d="M21 21l-4.3-4.3" /></svg>
+    </button>
     <MuteButton {muted} onToggle={onToggleMute} />
     <button class="ghost" class:active={showInfo} onclick={() => (showInfo = !showInfo)}>Details</button>
   </header>
+
+  {#if showSearch}
+    <ChatSearch search={async (q) => (await searchMessages(peer.id, q)).map((m) => ({ id: m.id, ts: m.ts, who: nameFor(m), text: shownText(m) }))}
+      onPick={(id) => jump(id)} onClose={() => (showSearch = false)} />
+  {/if}
 
   {#if showInfo}
     <div class="info">
@@ -310,19 +372,22 @@
         <FileCard t={item.t} peerName={peer.name} onError={(e) => (error = e)} />
       {:else}
       {@const m = item.m}
-      <div class="row" class:out={m.outgoing}>
-        <div class="bubble" class:pending={m.status === "pending"}>
-          <div class="text">{m.text}</div>
-          <div class="meta">
-            {clock(m.ts)}
-            {#if m.outgoing}
-              <span title={m.status === "sent" ? "Delivered" : "Waiting to be delivered"}>
-                {m.status === "sent" ? "✓" : "🕓"}
-              </span>
-            {/if}
-          </div>
-        </div>
-      </div>
+      {@const r = m.reply_to ? messages.find((x) => x.id === m.reply_to) : null}
+      <MessageBubble id={m.id} outgoing={m.outgoing} text={shownText(m)} deleted={m.deleted} edited={m.edited_text !== null}
+        reactions={m.reactions} pending={m.status === "pending"} flash={flashId === m.id}
+        reply={m.reply_to ? { id: m.reply_to, name: r ? nameFor(r) : "", text: r ? (r.deleted ? "Deleted message" : shownText(r)) : "" } : null}
+        nameOf={(id) => (id === peer.id ? peer.name : "You")} onReply={() => startReply(m)} onReact={(e, on) => reactTo(m, e, on)}
+        onEdit={m.outgoing ? () => startEdit(m) : undefined} onDelete={m.outgoing ? () => remove(m) : undefined} onJump={jump}>
+        {#snippet meta()}
+          {clock(m.ts)}
+          {#if m.outgoing}
+            <span class="tick" class:read={m.status === "read"}
+              title={m.status === "read" ? "Read" : m.status === "sent" ? "Delivered" : "Waiting to be delivered"}>
+              {m.status === "read" ? "✓✓" : m.status === "sent" ? "✓" : "🕓"}
+            </span>
+          {/if}
+        {/snippet}
+      </MessageBubble>
       {/if}
     {/each}
   </div>
@@ -338,22 +403,12 @@
   {/if}
   {#if error}<div class="error small">{error}</div>{/if}
 
-  <form class="composer" onsubmit={(e) => { e.preventDefault(); send(); }}>
-    <button type="button" class="attach" title="Send files" aria-label="Send files" onclick={pickFiles}>
-      <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2">
-        <path d="M21.4 11.1 12.2 20.3a6 6 0 0 1-8.5-8.5l9.2-9.2a4 4 0 0 1 5.7 5.7l-9.2 9.2a2 2 0 0 1-2.8-2.8l8.5-8.5" />
-      </svg>
-    </button>
-    <textarea
-      bind:this={input}
-      bind:value={text}
-      rows="1"
-      placeholder={`Message ${peer.name}`}
-      onkeydown={onKey}
-      oninput={autosize}
-    ></textarea>
-    <button type="submit" class="primary" disabled={!text.trim()}>Send</button>
-  </form>
+  {#if typingUntil > now}
+    <div class="typing small muted"><span class="dots"><i></i><i></i><i></i></span>{peer.name} is typing…</div>
+  {/if}
+  <Composer bind:this={composer} scope={{ peerId: peer.id }} placeholder={`Message ${peer.name}`} bind:reply bind:editing
+    onSend={send} onSaveEdit={(id, t) => editMessage({ peerId: peer.id }, id, t)} onFiles={send_paths} onPickFiles={pickFiles}
+    onEditLast={editLast} onError={(e) => (error = e)} />
 </section>
 
 <style>
@@ -365,8 +420,6 @@
   }
   .call { display: flex; align-items: center; gap: 6px; }
   .call:disabled { opacity: 0.5; }
-  .attach { border: 0; background: none; color: var(--muted); padding: 8px; border-radius: 8px; display: grid; }
-  .attach:hover { background: var(--accent-soft); color: var(--accent); }
   header { display: flex; align-items: center; gap: 12px; padding: 12px 20px; border-bottom: 1px solid var(--line); background: var(--panel); }
   .who { flex: 1; min-width: 0; }
   .name { font-weight: 600; font-size: 15px; display: flex; align-items: center; gap: 8px; }
@@ -380,25 +433,22 @@
   .info dl { margin: 0 0 10px; }
   .info p { margin: 0 0 10px; max-width: 560px; }
 
-  .messages { flex: 1; overflow-y: auto; padding: 16px 20px; display: flex; flex-direction: column; gap: 4px; }
+  .messages { flex: 1; overflow-y: auto; padding: 16px 20px; display: flex; flex-direction: column; gap: 6px; }
+  .tick { letter-spacing: -2px; }
+  .tick.read { color: #8fd3ff; font-weight: 700; }
+  .icon-btn { display: grid; place-items: center; padding: 6px 9px; }
+  .typing { padding: 4px 20px; display: flex; align-items: center; gap: 8px; }
+  .dots { display: inline-flex; gap: 3px; }
+  .dots i { width: 5px; height: 5px; border-radius: 50%; background: var(--muted); animation: blink 1.2s infinite; }
+  .dots i:nth-child(2) { animation-delay: 0.2s; }
+  .dots i:nth-child(3) { animation-delay: 0.4s; }
+  @keyframes blink { 0%, 60%, 100% { opacity: 0.25; } 30% { opacity: 1; } }
+  @media (prefers-reduced-motion: reduce) { .dots i { animation: none; } }
   .empty { margin: auto; }
   .older { align-self: center; margin-bottom: 8px; }
   .day { align-self: center; margin: 12px 0 6px; }
-  .row { display: flex; }
-  .row.out { justify-content: flex-end; }
-  .bubble {
-    max-width: min(70%, 560px); padding: 7px 11px 5px; border-radius: 14px;
-    background: var(--panel); border: 1px solid var(--line);
-  }
-  .row.out .bubble { background: var(--accent); color: #fff; border-color: var(--accent); }
-  .bubble.pending { opacity: 0.7; }
-  .text { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.4; }
-  .meta { font-size: 11px; opacity: 0.7; text-align: right; margin-top: 2px; display: flex; gap: 4px; justify-content: flex-end; }
 
   .queued { padding: 6px 20px; color: var(--muted); background: var(--panel); border-top: 1px solid var(--line); }
   .error { padding: 6px 20px; color: var(--err); }
 
-  .composer { display: flex; gap: 8px; align-items: flex-end; padding: 12px 20px; border-top: 1px solid var(--line); background: var(--panel); }
-  .composer textarea { flex: 1; resize: none; font-family: inherit; font-size: 14px; max-height: 160px; line-height: 1.4; }
-  .primary:disabled { opacity: 0.5; }
 </style>

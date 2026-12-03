@@ -105,6 +105,13 @@ export interface Settings {
   tray_hint_shown: boolean;
   /** Peer or group ids whose notifications are muted. */
   muted_chats: string[];
+  /** Tell people when I read their messages (off: I don't see theirs either). */
+  send_receipts: boolean;
+  send_typing: boolean;
+  auto_accept_images: boolean;
+  auto_images_mb: number;
+  inline_images: boolean;
+  show_reactions: boolean;
 }
 
 /** How others see me right now (the chosen presence, or away after no input). */
@@ -237,15 +244,33 @@ export interface AudioDevice {
   default: boolean;
 }
 
+/** Who reacted to a message with one emoji (device ids, mine included). */
+export interface Reaction {
+  emoji: string;
+  by: string[];
+}
+
 export interface Message {
   id: string;
   peer_id: string;
   outgoing: boolean;
   text: string;
   ts: number;
-  status: "pending" | "sent" | "received";
+  /** "read": they saw it (only with read receipts on both sides). */
+  status: "pending" | "sent" | "read" | "received";
   read: boolean;
+  /** The message this answers ("" = none). */
+  reply_to: string;
+  /** The text after the last edit (null = never edited). */
+  edited_text: string | null;
+  edited_ts: number;
+  deleted: boolean;
+  reactions: Reaction[];
 }
+
+/** What a message says now (after edits). */
+export const shownText = (m: { text: string; edited_text: string | null; deleted: boolean }) =>
+  m.deleted ? "" : m.edited_text ?? m.text;
 
 export type TransferStatus = "pending" | "offered" | "transferring" | "done" | "declined" | "canceled" | "failed";
 
@@ -295,7 +320,42 @@ export const backupIdentity = (path: string) => invoke<void>("backup_identity", 
 export const restoreIdentity = (path: string) => invoke<void>("restore_identity", { path });
 export const getMessages = (peerId: string, beforeTs?: number) =>
   invoke<Message[]>("get_messages", { peerId, beforeTs: beforeTs ?? null });
-export const sendMessage = (peerId: string, text: string) => invoke<Message>("send_message", { peerId, text });
+export const sendMessage = (peerId: string, text: string, replyTo: string | null = null) =>
+  invoke<Message>("send_message", { peerId, text, replyTo });
+
+/** Where a message lives: a 1:1 chat or a group. */
+export type ChatScope = { peerId: string; groupId?: undefined } | { groupId: string; peerId?: undefined };
+const scopeArgs = (c: ChatScope) => ({ peerId: c.peerId ?? null, groupId: c.groupId ?? null });
+export const editMessage = (c: ChatScope, id: string, text: string) => invoke<void>("edit_message", { ...scopeArgs(c), id, text });
+export const deleteMessage = (c: ChatScope, id: string) => invoke<void>("delete_message", { ...scopeArgs(c), id });
+export const react = (c: ChatScope, id: string, emoji: string, on: boolean) => invoke<void>("react", { ...scopeArgs(c), id, emoji, on });
+export const sendTyping = (c: ChatScope) => invoke<void>("typing", scopeArgs(c));
+export const searchMessages = (peerId: string, query: string) => invoke<Message[]>("search_messages", { peerId, query });
+export const searchGroupMessages = (groupId: string, query: string) => invoke<GroupMessage[]>("search_group_messages", { groupId, query });
+/** Keep pasted picture bytes as a file; returns its path (send it with sendFiles). */
+export const savePasted = (name: string, data: Uint8Array) => invoke<string>("save_pasted", { name, data: Array.from(data) });
+export const onChatRead = (cb: (e: { peer_id: string; ts: number }) => void) =>
+  listen<{ peer_id: string; ts: number }>("chat-read", (e) => cb(e.payload));
+export const onTyping = (cb: (e: { peer_id: string; group_id: string | null }) => void) =>
+  listen<{ peer_id: string; group_id: string | null }>("typing", (e) => cb(e.payload));
+
+const pictureUrls = new Map<string, Promise<string | null>>();
+/** A sent or received picture as an object URL (null if it can't be shown). */
+export function pictureUrl(peerId: string, id: string): Promise<string | null> {
+  const key = `${peerId}/${id}`;
+  let p = pictureUrls.get(key);
+  if (!p) {
+    p = invoke<ArrayBuffer>("picture", { peerId, id })
+      .then((b) => URL.createObjectURL(new Blob([b])))
+      .catch(() => {
+        pictureUrls.delete(key);
+        return null;
+      });
+    pictureUrls.set(key, p);
+  }
+  return p;
+}
+export const isPicture = (name: string) => /\.(png|jpe?g|gif|webp|bmp)$/i.test(name);
 export const markRead = (peerId: string) => invoke<void>("mark_read", { peerId });
 export const setVerified = (peerId: string, verified: boolean) => invoke<void>("set_verified", { peerId, verified });
 
@@ -542,7 +602,7 @@ export const onTransfer = (cb: (t: Transfer) => void): Promise<UnlistenFn> =>
 
 // Status order, so a late, older update can't move an item backwards.
 // (The "delivered" event can arrive before the reply to the send call that created it.)
-const messageRank: Record<Message["status"], number> = { pending: 0, sent: 1, received: 1 };
+const messageRank: Record<Message["status"], number> = { pending: 0, sent: 1, read: 2, received: 1 };
 const transferRank: Record<TransferStatus, number> = {
   pending: 0, offered: 1, transferring: 2, done: 3, declined: 3, canceled: 3, failed: 3,
 };
@@ -647,6 +707,13 @@ export interface GroupMessage {
   /** Outgoing: members it was sent to, and how many still haven't got it. */
   recipients: number;
   pending: number;
+  reply_to: string;
+  /** Members it mentions (device ids). */
+  mentions: string[];
+  edited_text: string | null;
+  edited_ts: number;
+  deleted: boolean;
+  reactions: Reaction[];
 }
 
 export const getGroups = () => invoke<Group[]>("get_groups");
@@ -664,8 +731,8 @@ export const renameGroup = (groupId: string, name: string) => invoke<Group>("ren
 export const leaveGroup = (groupId: string) => invoke<Group>("leave_group", { groupId });
 export const getGroupMessages = (groupId: string, beforeTs?: number) =>
   invoke<GroupMessage[]>("get_group_messages", { groupId, beforeTs: beforeTs ?? null });
-export const sendGroupMessage = (groupId: string, text: string) =>
-  invoke<GroupMessage>("send_group_message", { groupId, text });
+export const sendGroupMessage = (groupId: string, text: string, replyTo: string | null = null, mentions: string[] = []) =>
+  invoke<GroupMessage>("send_group_message", { groupId, text, replyTo, mentions });
 export const sendGroupFiles = (groupId: string, paths: string[]) =>
   invoke<Transfer[]>("send_group_files", { groupId, paths });
 export const getGroupTransfers = (groupId: string) => invoke<Transfer[]>("get_group_transfers", { groupId });

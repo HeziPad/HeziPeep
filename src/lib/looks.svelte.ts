@@ -12,7 +12,10 @@ export const looks = $state<{
   me: string;
   /** Setting: show other people's pictures (off = initials). */
   showPictures: boolean;
-}>({ byId: {}, me: "", showPictures: true });
+  /** Settings: pictures shown in chats, emoji reactions shown. */
+  inlineImages: boolean;
+  showReactions: boolean;
+}>({ byId: {}, me: "", showPictures: true, inlineImages: true, showReactions: true });
 
 export function setLooks(entries: { id: string; name: string; color?: string; avatar?: string }[]) {
   for (const e of entries) {

@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { acceptTransfer, cancelTransfer, clock, openTransfer, size, type Transfer } from "$lib/api";
+  import { acceptTransfer, cancelTransfer, clock, isPicture, openTransfer, pictureUrl, size, type Transfer } from "$lib/api";
+  import { looks } from "$lib/looks.svelte";
 
   /** `statusText` and `onCancel` replace the defaults (used for a file sent to a whole group). */
   let { t, peerName, onError, statusText, onCancel }: {
@@ -29,6 +30,19 @@
     }
   });
 
+  /** Pictures show in the chat once they're here (setting "inline_images"). */
+  let picture = $state<string | null>(null);
+  const showable = $derived(looks.inlineImages && isPicture(t.name) && t.size <= 25 << 20 && (t.outgoing ? t.status !== "canceled" : t.status === "done"));
+  $effect(() => {
+    if (!showable) {
+      picture = null;
+      return;
+    }
+    let live = true;
+    pictureUrl(t.peer_id, t.id).then((u) => live && (picture = u));
+    return () => (live = false);
+  });
+
   async function run(f: () => Promise<void>) {
     try {
       await f();
@@ -39,6 +53,13 @@
 </script>
 
 <div class="row" class:out={t.outgoing}>
+  {#if picture}
+    <button type="button" class="pic" title={`${t.name} · ${size(t.size)} · ${clock(t.ts)} — click to open`}
+      onclick={() => run(() => openTransfer(t.peer_id, t.id, false))}>
+      <img src={picture} alt={t.name} />
+      {#if t.outgoing && t.status !== "done"}<span class="pic-status small">{statusText ?? status}</span>{/if}
+    </button>
+  {:else}
   <div class="card" class:muted-card={["declined", "canceled", "failed"].includes(t.status)}>
     <div class="top">
       <div class="icon" aria-hidden="true">
@@ -71,9 +92,13 @@
       {/if}
     </div>
   </div>
+  {/if}
 </div>
 
 <style>
+  .pic { position: relative; border: 1px solid var(--line); padding: 0; border-radius: 14px; overflow: hidden; background: var(--panel); max-width: min(320px, 70%); display: block; }
+  .pic img { display: block; max-width: 100%; max-height: 280px; object-fit: contain; }
+  .pic-status { position: absolute; left: 6px; bottom: 6px; padding: 2px 8px; border-radius: 999px; background: rgba(0, 0, 0, 0.6); color: #fff; }
   .row { display: flex; margin: 2px 0; }
   .row.out { justify-content: flex-end; }
   .card {

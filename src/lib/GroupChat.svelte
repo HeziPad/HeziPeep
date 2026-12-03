@@ -1,13 +1,16 @@
 <script lang="ts">
   import Avatar from "$lib/Avatar.svelte";
   import MuteButton from "$lib/MuteButton.svelte";
+  import MessageBubble from "$lib/MessageBubble.svelte";
+  import Composer from "$lib/Composer.svelte";
+  import ChatSearch from "$lib/ChatSearch.svelte";
   import { onMount, tick } from "svelte";
   import { ask, open } from "@tauri-apps/plugin-dialog";
   import { getCurrentWebview } from "@tauri-apps/api/webview";
   import FileCard from "$lib/FileCard.svelte";
   import CallLogLine from "$lib/CallLogLine.svelte";
   import {
-    olderVersion, getCallLog, onCallLog, type CallLogEntry, getMessageWaiting, removeGroupMember, seen, cancelTransfer, joinGroupCall, startGroupShare, type CallView, type GroupCall, clock, day, getGroupMessages, getGroupTransfers, leaveGroup, markGroupRead, mergeGroupMessage,
+    deleteMessage, editMessage, onTyping, react, searchGroupMessages, shownText, olderVersion, getCallLog, onCallLog, type CallLogEntry, getMessageWaiting, removeGroupMember, seen, cancelTransfer, joinGroupCall, startGroupShare, type CallView, type GroupCall, clock, day, getGroupMessages, getGroupTransfers, leaveGroup, markGroupRead, mergeGroupMessage,
     mergeTransfer, onGroupMessage, onTransfer, renameGroup, sendGroupFiles, sendGroupMessage, size, type Group,
     type GroupMessage, type Peer, type SelfInfo, type Transfer,
   } from "$lib/api";
@@ -59,12 +62,19 @@
   let dragging = $state(false);
   let hasMore = $state(false);
   let loading = $state(false);
-  let text = $state("");
   let error = $state("");
   let showInfo = $state(false);
+  let showSearch = $state(false);
   let newName = $state("");
   let scroller: HTMLDivElement | undefined = $state();
-  let input: HTMLTextAreaElement | undefined = $state();
+  let composer: Composer | undefined = $state();
+  let reply = $state<{ id: string; name: string; text: string } | null>(null);
+  let editing = $state<{ id: string; text: string } | null>(null);
+  /** Who is typing, until when. */
+  let typing = $state<Record<string, number>>({});
+  let now = $state(Date.now());
+  let flashId = $state("");
+  const typingNames = $derived(Object.entries(typing).filter(([, t]) => t > now).map(([id]) => nameOf(id)));
 
   const PAGE = 100;
 
@@ -126,25 +136,70 @@
       messages = [];
       transfers = [];
       callLog = [];
-      text = "";
+      reply = null;
+      editing = null;
+      typing = {};
       showInfo = false;
+      showSearch = false;
       load(id);
-      input?.focus();
+      composer?.focus();
     }
   });
 
-  async function send() {
-    const t = text.trim();
-    if (!t) return;
+  async function send(t: string, mentions: string[]) {
     error = "";
+    messages = mergeGroupMessage(messages, await sendGroupMessage(group.id, t, reply?.id ?? null, mentions));
+    await toBottom();
+  }
+
+  const scope = $derived({ groupId: group.id });
+  /** Members I can @mention: joined, not me, by their current name. */
+  const mentionable = $derived(group.members.filter((m) => m.joined && m.id !== me?.id).map((m) => ({ id: m.id, name: peerOf(m.id)?.name ?? m.name })));
+
+  function startReply(m: GroupMessage) {
+    editing = null;
+    reply = { id: m.id, name: nameOf(m.sender), text: shownText(m) };
+  }
+
+  function startEdit(m: GroupMessage) {
+    reply = null;
+    editing = { id: m.id, text: shownText(m) };
+  }
+
+  function editLast() {
+    const m = [...messages].reverse().find((x) => x.outgoing && !x.deleted);
+    if (m) startEdit(m);
+  }
+
+  async function removeMsg(m: GroupMessage) {
+    const ok = await ask("Delete this message for everyone in the group?", { title: "Delete message", kind: "warning" });
+    if (!ok) return;
     try {
-      messages = mergeGroupMessage(messages, await sendGroupMessage(group.id, t));
-      text = "";
-      autosize();
-      await toBottom();
+      await deleteMessage(scope, m.id);
     } catch (e) {
       error = String(e);
     }
+  }
+
+  async function reactTo(m: GroupMessage, emoji: string, on: boolean) {
+    try {
+      await react(scope, m.id, emoji, on);
+    } catch (e) {
+      error = String(e);
+    }
+  }
+
+  async function jump(id: string) {
+    for (let i = 0; i < 20 && !messages.some((m) => m.id === id) && hasMore; i++) await loadOlder();
+    await tick();
+    const el = document.getElementById(`msg-${id}`);
+    if (!el) {
+      error = "That message isn't here any more.";
+      return;
+    }
+    el.scrollIntoView({ block: "center", behavior: "smooth" });
+    flashId = id;
+    setTimeout(() => flashId === id && (flashId = ""), 1600);
   }
 
   async function sendPaths(paths: string[]) {
@@ -163,18 +218,6 @@
     if (picked) await sendPaths(Array.isArray(picked) ? picked : [picked]);
   }
 
-  function onKey(e: KeyboardEvent) {
-    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
-      e.preventDefault();
-      send();
-    }
-  }
-
-  function autosize() {
-    if (!input) return;
-    input.style.height = "auto";
-    input.style.height = Math.min(input.scrollHeight, 160) + "px";
-  }
 
   async function rename() {
     error = "";
@@ -238,9 +281,15 @@
 
   onMount(() => {
     const unlisten: (() => void)[] = [];
+    onTyping((e) => {
+      if (e.group_id === group.id) typing = { ...typing, [e.peer_id]: Date.now() + 5000 };
+    }).then((u) => unlisten.push(u));
+    const clockTimer = setInterval(() => (now = Date.now()), 1000);
+    unlisten.push(() => clearInterval(clockTimer));
     onGroupMessage(async (m) => {
       if (m.group_id !== group.id) return;
       const stick = nearBottom();
+      if (!m.outgoing && typing[m.sender] && !messages.some((x) => x.id === m.id)) typing = { ...typing, [m.sender]: 0 };
       messages = mergeGroupMessage(messages, m);
       if (!m.outgoing && document.hasFocus()) {
         await markGroupRead(group.id);
@@ -340,6 +389,8 @@
   }
 </script>
 
+<svelte:window onkeydown={(e) => { if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") { e.preventDefault(); showSearch = true; } }} />
+
 <section class="chat">
   <header>
     <Avatar id={group.id} group size={38} />
@@ -368,6 +419,9 @@
       <button class="ghost" onclick={onAddPeople}>Add people</button>
     {/if}
     <button class="ghost" class:active={showInfo} onclick={() => { showInfo = !showInfo; newName = group.name; }}>Details</button>
+    <button class="ghost icon-btn" class:active={showSearch} onclick={() => (showSearch = !showSearch)} title="Search this group (Ctrl+F)" aria-label="Search this group">
+      <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7" /><path d="M21 21l-4.3-4.3" /></svg>
+    </button>
     <MuteButton {muted} onToggle={onToggleMute} />
   </header>
 
@@ -377,6 +431,11 @@
       Call in progress with {groupCall.participants.map(nameOf).join(", ")}
       <button class="link" disabled={joining || blocked} onclick={joinCall}>Join</button>
     </div>
+  {/if}
+
+  {#if showSearch}
+    <ChatSearch search={async (q) => (await searchGroupMessages(group.id, q)).map((m) => ({ id: m.id, ts: m.ts, who: nameOf(m.sender), text: shownText(m) }))}
+      onPick={(id) => jump(id)} onClose={() => (showSearch = false)} />
   {/if}
 
   {#if showInfo}
@@ -431,22 +490,28 @@
           onError={(e) => (error = e)} />
       {:else}
       {@const m = item.m}
-      <div class="row" class:out={m.outgoing}>
-        <div class="bubble" class:pending={m.outgoing && m.pending === m.recipients && m.recipients > 0}>
-          {#if showSender(i)}<div class="sender">{nameOf(m.sender)}</div>{/if}
-          <div class="text">{m.text}</div>
-          <div class="meta">
-            {clock(m.ts)}
-            {#if m.outgoing}
-              {@const d = delivery(m)}
-              {#if m.pending > 0}
-                <button class="mark" title={`${d.title} — click to see who it's waiting for`} onclick={() => showWaiting(m)}>{d.mark}</button>
-              {:else}
-                <span title={d.title}>{d.mark}</span>
-              {/if}
+      {@const r = m.reply_to ? messages.find((x) => x.id === m.reply_to) : null}
+      <MessageBubble id={m.id} outgoing={m.outgoing} text={shownText(m)} deleted={m.deleted} edited={m.edited_text !== null}
+        reactions={m.reactions} pending={m.outgoing && m.pending === m.recipients && m.recipients > 0} flash={flashId === m.id}
+        sender={showSender(i) ? nameOf(m.sender) : null}
+        mentionNames={[...mentionable.map((x) => x.name), me?.name ?? ""]} mentionsMe={!!me && m.mentions.includes(me.id)}
+        reply={m.reply_to ? { id: m.reply_to, name: r ? nameOf(r.sender) : "", text: r ? (r.deleted ? "Deleted message" : shownText(r)) : "" } : null}
+        {nameOf} onReply={() => startReply(m)} onReact={(e, on) => reactTo(m, e, on)}
+        onEdit={m.outgoing && group.joined ? () => startEdit(m) : undefined} onDelete={m.outgoing && group.joined ? () => removeMsg(m) : undefined} onJump={jump}>
+        {#snippet meta()}
+          {clock(m.ts)}
+          {#if m.outgoing}
+            {@const d = delivery(m)}
+            {#if m.pending > 0}
+              <button class="mark" title={`${d.title} — click to see who it's waiting for`} onclick={() => showWaiting(m)}>{d.mark}</button>
+            {:else}
+              <span title={d.title}>{d.mark}</span>
             {/if}
-          </div>
-          {#if m.outgoing && waiting?.id === m.id}
+          {/if}
+        {/snippet}
+      </MessageBubble>
+      {#if m.outgoing && waiting?.id === m.id}
+        <div class="row out">
             <div class="waiting small" role="dialog" aria-label="Waiting for">
               {#if waiting.peers.length === 0}
                 Delivered to everyone.
@@ -460,9 +525,8 @@
                 {/each}
               {/if}
             </div>
-          {/if}
         </div>
-      </div>
+      {/if}
       {/if}
     {/each}
   </div>
@@ -474,22 +538,13 @@
   {#if error}<div class="error small">{error}</div>{/if}
 
   {#if group.joined}
-    <form class="composer" onsubmit={(e) => { e.preventDefault(); send(); }}>
-      <button type="button" class="attach" title="Send files" aria-label="Send files" onclick={pickFiles}>
-        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2">
-          <path d="M21.4 11.1 12.2 20.3a6 6 0 0 1-8.5-8.5l9.2-9.2a4 4 0 0 1 5.7 5.7l-9.2 9.2a2 2 0 0 1-2.8-2.8l8.5-8.5" />
-        </svg>
-      </button>
-      <textarea
-        bind:this={input}
-        bind:value={text}
-        rows="1"
-        placeholder={`Message ${group.name}`}
-        onkeydown={onKey}
-        oninput={autosize}
-      ></textarea>
-      <button type="submit" class="primary" disabled={!text.trim()}>Send</button>
-    </form>
+    {#if typingNames.length}
+      <div class="typing small muted"><span class="dots"><i></i><i></i><i></i></span>
+        {typingNames.length === 1 ? `${typingNames[0]} is typing…` : typingNames.length === 2 ? `${typingNames[0]} and ${typingNames[1]} are typing…` : "Several people are typing…"}</div>
+    {/if}
+    <Composer bind:this={composer} {scope} placeholder={`Message ${group.name}`} members={mentionable} bind:reply bind:editing
+      onSend={send} onSaveEdit={(id, t) => editMessage(scope, id, t)} onFiles={sendPaths} onPickFiles={pickFiles}
+      onEditLast={editLast} onError={(e) => (error = e)} />
   {/if}
 </section>
 
@@ -522,21 +577,20 @@
   }
   .wrow { display: flex; justify-content: space-between; gap: 10px; align-items: baseline; }
 
-  .messages { flex: 1; overflow-y: auto; padding: 16px 20px; display: flex; flex-direction: column; gap: 4px; }
+  .messages { flex: 1; overflow-y: auto; padding: 16px 20px; display: flex; flex-direction: column; gap: 6px; }
+  .icon-btn { display: grid; place-items: center; padding: 6px 9px; }
+  .typing { padding: 4px 20px; display: flex; align-items: center; gap: 8px; }
+  .dots { display: inline-flex; gap: 3px; }
+  .dots i { width: 5px; height: 5px; border-radius: 50%; background: var(--muted); animation: blink 1.2s infinite; }
+  .dots i:nth-child(2) { animation-delay: 0.2s; }
+  .dots i:nth-child(3) { animation-delay: 0.4s; }
+  @keyframes blink { 0%, 60%, 100% { opacity: 0.25; } 30% { opacity: 1; } }
+  @media (prefers-reduced-motion: reduce) { .dots i { animation: none; } }
   .empty { margin: auto; }
   .older { align-self: center; margin-bottom: 8px; }
   .day { align-self: center; margin: 12px 0 6px; }
   .row { display: flex; }
   .row.out { justify-content: flex-end; }
-  .bubble {
-    max-width: min(70%, 560px); padding: 7px 11px 5px; border-radius: 14px;
-    background: var(--panel); border: 1px solid var(--line);
-  }
-  .row.out .bubble { background: var(--accent); color: #fff; border-color: var(--accent); }
-  .bubble.pending { opacity: 0.7; }
-  .sender { font-size: 12px; font-weight: 600; color: var(--accent); margin-bottom: 2px; }
-  .text { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.4; }
-  .meta { font-size: 11px; opacity: 0.7; text-align: right; margin-top: 2px; display: flex; gap: 4px; justify-content: flex-end; }
 
   .error { padding: 6px 20px; color: var(--err); }
   .file-from { margin: 6px 0 -2px 4px; }
@@ -545,9 +599,4 @@
     background: color-mix(in srgb, var(--accent) 10%, var(--bg)); display: grid; place-items: center;
     font-weight: 600; color: var(--accent); pointer-events: none;
   }
-  .attach { border: 0; background: none; color: var(--muted); padding: 8px; border-radius: 8px; display: grid; }
-  .attach:hover { background: var(--accent-soft); color: var(--accent); }
-  .composer { display: flex; gap: 8px; align-items: flex-end; padding: 12px 20px; border-top: 1px solid var(--line); background: var(--panel); }
-  .composer textarea { flex: 1; resize: none; font-family: inherit; font-size: 14px; max-height: 160px; line-height: 1.4; }
-  .primary:disabled { opacity: 0.5; }
 </style>

@@ -12,6 +12,7 @@
   import UpdateBar from "$lib/UpdateBar.svelte";
   import Avatar from "$lib/Avatar.svelte";
   import Welcome from "$lib/Welcome.svelte";
+  import QuickSwitcher from "$lib/QuickSwitcher.svelte";
   import ProfileDialog from "$lib/ProfileDialog.svelte";
   import StatusMenu from "$lib/StatusMenu.svelte";
   import { looks, setLooks } from "$lib/looks.svelte";
@@ -38,6 +39,7 @@
   /** Calls going on in my groups that I'm not in. */
   let groupCalls = $state<GroupCall[]>([]);
   let selectedGroupId = $state<string | null>(null);
+  let switcher = $state(false);
   /** "new" = create a group; a group = add people to it. */
   let groupDialog = $state<"new" | Group | null>(null);
   let editingProfile = $state(false);
@@ -49,9 +51,19 @@
   const chatOnScreen = (id: string) =>
     document.hasFocus() && !showSettings && (selectedId === id || selectedGroupId === id);
 
+  /** Messages already announced (edits and reactions send the message again). */
+  const announced = new Set<string>();
+  function firstTime(key: string) {
+    if (announced.has(key)) return false;
+    if (announced.size > 5000) announced.clear();
+    announced.add(key);
+    return true;
+  }
+
   type NotifyKind = "notify_messages" | "notify_groups" | "notify_files" | "notify_calls";
   /** Show a desktop notification if the settings allow it and the chat isn't on screen. */
-  function popUp(kind: NotifyKind, chat: { peer_id?: string; group_id?: string }, title: string, body: string, urgent = false) {
+  /** `mention`: they named me, so it shows even in a muted group. */
+  function popUp(kind: NotifyKind, chat: { peer_id?: string; group_id?: string }, title: string, body: string, urgent = false, mention = false) {
     const s = settings;
     const chatId = chat.group_id ?? chat.peer_id ?? "";
     if (!s || s.presence === "busy") return;
@@ -59,7 +71,7 @@
     if (s.flash_taskbar && !document.hasFocus()) {
       getCurrentWindow().requestUserAttention(urgent ? UserAttentionType.Critical : UserAttentionType.Informational).catch(() => {});
     }
-    if (!s.notifications || !s[kind] || s.muted_chats.includes(chatId)) return;
+    if (!s.notifications || (!s[kind] && !mention) || (s.muted_chats.includes(chatId) && !mention)) return;
     if (urgent && document.hasFocus()) return; // the ringing dialog is already in front of them
     notify(title, body, chat, urgent).catch(() => {});
   }
@@ -93,6 +105,8 @@
     const root = document.documentElement;
     root.dataset.theme = settings?.theme ?? "system";
     looks.showPictures = settings?.show_pictures ?? true;
+    looks.inlineImages = settings?.inline_images ?? true;
+    looks.showReactions = settings?.show_reactions ?? true;
     if (me && (settings?.accent_from_color ?? true)) {
       root.style.setProperty("--user-color", colorOf(me.id, me.color));
       root.dataset.accent = "user";
@@ -253,13 +267,16 @@
       unlisten.push(await onGroupMessage((m) => {
         if (m.outgoing || m.read) return;
         refreshGroups();
-        popUp("notify_groups", { group_id: m.group_id }, `${nameOf(m.sender)} in ${groupName(m.group_id)}`,
-          settings?.notify_preview ? m.text : "New message");
+        if (!firstTime(`g/${m.group_id}/${m.id}`) || m.deleted) return;
+        const mention = !!me && m.mentions.includes(me.id);
+        popUp("notify_groups", { group_id: m.group_id }, `${nameOf(m.sender)} ${mention ? "mentioned you" : ""} in ${groupName(m.group_id)}`.replace("  ", " "),
+          settings?.notify_preview ? m.text : mention ? "You were mentioned" : "New message", false, mention);
       }));
       // New messages change unread counts.
       unlisten.push(await onMessage((m) => {
         if (m.outgoing || m.read) return;
         refreshPeers();
+        if (!firstTime(`p/${m.peer_id}/${m.id}`) || m.deleted) return;
         popUp("notify_messages", { peer_id: m.peer_id }, nameOf(m.peer_id), settings?.notify_preview ? m.text : "New message");
       }));
       // File offers count as unread until answered.
@@ -283,6 +300,8 @@
     };
   });
 </script>
+
+<svelte:window onkeydown={(e) => { if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") { e.preventDefault(); switcher = !switcher; } }} />
 
 <div class="app">
   <aside>
@@ -401,7 +420,7 @@
         <Chat peer={selected} {me} muted={settings?.muted_chats.includes(selected.id) ?? false} onToggleMute={() => toggleMute(selected.id)} canCall={!(calls.active && calls.held)} sharing={shares.some((s) => s.outgoing)} onChange={refreshPeers} />
       {:else}
         <div class="placeholder muted">
-          {peers.length ? "Pick a computer on the left to start chatting." : "Other computers running HeziPeep will appear on the left."}
+          {peers.length ? "Pick a computer on the left to start chatting, or press Ctrl+K to jump to anyone." : "Other computers running HeziPeep will appear on the left."}
         </div>
       {/if}
     </div>
@@ -427,6 +446,10 @@
   {/if}
   {#if me && settings && !settings.onboarded}
     <Welcome {me} {settings} onDone={profileSaved} />
+  {/if}
+  {#if switcher}
+    <QuickSwitcher {peers} {groups} onClose={() => (switcher = false)}
+      onPick={(kind, id) => { switcher = false; if (kind === "peer") selectPeer(id); else selectGroup(id); }} />
   {/if}
   {#if toast}
     <div class="toast" role="status">{toast}</div>

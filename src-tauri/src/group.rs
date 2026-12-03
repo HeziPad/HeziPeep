@@ -75,6 +75,12 @@ pub struct SignedMsg {
     /// The author's Ed25519 public key (hex); its hash is the sender's device id.
     pub pk: String,
     pub sig: String,
+    /// The message this answers and the members it mentions. Not signed (old versions verify
+    /// only the fields above): someone passing it on could change which message a reply quotes.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reply_to: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mentions: Vec<String>,
 }
 
 fn signed_bytes(group_id: &str, id: &str, sender: &str, ts: i64, text: &str) -> Vec<u8> {
@@ -97,6 +103,8 @@ fn to_signed(m: &GroupMessage) -> Option<SignedMsg> {
         text: m.text.clone(),
         pk: hex::encode(m.pk.as_ref()?),
         sig: hex::encode(m.sig.as_ref()?),
+        reply_to: m.reply_to.clone(),
+        mentions: m.mentions.clone(),
     })
 }
 
@@ -110,6 +118,11 @@ fn verify(group_id: &str, m: &SignedMsg) -> Option<(Vec<u8>, Vec<u8>)> {
     let key = VerifyingKey::from_bytes(&pk).ok()?;
     key.verify(&signed_bytes(group_id, &m.id, &m.sender, m.ts, &m.text), &Signature::from_bytes(&sig)).ok()?;
     Some((pk.to_vec(), sig.to_vec()))
+}
+
+/// A message id someone refers to (reply, edit, reaction).
+pub fn valid_ref(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 fn digest(ids: &[String]) -> String {
@@ -630,7 +643,7 @@ impl Groups {
         self.save_and_announce(&g)
     }
 
-    pub fn send(&self, group_id: &str, text: &str) -> Result<GroupMessage> {
+    pub fn send(&self, group_id: &str, text: &str, reply_to: Option<String>, mentions: Vec<String>) -> Result<GroupMessage> {
         let text = text.trim_end();
         if text.trim().is_empty() {
             bail!("Message is empty.");
@@ -657,6 +670,9 @@ impl Groups {
             pending: recipients.len() as u32,
             pk: Some(self.0.key.verifying_key().to_bytes().to_vec()),
             sig: Some(sig.to_bytes().to_vec()),
+            reply_to: reply_to.filter(|r| valid_ref(r)).unwrap_or_default(),
+            mentions: mentions.into_iter().filter(|id| g.members.iter().any(|m| &m.id == id)).collect(),
+            ..Default::default()
         };
         self.0.store.insert_group_message(&m, &recipients)?;
         (self.0.on_message)(&m);
@@ -755,6 +771,9 @@ impl Groups {
                 pending: 0,
                 pk: Some(pk),
                 sig: Some(sig),
+                reply_to: if valid_ref(&sm.reply_to) { sm.reply_to } else { String::new() },
+                mentions: sm.mentions.into_iter().filter(|m| crate::protocol::valid_id(m)).take(50).collect(),
+                ..Default::default()
             };
             match self.0.store.insert_group_message(&m, &[]) {
                 Ok(true) => {
@@ -831,6 +850,7 @@ impl Groups {
             pending: 0,
             pk: None,
             sig: None,
+            ..Default::default()
         };
         match self.0.store.insert_group_message(&m, &[]) {
             Ok(true) => {

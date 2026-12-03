@@ -75,6 +75,17 @@ pub struct Settings {
     pub tray_hint_shown: bool,
     /// Chats (peer or group ids) whose notifications are muted.
     pub muted_chats: Vec<String>,
+    /// Tell people when I read their messages (off = I don't see theirs either).
+    pub send_receipts: bool,
+    /// Show "typing…" to the other side.
+    pub send_typing: bool,
+    /// Accept pictures up to `auto_images_mb` without asking.
+    pub auto_accept_images: bool,
+    pub auto_images_mb: u32,
+    /// Show received pictures in the chat.
+    pub inline_images: bool,
+    /// Show emoji reactions under messages.
+    pub show_reactions: bool,
 }
 
 impl Default for Settings {
@@ -117,11 +128,22 @@ impl Default for Settings {
             close_to_tray: cfg!(windows),
             tray_hint_shown: false,
             muted_chats: vec![],
+            send_receipts: true,
+            send_typing: true,
+            auto_accept_images: true,
+            auto_images_mb: 10,
+            inline_images: true,
+            show_reactions: true,
         }
     }
 }
 
 impl Settings {
+    /// Pictures up to this many bytes are accepted without asking (0 = off).
+    pub fn auto_image_bytes(&self) -> u64 {
+        if self.auto_accept_images { u64::from(self.auto_images_mb) << 20 } else { 0 }
+    }
+
     pub fn load(dir: &Path) -> Self {
         let loaded = std::fs::read_to_string(dir.join(FILE))
             .ok()
@@ -190,6 +212,7 @@ impl Settings {
         }
         self.status_text = self.status_text.trim().chars().filter(|c| !c.is_control()).take(80).collect();
         self.away_minutes = self.away_minutes.clamp(1, 240);
+        self.auto_images_mb = self.auto_images_mb.clamp(1, 500);
         self.muted_chats = dedupe(self.muted_chats);
         if !matches!(self.theme.as_str(), "system" | "light" | "dark") {
             self.theme = "system".into();

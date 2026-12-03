@@ -144,6 +144,8 @@ fn apply_settings(app: &AppHandle, settings: Settings) -> CmdResult<Settings> {
     s.save(&state.dir).map_err(|e| format!("Couldn't save settings: {e}"))?;
     state.node.disc.update_settings(s.clone());
     state.node.files.set_download_dir(download_dir(&s, &state.default_downloads));
+    state.node.files.set_auto_accept_images(s.auto_image_bytes());
+    state.node.chat.set_receipts(s.send_receipts);
     state.node.screen.set_speaker(&s.output_device);
     state.node.voice.set_devices(voice::Devices {
         input: s.input_device.clone(),
@@ -313,13 +315,69 @@ async fn get_messages(state: State<'_, AppState>, peer_id: String, before_ts: Op
 }
 
 #[tauri::command]
-async fn send_message(state: State<'_, AppState>, peer_id: String, text: String) -> CmdResult<Message> {
-    state.node.chat.send(&peer_id, &text).map_err(err)
+async fn send_message(state: State<'_, AppState>, peer_id: String, text: String, reply_to: Option<String>) -> CmdResult<Message> {
+    state.node.chat.send(&peer_id, &text, reply_to).map_err(err)
 }
 
 #[tauri::command]
 async fn mark_read(state: State<'_, AppState>, peer_id: String) -> CmdResult<()> {
-    state.node.store.mark_read(&peer_id).map_err(err)
+    state.node.chat.mark_read(&peer_id).map_err(err)
+}
+
+/// Change one of my messages, 1:1 (`peer_id`) or in a group (`group_id`).
+#[tauri::command]
+async fn edit_message(state: State<'_, AppState>, peer_id: Option<String>, group_id: Option<String>, id: String, text: String) -> CmdResult<()> {
+    state.node.chat.edit(peer_id.as_deref(), group_id.as_deref(), &id, &text).map_err(err)
+}
+
+#[tauri::command]
+async fn delete_message(state: State<'_, AppState>, peer_id: Option<String>, group_id: Option<String>, id: String) -> CmdResult<()> {
+    state.node.chat.delete(peer_id.as_deref(), group_id.as_deref(), &id).map_err(err)
+}
+
+#[tauri::command]
+async fn react(state: State<'_, AppState>, peer_id: Option<String>, group_id: Option<String>, id: String, emoji: String, on: bool) -> CmdResult<()> {
+    state.node.chat.react(peer_id.as_deref(), group_id.as_deref(), &id, &emoji, on).map_err(err)
+}
+
+#[tauri::command]
+async fn typing(state: State<'_, AppState>, peer_id: Option<String>, group_id: Option<String>) -> CmdResult<()> {
+    if !state.settings.lock().unwrap().send_typing {
+        return Ok(());
+    }
+    state.node.chat.typing(peer_id.as_deref(), group_id.as_deref()).map_err(err)
+}
+
+#[tauri::command]
+async fn search_messages(state: State<'_, AppState>, peer_id: String, query: String) -> CmdResult<Vec<Message>> {
+    state.node.store.search_messages(&peer_id, &query, 200).map_err(err)
+}
+
+#[tauri::command]
+async fn search_group_messages(state: State<'_, AppState>, group_id: String, query: String) -> CmdResult<Vec<GroupMessage>> {
+    state.node.store.search_group_messages(&group_id, &query, 200).map_err(err)
+}
+
+/// Keep a pasted picture as a file so it can be sent like any other; returns its path.
+#[tauri::command]
+async fn save_pasted(state: State<'_, AppState>, name: String, data: Vec<u8>) -> CmdResult<String> {
+    let dir = state.dir.join("pasted");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let safe: String = name.chars().map(|c| if c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | ' ') { c } else { '_' }).collect();
+    let path = dir.join(if safe.trim().is_empty() { "picture.png".into() } else { safe });
+    std::fs::write(&path, data).map_err(|e| e.to_string())?;
+    Ok(path.to_string_lossy().into())
+}
+
+/// A received or sent picture, to show in the chat (at most 25 MB).
+#[tauri::command]
+async fn picture(state: State<'_, AppState>, peer_id: String, id: String) -> Result<tauri::ipc::Response, String> {
+    let path = state.node.files.path_of(&peer_id, &id).map_err(err)?;
+    let len = std::fs::metadata(&path).map_err(|_| "The file is no longer there.".to_string())?.len();
+    if len > 25 << 20 || !files::is_picture(&path.to_string_lossy()) {
+        return Err("not a picture to show".into());
+    }
+    Ok(tauri::ipc::Response::new(std::fs::read(&path).map_err(|e| e.to_string())?))
 }
 
 /// (id, name) for each peer id, named as we currently know them.
@@ -382,8 +440,14 @@ async fn get_group_messages(state: State<'_, AppState>, group_id: String, before
 }
 
 #[tauri::command]
-async fn send_group_message(state: State<'_, AppState>, group_id: String, text: String) -> CmdResult<GroupMessage> {
-    state.node.groups.send(&group_id, &text).map_err(err)
+async fn send_group_message(
+    state: State<'_, AppState>,
+    group_id: String,
+    text: String,
+    reply_to: Option<String>,
+    mentions: Option<Vec<String>>,
+) -> CmdResult<GroupMessage> {
+    state.node.groups.send(&group_id, &text, reply_to, mentions.unwrap_or_default()).map_err(err)
 }
 
 #[tauri::command]
@@ -773,6 +837,14 @@ pub fn run() {
             get_peers,
             get_settings,
             save_settings,
+            edit_message,
+            delete_message,
+            react,
+            typing,
+            search_messages,
+            search_group_messages,
+            save_pasted,
+            picture,
             get_presence,
             notify,
             set_unread,
@@ -880,7 +952,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             None => "HeziPeep".into(),
         });
     let (h6, h7, h8) = (app.handle().clone(), app.handle().clone(), app.handle().clone());
-    let h12 = app.handle().clone();
+    let (h12, h13, h14) = (app.handle().clone(), app.handle().clone(), app.handle().clone());
     let (h9, h10, h11) = (app.handle().clone(), app.handle().clone(), app.handle().clone());
     let (h1, h2, h3, h4, h5) = (
         app.handle().clone(),
@@ -934,6 +1006,12 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         on_group_message: Box::new(move |m| {
             let _ = h7.emit("group-message", m);
         }),
+        on_chat_read: Box::new(move |peer_id, ts| {
+            let _ = h13.emit("chat-read", serde_json::json!({ "peer_id": peer_id, "ts": ts }));
+        }),
+        on_typing: Box::new(move |peer_id, group_id| {
+            let _ = h14.emit("typing", serde_json::json!({ "peer_id": peer_id, "group_id": group_id }));
+        }),
     };
     let node = tauri::async_runtime::block_on(Node::start(
         node::Config { update_dir: dir.join("updates"), avatar_dir: dir.join("avatars"), ..node::Config::default() },
@@ -959,6 +1037,11 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         unread: std::sync::atomic::AtomicU32::new(0),
     });
     tray::sync(app.handle(), &settings, 0);
+    {
+        let state = app.state::<AppState>();
+        state.node.files.set_auto_accept_images(settings.auto_image_bytes());
+        state.node.chat.set_receipts(settings.send_receipts);
+    }
     tauri::async_runtime::spawn(presence_loop(app.handle().clone()));
     // Create the window last: its page calls commands that need the state above.
     WebviewWindowBuilder::new(app, "main", WebviewUrl::default())

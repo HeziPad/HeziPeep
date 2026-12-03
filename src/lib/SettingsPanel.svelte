@@ -12,7 +12,8 @@
 
   let form = $state({ theme: "system" as Settings["theme"], accent: true, pictures: true, ranges: "", manual: "", ttl: 1, downloads: "", recordings: "", input: "", output: "", processing: true, bitrate: 0, relay: false,
     autoAway: true, awayMinutes: 10, autoActivity: true,
-    notifications: true, nMessages: true, nGroups: true, nFiles: true, nCalls: true, nPreview: true, flash: true, tray: true, closeToTray: false });
+    notifications: true, nMessages: true, nGroups: true, nFiles: true, nCalls: true, nPreview: true, flash: true, tray: true, closeToTray: false,
+    receipts: true, typing: true, autoImages: true, imagesMb: 10, inlineImages: true, reactions: true });
   let relay = $state<RelayStats | null>(null);
   let inputs = $state<AudioDevice[]>([]);
   let outputs = $state<AudioDevice[]>([]);
@@ -45,6 +46,12 @@
       flash: s.flash_taskbar,
       tray: s.tray,
       closeToTray: s.close_to_tray,
+      receipts: s.send_receipts,
+      typing: s.send_typing,
+      autoImages: s.auto_accept_images,
+      imagesMb: s.auto_images_mb,
+      inlineImages: s.inline_images,
+      reactions: s.show_reactions,
       bitrate: s.screen_bitrate_kbps,
       relay: s.relay,
     };
@@ -85,6 +92,12 @@
         flash_taskbar: form.flash,
         tray: form.tray,
         close_to_tray: form.closeToTray,
+        send_receipts: form.receipts,
+        send_typing: form.typing,
+        auto_accept_images: form.autoImages,
+        auto_images_mb: Number(form.imagesMb) || 10,
+        inline_images: form.inlineImages,
+        show_reactions: form.reactions,
         screen_bitrate_kbps: Number(form.bitrate),
         relay: form.relay,
       }));
@@ -275,6 +288,34 @@
       <span>Closing the window keeps HeziPeep running in the tray</span>
     </label>
     <small class="muted">So you stay reachable after closing the window. Quit from the tray icon's menu. (On Linux, the tray needs the AppIndicator extension, which Ubuntu has.)</small>
+  </fieldset>
+
+  <fieldset>
+    <legend>Chat</legend>
+    <label class="check">
+      <input type="checkbox" bind:checked={form.receipts} />
+      <span>Read receipts: let people see when I've read their messages</span>
+    </label>
+    <small class="muted">Off: they don't see it, and you don't see theirs either.</small>
+    <label class="check">
+      <input type="checkbox" bind:checked={form.typing} />
+      <span>Let people see when I'm typing</span>
+    </label>
+    <label class="check">
+      <input type="checkbox" bind:checked={form.autoImages} />
+      <span>Accept pictures automatically, up to
+        <input class="mins" type="number" min="1" max="500" bind:value={form.imagesMb} disabled={!form.autoImages} aria-label="Megabytes" />
+        MB</span>
+    </label>
+    <small class="muted">Off: pictures are offered like any other file, and you choose Accept or Decline.</small>
+    <label class="check">
+      <input type="checkbox" bind:checked={form.inlineImages} />
+      <span>Show pictures inside the chat</span>
+    </label>
+    <label class="check">
+      <input type="checkbox" bind:checked={form.reactions} />
+      <span>Show emoji reactions under messages</span>
+    </label>
   </fieldset>
 
   <fieldset>

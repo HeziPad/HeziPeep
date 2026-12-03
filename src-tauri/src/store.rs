@@ -3,6 +3,7 @@
 use anyhow::{bail, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -10,7 +11,14 @@ pub struct Store {
     db: Mutex<Connection>,
 }
 
+/// People who reacted to a message with one emoji (device ids, mine included).
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct Reaction {
+    pub emoji: String,
+    pub by: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq, Default)]
 pub struct Message {
     pub id: String,
     pub peer_id: String,
@@ -18,9 +26,18 @@ pub struct Message {
     pub text: String,
     /// Milliseconds since the Unix epoch.
     pub ts: i64,
-    /// Outgoing: "pending" (queued) or "sent" (stored by the peer). Incoming: "received".
+    /// Outgoing: "pending" (queued), "sent" (stored by the peer) or "read" (they saw it).
+    /// Incoming: "received".
     pub status: String,
     pub read: bool,
+    /// The message this answers ("" = none).
+    pub reply_to: String,
+    /// The text after the author's last edit (the original stays in `text`).
+    pub edited_text: Option<String>,
+    pub edited_ts: i64,
+    /// Deleted by its author: show "deleted", not the text.
+    pub deleted: bool,
+    pub reactions: Vec<Reaction>,
 }
 
 /// A call that ended, shown in the chat with that person or group.
@@ -206,6 +223,7 @@ fn row_to_transfer(r: &rusqlite::Row) -> rusqlite::Result<Transfer> {
 }
 
 fn row_to_message(r: &rusqlite::Row) -> rusqlite::Result<Message> {
+    let edited_ts: i64 = r.get(9)?;
     Ok(Message {
         peer_id: r.get(0)?,
         id: r.get(1)?,
@@ -214,10 +232,31 @@ fn row_to_message(r: &rusqlite::Row) -> rusqlite::Result<Message> {
         ts: r.get(4)?,
         status: r.get(5)?,
         read: r.get(6)?,
+        reply_to: r.get(7)?,
+        edited_text: if edited_ts > 0 { Some(r.get(8)?) } else { None },
+        edited_ts,
+        deleted: r.get(10)?,
+        reactions: vec![],
     })
 }
 
-const MSG_COLS: &str = "peer_id, id, outgoing, text, ts, status, read";
+const MSG_COLS: &str = "peer_id, id, outgoing, text, ts, status, read, reply_to, edit_text, edited_ts, deleted";
+
+/// Scope of a 1:1 chat or a group in the reactions table.
+pub fn scope_peer(peer_id: &str) -> String {
+    format!("p:{peer_id}")
+}
+pub fn scope_group(group_id: &str) -> String {
+    format!("g:{group_id}")
+}
+
+/// A change to an earlier message waiting to be sent to one peer.
+#[derive(Clone, Debug)]
+pub struct QueuedEvent {
+    pub seq: i64,
+    pub group_id: String,
+    pub body: String,
+}
 
 fn has_column(db: &Connection, table: &str, column: &str) -> Result<bool> {
     Ok(db.prepare(&format!("SELECT 1 FROM pragma_table_info('{table}') WHERE name = ?1"))?.exists([column])?)
@@ -240,6 +279,30 @@ fn migrate(db: &Connection) -> Result<()> {
         db.execute_batch(
             "ALTER TABLE known_peers ADD COLUMN color TEXT NOT NULL DEFAULT '';
              ALTER TABLE known_peers ADD COLUMN avatar TEXT NOT NULL DEFAULT '';",
+        )?;
+    }
+    if !has_column(db, "messages", "reply_to")? {
+        // Replies, edits (the original text stays: group messages are signed), deletes, reactions,
+        // and changes waiting to be sent.
+        db.execute_batch(
+            "ALTER TABLE messages ADD COLUMN reply_to TEXT NOT NULL DEFAULT '';
+             ALTER TABLE messages ADD COLUMN edit_text TEXT NOT NULL DEFAULT '';
+             ALTER TABLE messages ADD COLUMN edited_ts INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE messages ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE group_messages ADD COLUMN reply_to TEXT NOT NULL DEFAULT '';
+             ALTER TABLE group_messages ADD COLUMN mentions TEXT NOT NULL DEFAULT '';
+             ALTER TABLE group_messages ADD COLUMN edit_text TEXT NOT NULL DEFAULT '';
+             ALTER TABLE group_messages ADD COLUMN edited_ts INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE group_messages ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0;
+             CREATE TABLE IF NOT EXISTS reactions (
+                 scope TEXT NOT NULL, msg_id TEXT NOT NULL, by TEXT NOT NULL, emoji TEXT NOT NULL, ts INTEGER NOT NULL,
+                 PRIMARY KEY (scope, msg_id, by, emoji)
+             );
+             CREATE TABLE IF NOT EXISTS events_out (
+                 seq INTEGER PRIMARY KEY AUTOINCREMENT, peer_id TEXT NOT NULL, group_id TEXT NOT NULL DEFAULT '',
+                 kind TEXT NOT NULL, body TEXT NOT NULL, ts INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS events_out_peer ON events_out(peer_id, seq);",
         )?;
     }
     let has_group: bool = db
@@ -341,8 +404,9 @@ impl Store {
 
     pub fn insert_message(&self, m: &Message) -> Result<bool> {
         let n = self.db.lock().unwrap().execute(
-            &format!("INSERT OR IGNORE INTO messages ({MSG_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)"),
-            params![m.peer_id, m.id, m.outgoing, m.text, m.ts, m.status, m.read],
+            "INSERT OR IGNORE INTO messages (peer_id, id, outgoing, text, ts, status, read, reply_to)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![m.peer_id, m.id, m.outgoing, m.text, m.ts, m.status, m.read, m.reply_to],
         )?;
         Ok(n == 1)
     }
@@ -357,7 +421,129 @@ impl Store {
             .query_map(params![peer_id, before_ts.unwrap_or(i64::MAX), limit], row_to_message)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         v.reverse();
+        let mut r = reactions_in(&db, &scope_peer(peer_id), v.iter().map(|m| m.id.as_str()))?;
+        for m in &mut v {
+            m.reactions = r.remove(&m.id).unwrap_or_default();
+        }
         Ok(v)
+    }
+
+    pub fn message(&self, peer_id: &str, id: &str) -> Result<Option<Message>> {
+        let db = self.db.lock().unwrap();
+        let m = db
+            .query_row(&format!("SELECT {MSG_COLS} FROM messages WHERE peer_id = ?1 AND id = ?2"), [peer_id, id], row_to_message)
+            .optional()?;
+        Ok(match m {
+            Some(mut m) => {
+                m.reactions = reactions_in(&db, &scope_peer(peer_id), [id])?.remove(id).unwrap_or_default();
+                Some(m)
+            }
+            None => None,
+        })
+    }
+
+    /// The author changed a message (newer edits win). Returns whether anything changed.
+    pub fn edit_message(&self, peer_id: &str, id: &str, outgoing: bool, text: &str, ts: i64) -> Result<bool> {
+        let n = self.db.lock().unwrap().execute(
+            "UPDATE messages SET edit_text = ?4, edited_ts = ?5
+             WHERE peer_id = ?1 AND id = ?2 AND outgoing = ?3 AND deleted = 0 AND edited_ts < ?5",
+            params![peer_id, id, outgoing, text, ts],
+        )?;
+        Ok(n == 1)
+    }
+
+    /// The author deleted a message: its text is gone for good.
+    pub fn delete_message(&self, peer_id: &str, id: &str, outgoing: bool) -> Result<bool> {
+        let n = self.db.lock().unwrap().execute(
+            "UPDATE messages SET deleted = 1, text = '', edit_text = '' WHERE peer_id = ?1 AND id = ?2 AND outgoing = ?3 AND deleted = 0",
+            params![peer_id, id, outgoing],
+        )?;
+        Ok(n == 1)
+    }
+
+    /// They saw my messages up to `ts`. Returns whether any changed.
+    pub fn mark_read_by_peer(&self, peer_id: &str, ts: i64) -> Result<bool> {
+        let n = self.db.lock().unwrap().execute(
+            "UPDATE messages SET status = 'read' WHERE peer_id = ?1 AND outgoing = 1 AND status = 'sent' AND ts <= ?2",
+            params![peer_id, ts],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// The newest message they sent me (for read receipts).
+    pub fn last_incoming_ts(&self, peer_id: &str) -> Result<Option<i64>> {
+        Ok(self.db.lock().unwrap().query_row(
+            "SELECT MAX(ts) FROM messages WHERE peer_id = ?1 AND outgoing = 0",
+            [peer_id],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Add (`on`) or take back a reaction. Returns whether anything changed.
+    pub fn set_reaction(&self, scope: &str, msg_id: &str, by: &str, emoji: &str, on: bool) -> Result<bool> {
+        let db = self.db.lock().unwrap();
+        let n = if on {
+            db.execute(
+                "INSERT OR IGNORE INTO reactions (scope, msg_id, by, emoji, ts) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![scope, msg_id, by, emoji, now_ms()],
+            )?
+        } else {
+            db.execute("DELETE FROM reactions WHERE scope = ?1 AND msg_id = ?2 AND by = ?3 AND emoji = ?4", params![scope, msg_id, by, emoji])?
+        };
+        Ok(n > 0)
+    }
+
+    /// Messages containing `query` (case-insensitive for ASCII), newest first.
+    pub fn search_messages(&self, peer_id: &str, query: &str, limit: u32) -> Result<Vec<Message>> {
+        let db = self.db.lock().unwrap();
+        let mut st = db.prepare(&format!(
+            "SELECT {MSG_COLS} FROM messages WHERE peer_id = ?1 AND deleted = 0
+             AND (CASE WHEN edited_ts > 0 THEN edit_text ELSE text END) LIKE ?2 ESCAPE '\\'
+             ORDER BY ts DESC LIMIT ?3"
+        ))?;
+        Ok(st.query_map(params![peer_id, like_pattern(query), limit], row_to_message)?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn search_group_messages(&self, group_id: &str, query: &str, limit: u32) -> Result<Vec<GroupMessage>> {
+        let db = self.db.lock().unwrap();
+        let mut st = db.prepare(&format!(
+            "SELECT {GM_COLS} FROM group_messages m WHERE group_id = ?1 AND deleted = 0
+             AND (CASE WHEN edited_ts > 0 THEN edit_text ELSE text END) LIKE ?2 ESCAPE '\\'
+             ORDER BY ts DESC LIMIT ?3"
+        ))?;
+        Ok(st.query_map(params![group_id, like_pattern(query), limit], row_to_gm)?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Queue a change for one peer. A newer read receipt replaces the older one.
+    pub fn queue_event(&self, peer_id: &str, group_id: &str, kind: &str, body: &str) -> Result<()> {
+        let db = self.db.lock().unwrap();
+        if kind == "read" {
+            db.execute("DELETE FROM events_out WHERE peer_id = ?1 AND group_id = ?2 AND kind = 'read'", params![peer_id, group_id])?;
+        }
+        db.execute(
+            "INSERT INTO events_out (peer_id, group_id, kind, body, ts) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![peer_id, group_id, kind, body, now_ms()],
+        )?;
+        Ok(())
+    }
+
+    pub fn events_for(&self, peer_id: &str) -> Result<Vec<QueuedEvent>> {
+        let db = self.db.lock().unwrap();
+        let mut st = db.prepare("SELECT seq, group_id, body FROM events_out WHERE peer_id = ?1 ORDER BY seq")?;
+        Ok(st
+            .query_map([peer_id], |r| Ok(QueuedEvent { seq: r.get(0)?, group_id: r.get(1)?, body: r.get(2)? }))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn event_done(&self, seq: i64) -> Result<()> {
+        self.db.lock().unwrap().execute("DELETE FROM events_out WHERE seq = ?1", [seq])?;
+        Ok(())
+    }
+
+    pub fn peers_with_events(&self) -> Result<Vec<String>> {
+        let db = self.db.lock().unwrap();
+        let mut st = db.prepare("SELECT DISTINCT peer_id FROM events_out")?;
+        Ok(st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn pending(&self, peer_id: &str) -> Result<Vec<Message>> {
@@ -598,9 +784,9 @@ impl Store {
         let mut db = self.db.lock().unwrap();
         let tx = db.transaction()?;
         let n = tx.execute(
-            "INSERT OR IGNORE INTO group_messages (group_id, id, sender, outgoing, text, ts, read, recipients, pk, sig)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-            params![m.group_id, m.id, m.sender, m.outgoing, m.text, m.ts, m.read, recipients.len() as i64, m.pk, m.sig],
+            "INSERT OR IGNORE INTO group_messages (group_id, id, sender, outgoing, text, ts, read, recipients, pk, sig, reply_to, mentions)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![m.group_id, m.id, m.sender, m.outgoing, m.text, m.ts, m.read, recipients.len() as i64, m.pk, m.sig, m.reply_to, m.mentions.join(",")],
         )?;
         if n == 1 {
             for p in recipients {
@@ -615,12 +801,37 @@ impl Store {
     }
 
     pub fn group_message(&self, group_id: &str, id: &str) -> Result<Option<GroupMessage>> {
-        Ok(self
-            .db
-            .lock()
-            .unwrap()
+        let db = self.db.lock().unwrap();
+        let m = db
             .query_row(&format!("SELECT {GM_COLS} FROM group_messages m WHERE group_id = ?1 AND id = ?2"), [group_id, id], row_to_gm)
-            .optional()?)
+            .optional()?;
+        Ok(match m {
+            Some(mut m) => {
+                m.reactions = reactions_in(&db, &scope_group(group_id), [id])?.remove(id).unwrap_or_default();
+                Some(m)
+            }
+            None => None,
+        })
+    }
+
+    /// The author changed a group message (newer edits win).
+    pub fn edit_group_message(&self, group_id: &str, id: &str, sender: &str, text: &str, ts: i64) -> Result<bool> {
+        let n = self.db.lock().unwrap().execute(
+            "UPDATE group_messages SET edit_text = ?4, edited_ts = ?5
+             WHERE group_id = ?1 AND id = ?2 AND sender = ?3 AND deleted = 0 AND edited_ts < ?5",
+            params![group_id, id, sender, text, ts],
+        )?;
+        Ok(n == 1)
+    }
+
+    /// The author deleted a group message. The signed original stays (unshown) so members can
+    /// still pass it on and compare what they have.
+    pub fn delete_group_message(&self, group_id: &str, id: &str, sender: &str) -> Result<bool> {
+        let n = self.db.lock().unwrap().execute(
+            "UPDATE group_messages SET deleted = 1, edit_text = '' WHERE group_id = ?1 AND id = ?2 AND sender = ?3 AND deleted = 0",
+            params![group_id, id, sender],
+        )?;
+        Ok(n == 1)
     }
 
     /// Newest `limit` messages before `before_ts` (or the newest overall), oldest first.
@@ -633,6 +844,10 @@ impl Store {
             .query_map(params![group_id, before_ts.unwrap_or(i64::MAX), limit], row_to_gm)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         v.reverse();
+        let mut r = reactions_in(&db, &scope_group(group_id), v.iter().map(|m| m.id.as_str()))?;
+        for m in &mut v {
+            m.reactions = r.remove(&m.id).unwrap_or_default();
+        }
         Ok(v)
     }
 
@@ -751,7 +966,7 @@ pub struct GroupInfo {
     pub members: Vec<Member>,
 }
 
-#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, PartialEq, Eq, Default)]
 pub struct GroupMessage {
     pub group_id: String,
     pub id: String,
@@ -768,10 +983,44 @@ pub struct GroupMessage {
     pub pk: Option<Vec<u8>>,
     #[serde(skip)]
     pub sig: Option<Vec<u8>>,
+    /// The message this answers ("" = none) and the members it mentions (not signed).
+    pub reply_to: String,
+    pub mentions: Vec<String>,
+    /// The text after the author's last edit (`text` stays as signed, so it can be passed on).
+    pub edited_text: Option<String>,
+    pub edited_ts: i64,
+    pub deleted: bool,
+    pub reactions: Vec<Reaction>,
 }
 
 const GM_COLS: &str = "m.group_id, m.id, m.sender, m.outgoing, m.text, m.ts, m.read, m.recipients,
-    (SELECT COUNT(*) FROM group_outbox x WHERE x.group_id = m.group_id AND x.msg_id = m.id), m.pk, m.sig";
+    (SELECT COUNT(*) FROM group_outbox x WHERE x.group_id = m.group_id AND x.msg_id = m.id), m.pk, m.sig,
+    m.reply_to, m.mentions, m.edit_text, m.edited_ts, m.deleted";
+
+fn like_pattern(q: &str) -> String {
+    let esc = q.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+    format!("%{esc}%")
+}
+
+/// Reactions to these messages, by message id.
+fn reactions_in<'a>(db: &Connection, scope: &str, ids: impl IntoIterator<Item = &'a str>) -> Result<HashMap<String, Vec<Reaction>>> {
+    let mut st = db.prepare_cached("SELECT emoji, by FROM reactions WHERE scope = ?1 AND msg_id = ?2 ORDER BY ts")?;
+    let mut out = HashMap::new();
+    for id in ids {
+        let mut list: Vec<Reaction> = Vec::new();
+        for row in st.query_map([scope, id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+            let (emoji, by) = row?;
+            match list.iter_mut().find(|x| x.emoji == emoji) {
+                Some(x) => x.by.push(by),
+                None => list.push(Reaction { emoji, by: vec![by] }),
+            }
+        }
+        if !list.is_empty() {
+            out.insert(id.to_string(), list);
+        }
+    }
+    Ok(out)
+}
 
 fn row_to_gm(r: &rusqlite::Row) -> rusqlite::Result<GroupMessage> {
     Ok(GroupMessage {
@@ -786,6 +1035,15 @@ fn row_to_gm(r: &rusqlite::Row) -> rusqlite::Result<GroupMessage> {
         pending: r.get(8)?,
         pk: r.get(9)?,
         sig: r.get(10)?,
+        reply_to: r.get(11)?,
+        mentions: r.get::<_, String>(12)?.split(',').filter(|x| !x.is_empty()).map(String::from).collect(),
+        edited_text: {
+            let ts: i64 = r.get(14)?;
+            if ts > 0 { Some(r.get(13)?) } else { None }
+        },
+        edited_ts: r.get(14)?,
+        deleted: r.get(15)?,
+        reactions: vec![],
     })
 }
 
@@ -802,6 +1060,7 @@ mod tests {
             ts,
             status: if outgoing { "pending".into() } else { "received".into() },
             read: outgoing,
+            ..Default::default()
         }
     }
 

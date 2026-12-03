@@ -119,6 +119,10 @@ pub struct Events {
     pub on_recording: Box<dyn Fn(&crate::screen::RecordingView) + Send + Sync>,
     pub on_group: Box<dyn Fn(&GroupView) + Send + Sync>,
     pub on_group_message: Box<dyn Fn(&GroupMessage) + Send + Sync>,
+    /// They saw my messages up to this time (1:1).
+    pub on_chat_read: Box<dyn Fn(&str, i64) + Send + Sync>,
+    /// Someone is typing to me (group id when in a group).
+    pub on_typing: Box<dyn Fn(&str, Option<&str>) + Send + Sync>,
 }
 
 pub fn peer_views(found: Vec<discovery::Peer>, store: &Store) -> Vec<PeerView> {
@@ -209,6 +213,8 @@ impl Node {
             on_recording,
             on_group,
             on_group_message,
+            on_chat_read,
+            on_typing,
         } = events;
         let Media { audio, screen: screen_source, sound, control } = media;
         let speaker = settings.output_device.clone();
@@ -229,7 +235,19 @@ impl Node {
         })
         .await?;
         let on_message: OnMessage = Arc::from(on_message);
-        let chat = Chat::new(store.clone(), transport.clone(), disc.clone(), on_message);
+        let on_group_message: crate::chat::OnGroupMessage = Arc::from(on_group_message);
+        let chat = Chat::new(
+            store.clone(),
+            transport.clone(),
+            disc.clone(),
+            identity.id.clone(),
+            crate::chat::ChatEvents {
+                on_message,
+                on_group_message: on_group_message.clone(),
+                on_read: Arc::from(on_chat_read),
+                on_typing: Arc::from(on_typing),
+            },
+        );
         let files = Files::new(store.clone(), transport.clone(), disc.clone(), identity.id.clone(), download_dir, Arc::from(on_transfer));
         let voice = Voice::new(
             transport.clone(),
@@ -286,7 +304,9 @@ impl Node {
         transport.start(
             disc.clone(),
             Arc::new(move |from, req| match req {
-                Request::Chat { id, ts, text } => c.receive(&from, id, ts, text),
+                Request::Chat { id, ts, text, reply_to } => c.receive(&from, id, ts, text, reply_to),
+                Request::ChatEvent { group_id, ev } => c.on_event(&from, group_id, ev),
+                Request::Typing { group_id } => c.on_typing(&from, group_id),
                 Request::FileOffer { id, name, size, group_id } => f.receive_offer(&from, id, name, size, group_id),
                 Request::FileCancel { id, declined } => f.receive_cancel(&from, &id, declined),
                 Request::CallInvite { id } => v.on_invite(&from, id),
@@ -488,6 +508,8 @@ mod tests {
             on_recording: Box::new(move |x| rc.lock().unwrap().push(x.clone())),
             on_group: Box::new(move |x| gr.lock().unwrap().push(x.clone())),
             on_group_message: Box::new(move |x| gm.lock().unwrap().push(x.clone())),
+            on_chat_read: Box::new(|_, _| {}),
+            on_typing: Box::new(|_, _| {}),
         };
         let sound_played = Arc::new(Mutex::new(Vec::new()));
         let input = crate::control::FakeInput::default();
@@ -538,6 +560,48 @@ mod tests {
         assert!(b.node.profiles.image(&other, Some(&ia.id)).await.is_err());
         assert!(a.node.profiles.save_own(b"<html>").is_err());
         assert!(a.node.profiles.save_own(&vec![0xff; crate::profile::MAX_BYTES + 1]).is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn replies_reactions_edits_and_receipts() {
+        let (ia, ib) = (ident(76), ident(77));
+        let a = start(cfg(17454, 17460), &ia, "A").await;
+        let b = start(cfg(17454, 17460), &ib, "B").await;
+        until("discovery", || a.node.disc.is_online(&ib.id) && b.node.disc.is_online(&ia.id)).await;
+        let msg = |n: &TestNode, peer: &str, id: &str| n.node.store.message(peer, id).unwrap();
+
+        // 1:1: a reply, a reaction, an edit, a read receipt, a delete.
+        let first = a.node.chat.send(&ib.id, "lunch?", None).unwrap();
+        until("first", || msg(&b, &ia.id, &first.id).is_some()).await;
+        let reply = b.node.chat.send(&ia.id, "yes!", Some(first.id.clone())).unwrap();
+        until("reply", || msg(&a, &ib.id, &reply.id).is_some_and(|m| m.reply_to == first.id)).await;
+        b.node.chat.react(Some(&ia.id), None, &first.id, "👍", true).unwrap();
+        until("reaction", || msg(&a, &ib.id, &first.id).is_some_and(|m| m.reactions.len() == 1 && m.reactions[0].by == [ib.id.clone()])).await;
+        a.node.chat.edit(Some(&ib.id), None, &first.id, "lunch at 1?").unwrap();
+        until("edit", || msg(&b, &ia.id, &first.id).is_some_and(|m| m.edited_text.as_deref() == Some("lunch at 1?"))).await;
+        // B can't edit A's message.
+        assert!(b.node.chat.edit(Some(&ia.id), None, &first.id, "hacked").is_err());
+        b.node.chat.mark_read(&ia.id).unwrap();
+        until("read", || msg(&a, &ib.id, &first.id).is_some_and(|m| m.status == "read")).await;
+        a.node.chat.delete(Some(&ib.id), None, &first.id).unwrap();
+        until("delete", || msg(&b, &ia.id, &first.id).is_some_and(|m| m.deleted && m.text.is_empty())).await;
+        assert!(a.node.store.search_messages(&ib.id, "yes", 10).unwrap().len() == 1);
+        assert!(a.node.store.search_messages(&ib.id, "lunch", 10).unwrap().is_empty(), "deleted messages aren't found");
+
+        // Group: mention, reaction, edit (the signed original stays for passing on), delete.
+        let g = a.node.groups.create("Pair", "A", &[(ib.id.clone(), "B".to_string())]).unwrap();
+        until("group synced", || b.node.groups.list().unwrap().len() == 1).await;
+        let gm = a.node.groups.send(&g.id, "@B look", None, vec![ib.id.clone()]).unwrap();
+        let gmsg = |n: &TestNode| n.node.store.group_message(&g.id, &gm.id).unwrap();
+        until("group message", || gmsg(&b).is_some_and(|m| m.mentions == [ib.id.clone()])).await;
+        b.node.chat.react(None, Some(&g.id), &gm.id, "🎉", true).unwrap();
+        until("group reaction", || gmsg(&a).is_some_and(|m| m.reactions.len() == 1)).await;
+        a.node.chat.edit(None, Some(&g.id), &gm.id, "@B look here").unwrap();
+        until("group edit", || gmsg(&b).is_some_and(|m| m.edited_text.as_deref() == Some("@B look here") && m.text == "@B look")).await;
+        assert!(b.node.chat.delete(None, Some(&g.id), &gm.id).is_err(), "only the author deletes");
+        a.node.chat.delete(None, Some(&g.id), &gm.id).unwrap();
+        until("group delete", || gmsg(&b).is_some_and(|m| m.deleted)).await;
+        assert!(b.node.store.events_for(&ia.id).unwrap().is_empty() && a.node.store.events_for(&ib.id).unwrap().is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -976,7 +1040,7 @@ mod tests {
         let senders = [
             tokio::spawn(async move {
                 for i in 0..200 {
-                    ca.send(&idb, &format!("a{i}")).unwrap();
+                    ca.send(&idb, &format!("a{i}"), None).unwrap();
                     if i % 20 == 0 {
                         tokio::task::yield_now().await;
                     }
@@ -984,7 +1048,7 @@ mod tests {
             }),
             tokio::spawn(async move {
                 for i in 0..200 {
-                    cb.send(&ida, &format!("b{i}")).unwrap();
+                    cb.send(&ida, &format!("b{i}"), None).unwrap();
                     if i % 20 == 0 {
                         tokio::task::yield_now().await;
                     }
@@ -1084,7 +1148,7 @@ mod tests {
         let t0 = std::time::Instant::now();
         let mut i = 0u64;
         while t0.elapsed() < Duration::from_secs(secs) {
-            a.node.chat.send(&ib.id, &format!("soak {i}")).unwrap();
+            a.node.chat.send(&ib.id, &format!("soak {i}"), None).unwrap();
             i += 1;
             sleep(Duration::from_millis(100)).await;
             if i % 50 == 0 {
@@ -1245,7 +1309,7 @@ mod tests {
         let a = start(cfg(28454, 28460), &ia, "A").await;
 
         // B isn't running yet: the message waits in A's outbox.
-        let sent = a.node.chat.send(&ib.id, "hello while you were away").unwrap();
+        let sent = a.node.chat.send(&ib.id, "hello while you were away", None).unwrap();
         assert_eq!(sent.status, "pending");
 
         let b = start(cfg(28454, 28460), &ib, "B").await;
@@ -1253,7 +1317,7 @@ mod tests {
         until("sent status", || a.inbox.lock().unwrap().iter().any(|m| m.id == sent.id && m.status == "sent")).await;
 
         // And back, over the existing connection.
-        b.node.chat.send(&ia.id, "hi A").unwrap();
+        b.node.chat.send(&ia.id, "hi A", None).unwrap();
         until("reply", || a.inbox.lock().unwrap().iter().any(|m| m.text == "hi A" && !m.outgoing)).await;
 
         // Both sides pinned each other and show unread counts.
@@ -1288,9 +1352,9 @@ mod tests {
         assert_ne!(pa.quic_port, b.node.transport.port(), "B is reached on a relay port");
 
         // Chat both ways.
-        a.node.chat.send(&ib.id, "via the server").unwrap();
+        a.node.chat.send(&ib.id, "via the server", None).unwrap();
         until("chat", || b.inbox.lock().unwrap().iter().any(|m| m.text == "via the server")).await;
-        b.node.chat.send(&ia.id, "back").unwrap();
+        b.node.chat.send(&ia.id, "back", None).unwrap();
         until("reply", || a.inbox.lock().unwrap().iter().any(|m| m.text == "back" && !m.outgoing)).await;
 
         // A file.
@@ -1351,7 +1415,7 @@ mod tests {
         let evil = start(cfg(29454, 29460), &fake, "B (fake)").await;
         until("impostor discovered", || a.node.disc.is_online(&ib.id)).await;
 
-        a.node.chat.send(&ib.id, "secret").unwrap();
+        a.node.chat.send(&ib.id, "secret", None).unwrap();
         sleep(Duration::from_secs(4)).await;
         assert!(evil.inbox.lock().unwrap().is_empty(), "impostor must not receive messages");
         assert_eq!(a.node.store.pending(&ib.id).unwrap().len(), 1, "message stays queued");
@@ -1371,11 +1435,11 @@ mod tests {
         assert_eq!(g.members.len(), 3);
         until("B gets the group", || b.group_views.lock().unwrap().iter().any(|v| v.id == g.id && v.members.len() == 3)).await;
 
-        let m1 = a.node.groups.send(&g.id, "hello team").unwrap();
+        let m1 = a.node.groups.send(&g.id, "hello team", None, vec![]).unwrap();
         assert_eq!((m1.recipients, m1.pending), (2, 2));
         until("B gets A's message", || b.group_msgs.lock().unwrap().iter().any(|m| m.text == "hello team" && m.sender == ia.id)).await;
         until("delivered to B", || a.group_msgs.lock().unwrap().iter().any(|m| m.id == m1.id && m.pending == 1)).await;
-        b.node.groups.send(&g.id, "hi from B").unwrap();
+        b.node.groups.send(&g.id, "hi from B", None, vec![]).unwrap();
         until("A gets B's message", || a.group_msgs.lock().unwrap().iter().any(|m| m.text == "hi from B" && !m.outgoing)).await;
 
         // C comes online and catches up on the group and both messages.
@@ -1401,7 +1465,7 @@ mod tests {
         }
         assert!(!c.node.groups.list().unwrap()[0].joined);
         // Messages after leaving don't go to C.
-        let m2 = a.node.groups.send(&g.id, "C is gone").unwrap();
+        let m2 = a.node.groups.send(&g.id, "C is gone", None, vec![]).unwrap();
         assert_eq!(m2.recipients, 1);
     }
 
@@ -1765,7 +1829,7 @@ mod tests {
         assert!(seen.online, "B sees A");
         assert_eq!(seen.version.as_deref(), Some(env!("CARGO_PKG_VERSION")), "A's version is shown");
 
-        a.node.chat.send(&ib.id, "hello").unwrap();
+        a.node.chat.send(&ib.id, "hello", None).unwrap();
         until("message delivered", || b.inbox.lock().unwrap().iter().any(|m| m.text == "hello")).await;
         a.node.voice.call(&ib.id).unwrap();
         until("ringing", || b.node.voice.state().waiting.is_some()).await;
@@ -1785,7 +1849,7 @@ mod tests {
         let g = a.node.groups.create("Team", "A", &members).unwrap();
         until("synced", || [&b, &c].iter().all(|n| n.node.groups.list().unwrap().len() == 1)).await;
 
-        let m = a.node.groups.send(&g.id, "hello").unwrap();
+        let m = a.node.groups.send(&g.id, "hello", None, vec![]).unwrap();
         until("B and C got it", || a.node.groups.waiting_for(&g.id, &m.id).unwrap() == vec![ghost.id.clone()]).await;
 
         // Removing the old identity clears the clock.
@@ -1817,7 +1881,7 @@ mod tests {
         until("discovery", || all_online(&[(&a, &ia), (&b, &ib)])).await;
         let g = a.node.groups.create("Team", "A", &[(ib.id.clone(), "B".into()), (ic.id.clone(), "C".into())]).unwrap();
         until("B has the group", || b.node.groups.list().unwrap().len() == 1).await;
-        let m = a.node.groups.send(&g.id, "for C, via B").unwrap();
+        let m = a.node.groups.send(&g.id, "for C, via B", None, vec![]).unwrap();
         until("B got it", || b.group_msgs.lock().unwrap().iter().any(|x| x.id == m.id)).await;
 
         // A stops sending (as if switched off). C comes online and gets A's message from B.
@@ -1845,7 +1909,7 @@ mod tests {
         let e = start(cfg8(23454, 23470), &ie, "E").await;
         until("D got the history", || d.group_msgs.lock().unwrap().iter().any(|x| x.id == m.id)).await;
         until("E is in", || e.node.groups.list().unwrap().first().is_some_and(|v| v.joined)).await;
-        let later = c.node.groups.send(&g.id, "after E joined").unwrap();
+        let later = c.node.groups.send(&g.id, "after E joined", None, vec![]).unwrap();
         until("E gets new messages", || e.group_msgs.lock().unwrap().iter().any(|x| x.id == later.id)).await;
         sleep(Duration::from_secs(3)).await;
         assert!(!e.group_msgs.lock().unwrap().iter().any(|x| x.id == m.id), "no history for E");
@@ -1859,7 +1923,7 @@ mod tests {
         // A believes B already has the group (as after B reinstalled with the same identity).
         let (_, version) = a.node.store.group_versioned(&g.id).unwrap().unwrap();
         a.node.store.set_sent_rev(&g.id, &ib.id, version).unwrap();
-        let m = a.node.groups.send(&g.id, "still there?").unwrap();
+        let m = a.node.groups.send(&g.id, "still there?", None, vec![]).unwrap();
         let b = start(cfg(24454, 24460), &ib, "B").await;
         until("B gets group and message", || {
             b.node.groups.list().unwrap().len() == 1 && b.group_msgs.lock().unwrap().iter().any(|x| x.id == m.id)
@@ -1876,6 +1940,8 @@ mod tests {
             text: m.text,
             pk: hex::encode(m.pk.unwrap()),
             sig: hex::encode(m.sig.unwrap()),
+            reply_to: String::new(),
+            mentions: vec![],
         }
     }
 

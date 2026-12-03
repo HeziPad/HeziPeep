@@ -49,6 +49,8 @@ struct Inner {
     me: String,
     on_transfer: OnTransfer,
     download_dir: Mutex<PathBuf>,
+    /// Pictures up to this size are accepted without asking (0 = ask for everything).
+    auto_images: std::sync::atomic::AtomicU64,
     /// Transfers with a running stream (by `key`) → their cancel flag.
     active: Mutex<HashMap<String, Arc<AtomicBool>>>,
     /// Offers being delivered right now (by `key`), so the retry loop doesn't send duplicates.
@@ -57,6 +59,12 @@ struct Inner {
 
 #[derive(Clone)]
 pub struct Files(Arc<Inner>);
+
+/// File names the chat shows as pictures.
+pub fn is_picture(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"].iter().any(|e| n.ends_with(e))
+}
 
 enum Stop {
     Canceled,
@@ -136,9 +144,15 @@ impl Files {
             me,
             on_transfer,
             download_dir: Mutex::new(download_dir),
+            auto_images: std::sync::atomic::AtomicU64::new(0),
             active: Mutex::default(),
             offering: Mutex::default(),
         }))
+    }
+
+    /// Accept pictures up to `max` bytes by themselves (0 = off).
+    pub fn set_auto_accept_images(&self, max: u64) {
+        self.0.auto_images.store(max, Ordering::Relaxed);
     }
 
     pub fn set_download_dir(&self, dir: PathBuf) {
@@ -426,6 +440,12 @@ impl Files {
         match self.0.store.insert_transfer(&t) {
             Ok(true) => {
                 (self.0.on_transfer)(&t);
+                let max = self.0.auto_images.load(Ordering::Relaxed);
+                if max > 0 && t.size <= max && is_picture(&t.name) {
+                    if let Err(e) = self.accept(&t.peer_id, &t.id) {
+                        log::warn!("auto-accepting a picture failed: {e:#}");
+                    }
+                }
                 Response::Ok
             }
             Ok(false) => Response::Ok,

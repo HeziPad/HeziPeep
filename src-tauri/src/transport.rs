@@ -35,7 +35,14 @@ const RPC_TIMEOUT: Duration = Duration::from_secs(15);
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum Request {
-    Chat { id: String, ts: i64, text: String },
+    Chat {
+        id: String,
+        ts: i64,
+        text: String,
+        /// The message this answers (old versions ignore it).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply_to: Option<String>,
+    },
     FileOffer {
         id: String,
         name: String,
@@ -91,8 +98,34 @@ pub enum Request {
     /// "Do you have the same signed messages as me since `since`?" (SHA-256 of the sorted ids, hex.)
     /// The answer is `Ok` (same) or `Have` (the ids they have).
     GroupHave { group_id: String, since: i64, digest: String },
+    /// A change to an earlier message, 1:1 (`group_id` None) or in a group. Old versions answer
+    /// "unknown request"; the change is then dropped for them.
+    ChatEvent {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        group_id: Option<String>,
+        ev: ChatEv,
+    },
+    /// "I'm typing" (sent every few seconds while typing; not stored).
+    Typing {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        group_id: Option<String>,
+    },
     /// A profile picture by key (`profile.rs`); answer `Avatar`.
     GetAvatar { key: String },
+}
+
+/// What changed about an earlier message.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(tag = "k", rename_all = "snake_case")]
+pub enum ChatEv {
+    /// The author changed the text (`ts` = when; newer edits win).
+    Edit { id: String, text: String, ts: i64 },
+    /// The author deleted it.
+    Delete { id: String },
+    /// The sender reacted with `emoji` (or took it back).
+    React { id: String, emoji: String, on: bool },
+    /// 1:1 only: the sender has seen my messages up to `ts`.
+    Read { ts: i64 },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
