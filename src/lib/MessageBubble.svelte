@@ -172,13 +172,18 @@
   .qname { font-weight: 650; }
   .qtext { opacity: 0.85; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 420px; }
 
+  /* Easy to reach: shown while the pointer is anywhere on the message's line, kept for a
+     moment after it leaves (crossing a gap or a corner doesn't close it), and an invisible
+     strip bridges the space down to the bubble. */
   .tools {
-    position: absolute; top: -30px; z-index: 5; display: none; align-items: center; gap: 1px; padding: 2px 4px;
+    position: absolute; top: -30px; z-index: 5; display: flex; align-items: center; gap: 1px; padding: 2px 4px;
     background: var(--panel); border: 1px solid var(--line); border-radius: 10px; box-shadow: 0 4px 16px rgba(0, 0, 0, 0.12);
+    visibility: hidden; opacity: 0; transition: opacity 0.12s 0.3s, visibility 0s 0.42s;
   }
+  .tools::after { content: ""; position: absolute; left: -10px; right: -10px; top: 100%; height: 12px; }
   .row:not(.out) .tools { left: 0; }
   .row.out .tools { right: 0; }
-  .wrap:hover .tools, .tools:focus-within, .tools.open { display: flex; }
+  .row:hover .tools, .tools:focus-within, .tools.open { visibility: visible; opacity: 1; transition: opacity 0.08s, visibility 0s; }
   .tools button { border: 0; background: none; padding: 3px 5px; border-radius: 6px; color: var(--muted); display: grid; place-items: center; line-height: 1; }
   .tools button:hover { background: var(--bg); color: var(--text); }
   .tools .emo { font-size: 16px; transition: transform 0.1s; }
