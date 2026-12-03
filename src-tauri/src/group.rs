@@ -395,7 +395,7 @@ impl Groups {
             let ours = self.0.store.signed_ids_since(&id, since, MAX_HAVE_IDS)?;
             let req = Request::GroupHave { group_id: id.clone(), since, digest: digest(&ours) };
             let theirs: HashSet<String> = match self.0.transport.request(peer, &req).await? {
-                Response::Ok => ours.iter().cloned().collect(),
+                Response::Ok | Response::Avatar { .. } => ours.iter().cloned().collect(),
                 Response::Have { ids } => ids.into_iter().collect(),
                 Response::Error { message } => {
                     self.refused(peer, &id, &message)?;

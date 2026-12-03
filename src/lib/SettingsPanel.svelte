@@ -6,9 +6,11 @@
     size, type AudioDevice, type RelayStats, type SelfInfo, type Settings, type UpdateInfo,
   } from "$lib/api";
 
-  let { me, onSaved }: { me: SelfInfo | null; onSaved: () => void } = $props();
+  import Avatar from "$lib/Avatar.svelte";
 
-  let form = $state({ name: "", ranges: "", manual: "", ttl: 1, downloads: "", recordings: "", input: "", output: "", processing: true, dnd: false, invisible: false, bitrate: 0, relay: false });
+  let { me, onSaved, onEditProfile }: { me: SelfInfo | null; onSaved: () => void; onEditProfile: () => void } = $props();
+
+  let form = $state({ theme: "system" as Settings["theme"], accent: true, pictures: true, ranges: "", manual: "", ttl: 1, downloads: "", recordings: "", input: "", output: "", processing: true, dnd: false, invisible: false, bitrate: 0, relay: false });
   let relay = $state<RelayStats | null>(null);
   let inputs = $state<AudioDevice[]>([]);
   let outputs = $state<AudioDevice[]>([]);
@@ -18,7 +20,9 @@
 
   function fill(s: Settings) {
     form = {
-      name: s.display_name,
+      theme: s.theme,
+      accent: s.accent_from_color,
+      pictures: s.show_pictures,
       ranges: s.scan_ranges.join("\n"),
       manual: s.manual_peers.join("\n"),
       ttl: s.multicast_ttl,
@@ -42,8 +46,13 @@
     error = "";
     saved = false;
     try {
+      // Re-read first: the profile may have changed since this form was filled.
+      const cur = await getSettings();
       fill(await saveSettings({
-        display_name: form.name,
+        ...cur,
+        theme: form.theme,
+        accent_from_color: form.accent,
+        show_pictures: form.pictures,
         scan_ranges: lines(form.ranges),
         manual_peers: lines(form.manual),
         multicast_ttl: Number(form.ttl) || 1,
@@ -100,7 +109,7 @@
     idNote = idError = "";
     const path = await saveDialog({
       title: "Back up this computer's identity",
-      defaultPath: `HeziPeep identity - ${form.name || "this computer"}.json`,
+      defaultPath: `HeziPeep identity - ${me?.name || "this computer"}.json`,
       filters: [{ name: "HeziPeep identity", extensions: ["json"] }],
     });
     if (!path) return;
@@ -165,11 +174,36 @@
 <form class="settings" onsubmit={save}>
   <h2>Settings</h2>
 
-  <label>
-    <span>Your name</span>
-    <input bind:value={form.name} maxlength="64" required />
-    <small class="muted">Other computers see you by this name.</small>
-  </label>
+  {#if me}
+    <div class="profile">
+      <Avatar id={me.id} size={52} />
+      <div class="profile-text">
+        <strong>{me.name}</strong>
+        <small class="muted">Your name, color and picture: others see you like this.</small>
+      </div>
+      <button type="button" class="ghost" onclick={onEditProfile}>Edit profile…</button>
+    </div>
+  {/if}
+
+  <fieldset>
+    <legend>Appearance</legend>
+    <label>
+      <span>Theme</span>
+      <select bind:value={form.theme}>
+        <option value="system">Same as the system</option>
+        <option value="light">Light</option>
+        <option value="dark">Dark</option>
+      </select>
+    </label>
+    <label class="check">
+      <input type="checkbox" bind:checked={form.accent} />
+      <span>Use my color for buttons and highlights</span>
+    </label>
+    <label class="check">
+      <input type="checkbox" bind:checked={form.pictures} />
+      <span>Show other people's photos (off: their initials or built-in pictures instead)</span>
+    </label>
+  </fieldset>
 
   <label>
     <span>IP ranges on other subnets</span>
@@ -311,6 +345,8 @@
 </form>
 
 <style>
+  .profile { display: flex; align-items: center; gap: 14px; padding: 12px 14px; border: 1px solid var(--line); border-radius: 12px; }
+  .profile-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
   .settings { max-width: 560px; display: flex; flex-direction: column; gap: 18px; padding: 28px 32px; }
   label, .field { display: flex; flex-direction: column; gap: 6px; }
   label > span, .field > span { font-weight: 600; }

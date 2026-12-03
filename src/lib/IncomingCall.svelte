@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Avatar from "$lib/Avatar.svelte";
   import { onMount } from "svelte";
   import { acceptCall, declineCall } from "$lib/api";
 
@@ -9,9 +10,9 @@
    * `quiet`: do not disturb — no ring sound.
    */
   let {
-    peerName, groupName = null, inCall = false, hasHeld = false, quiet = false, onError,
+    peerId, groupId = null, peerName, groupName = null, inCall = false, hasHeld = false, quiet = false, onError,
   }: {
-    peerName: string; groupName?: string | null; inCall?: boolean; hasHeld?: boolean; quiet?: boolean;
+    peerId: string; groupId?: string | null; peerName: string; groupName?: string | null; inCall?: boolean; hasHeld?: boolean; quiet?: boolean;
     onError: (e: string) => void;
   } = $props();
   let busy = $state(false);
@@ -91,7 +92,7 @@
   <!-- Call waiting: a card in the corner; the current call stays usable. -->
   <div class="card" role="alertdialog" aria-labelledby="incoming-title">
     <div class="row">
-      <div class="avatar" class:group={groupName}>{title.slice(0, 1).toUpperCase()}</div>
+      <Avatar id={groupId ?? peerId} name={title} group={!!groupId} />
       <div class="text">
         <div id="incoming-title" class="name">{title}</div>
         <div class="muted small">{subtitle}{quiet ? " · do not disturb" : ""}</div>
@@ -112,7 +113,7 @@
   <div class="backdrop">
     <div class="dialog" role="alertdialog" aria-labelledby="incoming-title">
       <div class="corner">{@render bell()}</div>
-      <div class="avatar big" class:group={groupName}>{title.slice(0, 1).toUpperCase()}</div>
+      <div class="big"><Avatar id={groupId ?? peerId} name={title} group={!!groupId} size={72} /></div>
       <h2 id="incoming-title">{title}</h2>
       <p class="muted">{subtitle}</p>
       {#if quiet}<p class="muted small dnd">Do not disturb is on</p>{/if}
@@ -136,8 +137,7 @@
     display: flex; flex-direction: column; align-items: center;
   }
   .corner { position: absolute; top: 10px; right: 10px; }
-  .avatar.big { width: 64px; height: 64px; font-size: 26px; margin-bottom: 12px; }
-  .avatar.group { border-radius: 30%; }
+  .big { margin-bottom: 12px; display: grid; justify-content: center; }
   h2 { margin: 0; }
   p { margin: 4px 0 20px; }
   p.dnd { margin: -14px 0 18px; }

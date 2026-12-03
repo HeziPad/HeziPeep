@@ -10,8 +10,12 @@
   import GroupDialog from "$lib/GroupDialog.svelte";
   import { getCurrentWindow, UserAttentionType } from "@tauri-apps/api/window";
   import UpdateBar from "$lib/UpdateBar.svelte";
+  import Avatar from "$lib/Avatar.svelte";
+  import Welcome from "$lib/Welcome.svelte";
+  import ProfileDialog from "$lib/ProfileDialog.svelte";
+  import { looks, setLooks } from "$lib/looks.svelte";
   import {
-    elapsed, getCalls, getGroupCalls, getGroups, onGroupCalls, type GroupCall, getPeers, getSelf, getShares, onCalls, onCallEnded, onCallLog,
+    colorOf, elapsed, getCalls, getGroupCalls, getGroups, onGroupCalls, type GroupCall, getPeers, getSelf, getShares, onCalls, onCallEnded, onCallLog,
     onGroup, onGroupMessage, onMessage, onPeers, onRecording, onShare, getSettings, saveSettings, type RecordingView,
     onTransfer, osLabel, rescan, watchShare, type Calls, type CallView, type Group, type Peer, type SelfInfo, type Settings, type ShareView,
   } from "$lib/api";
@@ -35,6 +39,37 @@
   let selectedGroupId = $state<string | null>(null);
   /** "new" = create a group; a group = add people to it. */
   let groupDialog = $state<"new" | Group | null>(null);
+  let editingProfile = $state(false);
+
+  // Everyone's name, color and picture, for every Avatar.
+  $effect(() => {
+    setLooks(groups.flatMap((g) => g.members.map((m) => ({ id: m.id, name: m.name }))));
+    setLooks(groups.map((g) => ({ id: g.id, name: g.name })));
+    setLooks(peers);
+    if (me) {
+      looks.me = me.id;
+      setLooks([me]);
+    }
+  });
+
+  // Theme and accent color.
+  $effect(() => {
+    const root = document.documentElement;
+    root.dataset.theme = settings?.theme ?? "system";
+    looks.showPictures = settings?.show_pictures ?? true;
+    if (me && (settings?.accent_from_color ?? true)) {
+      root.style.setProperty("--user-color", colorOf(me.id, me.color));
+      root.dataset.accent = "user";
+    } else {
+      root.style.removeProperty("--user-color");
+      delete root.dataset.accent;
+    }
+  });
+
+  async function profileSaved() {
+    me = await getSelf();
+    settings = await getSettings();
+  }
 
   async function refreshGroups() {
     groups = await getGroups();
@@ -192,7 +227,9 @@
 <div class="app">
   <aside>
     <header class="me">
-      <div class="avatar self">{me?.name.slice(0, 1).toUpperCase() ?? "?"}</div>
+      <button class="me-av" title="Edit your profile" aria-label="Edit your profile" onclick={() => (editingProfile = true)} disabled={!me}>
+        {#if me}<Avatar id={me.id} size={40} />{/if}
+      </button>
       <div class="me-text">
         <div class="me-name">{me?.name ?? "…"}</div>
         <div class="muted small">
@@ -236,7 +273,7 @@
           <li>
             <button class="peer" class:sel={g.id === selectedGroupId && !showSettings} class:off={!g.joined}
               onclick={() => selectGroup(g.id)}>
-              <div class="avatar group">{g.name.slice(0, 1).toUpperCase()}</div>
+              <Avatar id={g.id} group />
               <div class="peer-text">
                 <div class="peer-name">
                   {g.name}
@@ -268,7 +305,7 @@
         <li>
           <button class="peer" class:sel={p.id === selectedId && !showSettings} class:off={!p.online}
             onclick={() => selectPeer(p.id)}>
-            <div class="avatar">{p.name.slice(0, 1).toUpperCase()}<span class="dot" class:on={p.online}></span></div>
+            <Avatar id={p.id} online={p.online} />
             <div class="peer-text">
               <div class="peer-name">{p.name}</div>
               <div class="muted small">{p.online ? `${p.ip} · ${osLabel(p.os)}` : "Offline"}</div>
@@ -306,7 +343,7 @@
     {/each}
     <div class="content">
       {#if showSettings}
-        <SettingsPanel {me} onSaved={async () => { me = await getSelf(); settings = await getSettings(); }} />
+        <SettingsPanel {me} onSaved={profileSaved} onEditProfile={() => (editingProfile = true)} />
       {:else if selectedGroup}
         <GroupChat group={selectedGroup} {peers} {me} {call} held={calls.held} sharing={shares.some((s) => s.outgoing)} groupCall={groupCalls.find((c) => c.group_id === selectedGroup.id) ?? null}
           onAddPeople={() => (groupDialog = selectedGroup)} onChange={refreshGroups} />
@@ -327,9 +364,15 @@
   {/if}
   {#if incoming}
     {#key incoming.id}
-      <IncomingCall peerName={nameOf(incoming.peer_id)} groupName={groupName(incoming.group_id)}
+      <IncomingCall peerId={incoming.peer_id} groupId={incoming.group_id} peerName={nameOf(incoming.peer_id)} groupName={groupName(incoming.group_id)}
         inCall={calls.active !== null} hasHeld={calls.held !== null} {quiet} onError={showToast} />
     {/key}
+  {/if}
+  {#if editingProfile && me}
+    <ProfileDialog {me} onClose={() => (editingProfile = false)} onSaved={async () => { editingProfile = false; await profileSaved(); }} />
+  {/if}
+  {#if me && settings && !settings.onboarded}
+    <Welcome {me} {settings} onDone={profileSaved} />
   {/if}
   {#if toast}
     <div class="toast" role="status">{toast}</div>
@@ -352,8 +395,21 @@
     color: var(--text);
     background: var(--bg);
   }
+  /* Dark: chosen, or following the system. */
+  :global(:root[data-theme="dark"]) {
+    --bg: #15181c;
+    --panel: #1d2126;
+    --line: #2c3238;
+    --text: #e7e9ec;
+    --muted: #949ca7;
+    --accent: #5b92f0;
+    --accent-soft: #23324a;
+    --ok: #3cc47c;
+    --err: #f07070;
+    color-scheme: dark;
+  }
   @media (prefers-color-scheme: dark) {
-    :global(:root) {
+    :global(:root[data-theme="system"]) {
       --bg: #15181c;
       --panel: #1d2126;
       --line: #2c3238;
@@ -363,6 +419,22 @@
       --accent-soft: #23324a;
       --ok: #3cc47c;
       --err: #f07070;
+      color-scheme: dark;
+    }
+  }
+  /* My color as the accent (a bit lighter on dark backgrounds). */
+  :global(:root[data-accent="user"]) {
+    --accent: var(--user-color);
+    --accent-soft: color-mix(in srgb, var(--user-color) 13%, var(--panel));
+  }
+  :global(:root[data-accent="user"][data-theme="dark"]) {
+    --accent: color-mix(in srgb, var(--user-color) 80%, white);
+    --accent-soft: color-mix(in srgb, var(--user-color) 24%, var(--panel));
+  }
+  @media (prefers-color-scheme: dark) {
+    :global(:root[data-accent="user"][data-theme="system"]) {
+      --accent: color-mix(in srgb, var(--user-color) 80%, white);
+      --accent-soft: color-mix(in srgb, var(--user-color) 24%, var(--panel));
     }
   }
   :global(body) { margin: 0; }
@@ -391,11 +463,6 @@
   :global(dl) { display: grid; grid-template-columns: 140px 1fr; gap: 8px 16px; margin: 20px 0; }
   :global(dt) { color: var(--muted); }
   :global(dd) { margin: 0; word-break: break-all; }
-  :global(.avatar) {
-    position: relative; flex: none; width: 34px; height: 34px; border-radius: 50%;
-    display: grid; place-items: center; font-weight: 600;
-    background: var(--accent-soft); color: var(--accent);
-  }
   :global(.dot) {
     position: absolute; right: -1px; bottom: -1px; width: 11px; height: 11px; border-radius: 50%;
     background: var(--muted); border: 2px solid var(--panel);
@@ -415,7 +482,8 @@
   .me { display: flex; align-items: center; gap: 10px; padding: 14px; border-bottom: 1px solid var(--line); }
   .me-text { flex: 1; min-width: 0; }
   .me-name { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .avatar.self { background: var(--accent); color: #fff; }
+  .me-av { border: 0; padding: 0; background: none; border-radius: 50%; display: grid; transition: transform 0.15s; }
+  .me-av:hover { transform: scale(1.06); }
   .icon { border: 0; background: none; padding: 6px; border-radius: 6px; color: var(--muted); display: grid; }
   .icon:hover, .icon.active { background: var(--accent-soft); color: var(--accent); }
   .icon.on { background: color-mix(in srgb, #7c5cff 16%, transparent); color: #7c5cff; }
@@ -427,7 +495,6 @@
 
   .peers { list-style: none; margin: 0; padding: 0 6px; overflow: auto; flex: 1; }
   .peers.groups { flex: 0 1 auto; max-height: 40%; }
-  .avatar.group { border-radius: 10px; }
   .live { color: var(--ok); font-size: 11px; font-weight: 600; margin-left: 4px; }
   .hint { margin: 0; padding: 0 14px 6px; }
   .peer {
@@ -437,6 +504,7 @@
   .peer:hover { background: var(--bg); }
   .peer.sel { background: var(--accent-soft); }
   .peer.off .peer-name { color: var(--muted); }
+  .peer.off :global(.av) { opacity: 0.6; filter: saturate(0.5); }
   .peer-text { min-width: 0; flex: 1; }
   .peer-name { font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .unread {

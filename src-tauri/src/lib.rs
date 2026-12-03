@@ -11,6 +11,7 @@ mod node;
 mod protocol;
 mod screen;
 mod sound;
+mod profile;
 mod ranges;
 mod record;
 mod relay;
@@ -55,6 +56,8 @@ struct SelfInfo {
     recordings_dir: String,
     data_dir: String,
     version: String,
+    color: String,
+    avatar: String,
 }
 
 type CmdResult<T> = Result<T, String>;
@@ -80,6 +83,8 @@ async fn get_self(state: State<'_, AppState>) -> CmdResult<SelfInfo> {
         recordings_dir: recordings_dir(&settings, &state.default_recordings).to_string_lossy().to_string(),
         data_dir: state.dir.to_string_lossy().to_string(),
         version: env!("CARGO_PKG_VERSION").into(),
+        color: settings.color.clone(),
+        avatar: settings.avatar.clone(),
     })
 }
 
@@ -123,6 +128,19 @@ async fn save_settings(state: State<'_, AppState>, settings: Settings) -> CmdRes
     });
     *state.settings.lock().unwrap() = s.clone();
     Ok(s)
+}
+
+/// Keep a new picture of our own; returns its key, which the page then saves in the settings.
+#[tauri::command]
+async fn set_custom_avatar(state: State<'_, AppState>, data: Vec<u8>) -> CmdResult<String> {
+    state.node.profiles.save_own(&data).map_err(err)
+}
+
+/// A custom profile picture, fetched from `peer_id` the first time.
+#[tauri::command]
+async fn avatar_image(state: State<'_, AppState>, key: String, peer_id: Option<String>) -> Result<tauri::ipc::Response, String> {
+    let b = state.node.profiles.image(&key, peer_id.as_deref()).await.map_err(err)?;
+    Ok(tauri::ipc::Response::new(b))
 }
 
 /// The relay's numbers while "Relay between networks" is on.
@@ -616,6 +634,8 @@ pub fn run() {
             get_peers,
             get_settings,
             save_settings,
+            set_custom_avatar,
+            avatar_image,
             relay_status,
             rescan,
             backup_identity,
@@ -774,7 +794,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         }),
     };
     let node = tauri::async_runtime::block_on(Node::start(
-        node::Config { update_dir: dir.join("updates"), ..node::Config::default() },
+        node::Config { update_dir: dir.join("updates"), avatar_dir: dir.join("avatars"), ..node::Config::default() },
         &identity,
         store,
         settings.clone(),

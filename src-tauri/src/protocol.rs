@@ -25,6 +25,12 @@ pub struct PeerInfo {
     /// Relays between networks (see `relay.rs`): peers at its IP on other ports are relayed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub relay: bool,
+    /// Profile color `#rrggbb`; empty = derived from the id by the UI.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub color: String,
+    /// Profile picture key (see `profile.rs`); empty = initials.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub avatar: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -80,6 +86,12 @@ impl PeerInfo {
         }
         self.os = clean(&self.os, 16);
         self.version = clean(&self.version, 16);
+        if !crate::profile::valid_color(&self.color) {
+            self.color.clear();
+        }
+        if !crate::profile::valid_avatar(&self.avatar) {
+            self.avatar.clear();
+        }
         Some(self)
     }
 }
@@ -99,6 +111,8 @@ mod tests {
             hidden: false,
             update: None,
             relay: false,
+            color: String::new(),
+            avatar: String::new(),
         }
     }
 

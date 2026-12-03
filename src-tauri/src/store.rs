@@ -64,6 +64,8 @@ pub struct KnownPeer {
     pub last_seen: i64,
     pub verified: bool,
     pub fingerprint: String,
+    pub color: String,
+    pub avatar: String,
 }
 
 pub fn now_ms() -> i64 {
@@ -234,6 +236,12 @@ fn migrate(db: &Connection) -> Result<()> {
              ALTER TABLE group_messages ADD COLUMN sig BLOB;",
         )?;
     }
+    if !has_column(db, "known_peers", "color")? {
+        db.execute_batch(
+            "ALTER TABLE known_peers ADD COLUMN color TEXT NOT NULL DEFAULT '';
+             ALTER TABLE known_peers ADD COLUMN avatar TEXT NOT NULL DEFAULT '';",
+        )?;
+    }
     let has_group: bool = db
         .prepare("SELECT 1 FROM pragma_table_info('transfers') WHERE name = 'group_id'")?
         .exists([])?;
@@ -295,7 +303,7 @@ impl Store {
 
     pub fn known_peers(&self) -> Result<Vec<KnownPeer>> {
         let db = self.db.lock().unwrap();
-        let mut st = db.prepare("SELECT id, name, os, last_seen, verified, public_key FROM known_peers")?;
+        let mut st = db.prepare("SELECT id, name, os, last_seen, verified, public_key, color, avatar FROM known_peers")?;
         let rows = st.query_map([], |r| {
             let key: Vec<u8> = r.get(5)?;
             let key: [u8; 32] = key.try_into().unwrap_or([0; 32]);
@@ -306,9 +314,21 @@ impl Store {
                 last_seen: r.get(3)?,
                 verified: r.get(4)?,
                 fingerprint: crate::identity::fingerprint(&key),
+                color: r.get(6)?,
+                avatar: r.get(7)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Keep a known peer's name and look up to date (no-op when unknown or unchanged).
+    pub fn update_looks(&self, id: &str, name: &str, color: &str, avatar: &str) -> Result<()> {
+        self.db.lock().unwrap().execute(
+            "UPDATE known_peers SET name = ?2, color = ?3, avatar = ?4
+             WHERE id = ?1 AND (name != ?2 OR color != ?3 OR avatar != ?4)",
+            params![id, name, color, avatar],
+        )?;
+        Ok(())
     }
 
     pub fn set_verified(&self, id: &str, verified: bool) -> Result<()> {
@@ -795,6 +815,10 @@ mod tests {
         assert_eq!((k[0].name.as_str(), k[0].os.as_str(), k[0].verified), ("Desk 2", "linux", false));
         s.set_verified("p", true).unwrap();
         assert!(s.known_peers().unwrap()[0].verified);
+        s.update_looks("p", "Desk 3", "#112233", "b:fox").unwrap();
+        s.update_looks("unknown", "X", "", "").unwrap();
+        let k = &s.known_peers().unwrap()[0];
+        assert_eq!((k.name.as_str(), k.color.as_str(), k.avatar.as_str()), ("Desk 3", "#112233", "b:fox"));
         assert!(s.set_verified("nobody", true).is_err());
     }
 

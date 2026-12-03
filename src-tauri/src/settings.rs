@@ -36,6 +36,18 @@ pub struct Settings {
     /// Relay between networks that can't reach each other (see `relay.rs`). Only for the one
     /// PC that all of them can reach.
     pub relay: bool,
+    /// Profile color `#rrggbb`; empty = picked from the device id.
+    pub color: String,
+    /// Profile picture key (see `profile.rs`); empty = initials.
+    pub avatar: String,
+    /// The welcome window was finished or skipped.
+    pub onboarded: bool,
+    /// `system`, `light` or `dark`.
+    pub theme: String,
+    /// Use the profile color for buttons and highlights.
+    pub accent_from_color: bool,
+    /// Show other people's pictures (off = initials only).
+    pub show_pictures: bool,
 }
 
 impl Default for Settings {
@@ -55,6 +67,12 @@ impl Default for Settings {
             invisible: false,
             screen_bitrate_kbps: crate::video::BITRATE_AUTO,
             relay: false,
+            color: String::new(),
+            avatar: String::new(),
+            onboarded: false,
+            theme: "system".into(),
+            accent_from_color: true,
+            show_pictures: true,
         }
     }
 }
@@ -111,6 +129,16 @@ impl Settings {
         if !self.recordings_dir.is_empty() && !Path::new(&self.recordings_dir).is_absolute() {
             bail!("The recordings folder must be a full path.");
         }
+        self.color = self.color.trim().to_lowercase();
+        if !crate::profile::valid_color(&self.color) {
+            bail!("The color must look like #12abef.");
+        }
+        if !crate::profile::valid_avatar(&self.avatar) {
+            bail!("Unknown profile picture.");
+        }
+        if !matches!(self.theme.as_str(), "system" | "light" | "dark") {
+            self.theme = "system".into();
+        }
         Ok(self)
     }
 }
@@ -159,5 +187,11 @@ mod tests {
         // Settings saved by older versions have no bitrate: automatic.
         let old: Settings = serde_json::from_str(r#"{"display_name":"A"}"#).unwrap();
         assert_eq!(old.screen_bitrate_kbps, 0);
+        // …and haven't seen the welcome window yet; new switches are on.
+        assert!(!old.onboarded && old.show_pictures && old.accent_from_color);
+        assert!(Settings { color: "red".into(), ..base.clone() }.normalized().is_err());
+        assert!(Settings { avatar: "x:1".into(), ..base.clone() }.normalized().is_err());
+        let s = Settings { color: " #12ABEF".into(), avatar: "b:fox".into(), ..base.clone() }.normalized().unwrap();
+        assert_eq!(s.color, "#12abef");
     }
 }

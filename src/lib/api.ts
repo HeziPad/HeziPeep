@@ -18,6 +18,9 @@ export interface Peer {
   unread: number;
   /** The version they run, while online. */
   version: string | null;
+  /** Profile color ("" = from the id, see `colorOf`) and picture key ("" = initials). */
+  color: string;
+  avatar: string;
 }
 
 export interface SelfInfo {
@@ -34,6 +37,8 @@ export interface SelfInfo {
   recordings_dir: string;
   data_dir: string;
   version: string;
+  color: string;
+  avatar: string;
 }
 
 /** Whether version `a` (like "0.3.4") is older than `b`. */
@@ -65,7 +70,62 @@ export interface Settings {
   screen_bitrate_kbps: number;
   /** This PC relays between networks that can't reach each other (e.g. separate VLANs). */
   relay: boolean;
+  /** Profile color "#rrggbb" ("" = from the device id). */
+  color: string;
+  /** Profile picture: "" initials, "b:<name>" built-in, "c:<hash>" own picture. */
+  avatar: string;
+  /** The welcome window was finished or skipped. */
+  onboarded: boolean;
+  theme: "system" | "light" | "dark";
+  /** Use the profile color for buttons and highlights. */
+  accent_from_color: boolean;
+  /** Show other people's pictures (off = initials). */
+  show_pictures: boolean;
 }
+
+/** Profile colors to choose from (all readable with white text). */
+export const PALETTE = [
+  "#2f6fde", "#1d8fb8", "#138a7e", "#3f9a3a", "#8a8a1e", "#b8780b",
+  "#e07a1f", "#d9482b", "#e0457b", "#c2408f", "#7c5cff", "#5b6b7d",
+];
+
+/** Someone's color: their choice, or one picked from their id (stable everywhere). */
+export function colorOf(id: string, color?: string | null): string {
+  if (color) return color;
+  let h = 0;
+  for (const c of id) h = (h * 31 + c.charCodeAt(0)) >>> 0;
+  return PALETTE[h % PALETTE.length];
+}
+
+/** Up to two letters for a name: "Hezi Peep" → "HP", "reception" → "R". */
+export function initials(name: string): string {
+  const words = name.trim().split(/[\s._-]+/).filter(Boolean);
+  if (!words.length) return "?";
+  const first = [...words[0]][0] ?? "?";
+  const second = words.length > 1 ? [...words[words.length - 1]][0] ?? "" : "";
+  return (first + second).toUpperCase();
+}
+
+const avatarUrls = new Map<string, Promise<string | null>>();
+
+/** A custom picture as an object URL (fetched from `peerId` the first time); null if unavailable. */
+export function avatarUrl(key: string, peerId?: string | null): Promise<string | null> {
+  let p = avatarUrls.get(key);
+  if (!p) {
+    p = invoke<ArrayBuffer>("avatar_image", { key, peerId: peerId ?? null })
+      .then((b) => URL.createObjectURL(new Blob([b])))
+      .catch(() => {
+        // Try again later (they may come online).
+        setTimeout(() => avatarUrls.delete(key), 30_000);
+        return null;
+      });
+    avatarUrls.set(key, p);
+  }
+  return p;
+}
+
+/** Keep a new picture of my own (JPEG/PNG bytes); returns its key for the settings. */
+export const setCustomAvatar = (data: Uint8Array) => invoke<string>("set_custom_avatar", { data: Array.from(data) });
 
 export interface RelayStats {
   clients: number;

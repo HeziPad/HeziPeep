@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Avatar from "$lib/Avatar.svelte";
   import { onMount, tick } from "svelte";
   import { ask, open } from "@tauri-apps/plugin-dialog";
   import { getCurrentWebview } from "@tauri-apps/api/webview";
@@ -338,7 +339,7 @@
 
 <section class="chat">
   <header>
-    <div class="avatar group">{group.name.slice(0, 1).toUpperCase()}</div>
+    <Avatar id={group.id} group size={38} />
     <div class="who">
       <div class="name">{group.name}</div>
       <div class="muted small members">
@@ -381,7 +382,7 @@
         {#each group.members as m (m.id)}
           {@const p = peerOf(m.id)}
           <li>
-            <span class="avatar sm">{nameOf(m.id).slice(0, 1).toUpperCase()}<span class="dot" class:on={m.id === me?.id || p?.online}></span></span>
+            <Avatar id={m.id} name={nameOf(m.id)} size={26} online={m.id === me?.id || !!p?.online} />
             <span>{nameOf(m.id)}</span>
             <span class="muted small">{m.id === me?.id ? "You" : presence(m.id)}</span>
             {#if m.id === me?.id ? me?.version : p?.version}
@@ -495,7 +496,6 @@
   .name { font-weight: 600; font-size: 15px; }
   .members { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .old { color: #c77d00; font-weight: 600; }
-  .avatar.group { border-radius: 10px; }
   .call { display: flex; align-items: center; gap: 6px; }
   .call:disabled { opacity: 0.5; }
   .callnote {
@@ -503,7 +503,6 @@
     background: color-mix(in srgb, var(--ok) 10%, var(--panel));
   }
   .dot-live { width: 8px; height: 8px; border-radius: 50%; background: var(--ok); }
-  .avatar.sm { width: 26px; height: 26px; font-size: 12px; }
 
   .info { padding: 14px 20px; border-bottom: 1px solid var(--line); background: var(--panel); display: flex; flex-direction: column; gap: 10px; align-items: flex-start; }
   .info h3 { margin: 0; }

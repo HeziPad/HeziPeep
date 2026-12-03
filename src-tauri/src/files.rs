@@ -284,7 +284,7 @@ impl Files {
         let group_id = (!t.group_id.is_empty()).then(|| t.group_id.clone());
         let req = Request::FileOffer { id: id.clone(), name: t.name.clone(), size: t.size, group_id };
         match self.0.transport.request(&peer_id, &req).await {
-            Ok(Response::Ok | Response::Have { .. }) => {
+            Ok(Response::Ok | Response::Have { .. } | Response::Avatar { .. }) => {
                 let _ = self.0.store.transition(&peer_id, &id, &["pending"], "offered", None);
                 self.emit(&peer_id, &id, 0);
             }

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Avatar from "$lib/Avatar.svelte";
   import { addGroupMembers, createGroup, osLabel, type Group, type Peer } from "$lib/api";
 
   /** Without `group`: create a new group. With it: add people to that group. */
@@ -58,7 +59,7 @@
           <label class:off={!p.online}>
             <input type="checkbox" checked={picked.includes(p.id)} onchange={() => toggle(p.id)}
               disabled={!picked.includes(p.id) && total >= MAX} />
-            <span class="avatar sm">{p.name.slice(0, 1).toUpperCase()}<span class="dot" class:on={p.online}></span></span>
+            <Avatar id={p.id} size={28} online={p.online} />
             <span class="who">
               <span>{p.name}</span>
               <span class="muted small">{p.online ? `${p.ip} · ${osLabel(p.os)}` : "Offline — gets the group when back"}</span>
@@ -104,7 +105,6 @@
   label:hover { background: var(--bg); }
   label.off .who > span:first-child { color: var(--muted); }
   .who { display: flex; flex-direction: column; min-width: 0; }
-  .avatar.sm { width: 28px; height: 28px; font-size: 12px; }
   .none { padding: 14px; text-align: center; }
   .error { color: var(--err); }
   .actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; }

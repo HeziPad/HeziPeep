@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Avatar from "$lib/Avatar.svelte";
   import { onMount, tick } from "svelte";
   import { open } from "@tauri-apps/plugin-dialog";
   import { getCurrentWebview } from "@tauri-apps/api/webview";
@@ -236,7 +237,7 @@
 
 <section class="chat">
   <header>
-    <div class="avatar">{peer.name.slice(0, 1).toUpperCase()}<span class="dot" class:on={peer.online}></span></div>
+    <Avatar id={peer.id} online={peer.online} size={38} />
     <div class="who">
       <div class="name">
         {peer.name}

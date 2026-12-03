@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Avatar from "$lib/Avatar.svelte";
   import { onMount } from "svelte";
   import { elapsed, endHeldCall, hangUp, ringGroupMember, setMuted, setPeerMuted, swapCalls, type CallView } from "$lib/api";
 
@@ -100,7 +101,7 @@
           <li class:speaking={p.level > 0.05 && !p.held && !p.muted} class:onhold={p.held} class:silenced={p.muted}>
             <button class="chip" onclick={() => run(() => setPeerMuted(p.id, !p.muted))} aria-pressed={p.muted}
               title={`${nameOf(p.id)}${p.held ? " (on hold)" : ""} · ${p.muted ? "muted for you: click to hear them again" : "click to mute them (only for you)"}`}>
-              <span class="avatar sm">{nameOf(p.id).slice(0, 1).toUpperCase()}</span>
+              <Avatar id={p.id} name={nameOf(p.id)} size={24} ring={p.level > 0.05 && !p.held && !p.muted} />
               <span class="pname">{nameOf(p.id)}</span>
               {#if p.held}<span class="badge" aria-label="on hold">❚❚</span>{/if}
               {#if p.muted}
@@ -136,7 +137,7 @@
               {:else}
                 {#each inviteable as m (m.id)}
                   <button role="menuitem" onclick={() => ring([m.id])}>
-                    <span class="avatar xs">{m.name.slice(0, 1).toUpperCase()}</span>
+                    <Avatar id={m.id} name={m.name} size={22} />
                     <span class="mname">{m.name}</span>
                     <span class="ring small">Ring</span>
                   </button>
@@ -218,8 +219,6 @@
   .people .chip { display: flex; align-items: center; gap: 5px; padding: 0; border: 0; background: none; color: inherit; font: inherit; cursor: pointer; }
   .people li.silenced .pname { text-decoration: line-through; opacity: 0.7; }
   .mutedicon { color: #d64545; }
-  .people .avatar.sm { width: 24px; height: 24px; font-size: 11px; box-shadow: 0 0 0 2px transparent; transition: box-shadow 0.15s; }
-  .people li.speaking .avatar.sm { box-shadow: 0 0 0 2px var(--ok); }
   .badge { font-size: 9px; color: var(--muted); }
   .pname { white-space: nowrap; max-width: 90px; overflow: hidden; text-overflow: ellipsis; }
   .round {
@@ -241,7 +240,6 @@
     background: none; text-align: left; color: var(--text);
   }
   .menu button:hover { background: var(--line); }
-  .menu .avatar.xs { width: 22px; height: 22px; font-size: 10px; }
   .menu .mname { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .menu .ring { color: var(--ok); font-weight: 600; }
   .menu .all { justify-content: center; font-weight: 600; color: var(--ok); border-top: 1px solid var(--line); border-radius: 0 0 8px 8px; }

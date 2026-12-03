@@ -10,6 +10,7 @@ use crate::group::{GroupView, Groups};
 use crate::update::{UpdateView, Updates};
 use crate::voice::{CallEvents, CallView, CallsView, Devices, GroupCallView, Voice};
 use crate::identity::Identity;
+use crate::profile::Profiles;
 use crate::settings::Settings;
 use crate::store::{now_ms, CallLogEntry, GroupMessage, Message, Store, Transfer};
 use crate::tls;
@@ -27,6 +28,8 @@ pub struct Config {
     pub quic_port_span: u16,
     /// Where update installers are kept.
     pub update_dir: PathBuf,
+    /// Where profile pictures are cached.
+    pub avatar_dir: PathBuf,
     /// The release signing key, and the version we are (tests use their own).
     pub release_key: String,
     pub version: String,
@@ -39,6 +42,7 @@ impl Default for Config {
             quic_base_port: transport::QUIC_BASE_PORT,
             quic_port_span: transport::QUIC_PORT_SPAN,
             update_dir: std::env::temp_dir().join("hezipeep-updates"),
+            avatar_dir: std::env::temp_dir().join("hezipeep-avatars"),
             release_key: crate::update::RELEASE_KEY.to_string(),
             version: env!("CARGO_PKG_VERSION").to_string(),
         }
@@ -64,6 +68,9 @@ pub struct PeerView {
     pub unread: u32,
     /// The version they run, while online (None when offline or invisible).
     pub version: Option<String>,
+    /// Profile color and picture key (empty = default).
+    pub color: String,
+    pub avatar: String,
 }
 
 #[derive(Clone)]
@@ -77,6 +84,7 @@ pub struct Node {
     pub groups: Groups,
     pub updates: Updates,
     pub store: Arc<Store>,
+    pub profiles: Profiles,
 }
 
 /// Platform media: sound devices and screen capture.
@@ -132,6 +140,8 @@ pub fn peer_views(found: Vec<discovery::Peer>, store: &Store) -> Vec<PeerView> {
                 // last connected, not their beacons).
                 online: p.online && !p.hidden,
                 version: (p.online && !p.hidden).then_some(p.version),
+                color: p.color,
+                avatar: p.avatar,
                 last_seen_secs: match k {
                     Some(k) if p.hidden => ((now - k.last_seen).max(0) / 1000) as u64,
                     _ => p.last_seen_secs,
@@ -157,6 +167,8 @@ pub fn peer_views(found: Vec<discovery::Peer>, store: &Store) -> Vec<PeerView> {
             verified: k.verified,
             fingerprint: Some(k.fingerprint),
             version: None,
+            color: k.color,
+            avatar: k.avatar,
         });
     }
     out.sort_by(|a, b| b.online.cmp(&a.online).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
@@ -199,6 +211,10 @@ impl Node {
         let transport = Transport::bind(cfg.quic_base_port, cfg.quic_port_span, identity.id.clone(), creds, store.clone())?;
         let s = store.clone();
         let disc = Discovery::start(cfg.discovery, identity.id.clone(), transport.port(), settings, move |peers| {
+            // Remember how known peers look, so they keep it while offline.
+            for p in peers.iter().filter(|p| p.online) {
+                let _ = s.update_looks(&p.id, &p.name, &p.color, &p.avatar);
+            }
             on_peers(peer_views(peers, &s))
         })
         .await?;
@@ -241,7 +257,8 @@ impl Node {
             Arc::from(on_group),
             Arc::from(on_group_message),
         );
-        let (c, f, v, sc, g) = (chat.clone(), files.clone(), voice.clone(), screen.clone(), groups.clone());
+        let profiles = Profiles::new(cfg.avatar_dir.clone(), transport.clone());
+        let (c, f, v, sc, g, pr) = (chat.clone(), files.clone(), voice.clone(), screen.clone(), groups.clone(), profiles.clone());
         let sc2 = screen.clone();
         let screen_stream: StreamHandler = Arc::new(move |from, send, recv| Box::pin(sc2.clone().serve(from, send, recv)));
         let sc4 = screen.clone();
@@ -281,6 +298,7 @@ impl Node {
                 Request::GroupChat { group_id, id, ts, text } => g.on_chat(&from, group_id, id, ts, text),
                 Request::GroupMessages { group_id, msgs } => g.on_messages(&from, group_id, msgs),
                 Request::GroupHave { group_id, since, digest } => g.on_have(&from, group_id, since, digest),
+                Request::GetAvatar { key } => pr.serve(&key),
             }),
             HashMap::from([
                 (transport::KIND_FILE, file_stream),
@@ -296,7 +314,7 @@ impl Node {
         screen.start();
         groups.start();
         updates.start();
-        Ok(Self { disc, transport, chat, files, voice, screen, groups, updates, store })
+        Ok(Self { disc, transport, chat, files, voice, screen, groups, updates, store, profiles })
     }
 
     pub fn peers(&self) -> Vec<PeerView> {
@@ -471,6 +489,8 @@ mod tests {
         };
         let mut c = c;
         c.update_dir = downloads.with_extension("updates");
+        c.avatar_dir = downloads.with_extension("avatars");
+        let _ = std::fs::remove_dir_all(&c.avatar_dir);
         let _ = std::fs::remove_dir_all(&c.update_dir);
         c.release_key = crate::update::tests::TEST_KEY.to_string();
         let node = Node::start(c, id, Arc::new(Store::memory()), settings, downloads.clone(), media, events).await.unwrap();
@@ -484,6 +504,30 @@ mod tests {
         let p = dir.join(name);
         std::fs::write(&p, &data).unwrap();
         (p, data)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn profile_color_and_picture() {
+        let (ia, ib) = (ident(74), ident(75));
+        let a = start(cfg(18454, 18460), &ia, "A").await;
+        let b = start(cfg(18454, 18460), &ib, "B").await;
+        until("discovery", || a.node.disc.is_online(&ib.id) && b.node.disc.is_online(&ia.id)).await;
+
+        // A picks a color and a custom picture; B sees both in A's beacon.
+        let jpeg = [&[0xffu8, 0xd8, 0xff, 0xe0][..], &[7u8; 5000]].concat();
+        let key = a.node.profiles.save_own(&jpeg).unwrap();
+        let settings = Settings { display_name: "A".into(), color: "#ff8800".into(), avatar: key.clone(), ..Settings::default() };
+        a.node.disc.update_settings(settings);
+        until("looks", || b.node.disc.peer(&ia.id).is_some_and(|p| p.color == "#ff8800" && p.avatar == key)).await;
+
+        // B fetches it once; after that it comes from B's cache (no peer needed).
+        assert_eq!(b.node.profiles.image(&key, Some(&ia.id)).await.unwrap(), jpeg);
+        assert_eq!(b.node.profiles.image(&key, None).await.unwrap(), jpeg);
+        // A key A doesn't have, and things that aren't pictures, are refused.
+        let other = format!("c:{}", "0".repeat(32));
+        assert!(b.node.profiles.image(&other, Some(&ia.id)).await.is_err());
+        assert!(a.node.profiles.save_own(b"<html>").is_err());
+        assert!(a.node.profiles.save_own(&vec![0xff; crate::profile::MAX_BYTES + 1]).is_err());
     }
 
     #[tokio::test(flavor = "multi_thread")]

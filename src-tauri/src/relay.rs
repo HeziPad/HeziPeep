@@ -355,6 +355,8 @@ mod tests {
             hidden: false,
             update: None,
             relay: false,
+            color: String::new(),
+            avatar: String::new(),
         }
     }
 

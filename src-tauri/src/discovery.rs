@@ -111,6 +111,8 @@ pub struct Peer {
     pub version: String,
     pub via: Via,
     pub last_seen_secs: u64,
+    pub color: String,
+    pub avatar: String,
 }
 
 struct Entry {
@@ -174,6 +176,8 @@ impl Discovery {
             hidden: settings.invisible,
             update: None,
             relay: false,
+            color: settings.color.clone(),
+            avatar: settings.avatar.clone(),
         };
         let relay_on = settings.relay;
         let inner = Arc::new(Inner {
@@ -252,6 +256,8 @@ impl Discovery {
             let mut me = i.me.lock().unwrap();
             me.name = new.display_name.clone();
             me.hidden = new.invisible;
+            me.color = new.color.clone();
+            me.avatar = new.avatar.clone();
         }
         if old.multicast_ttl != new.multicast_ttl {
             if let Err(e) = i.sock.set_multicast_ttl_v4(new.multicast_ttl) {
@@ -462,6 +468,8 @@ impl Inner {
             version: e.info.version.clone(),
             via: e.via,
             last_seen_secs: (now - e.last_seen).as_secs(),
+            color: e.info.color.clone(),
+            avatar: e.info.avatar.clone(),
         }
     }
 

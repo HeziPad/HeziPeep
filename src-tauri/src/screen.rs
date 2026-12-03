@@ -1054,7 +1054,7 @@ impl Screen {
         }
         let control = view.can_control;
         match self.0.transport.request(peer_id, &Request::ScreenOffer { id: id.clone(), group_id: None, control, recording: false }).await {
-            Ok(Response::Ok | Response::Have { .. }) => {
+            Ok(Response::Ok | Response::Have { .. } | Response::Avatar { .. }) => {
                 if let Some(o) = self.0.outgoing.lock().unwrap().as_mut().filter(|o| o.id == id) {
                     o.offered.insert(peer_id.to_string());
                 }
