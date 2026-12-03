@@ -520,6 +520,66 @@ impl ScreenSource for FakeSource {
     }
 }
 
+/// Test source: a detailed 1920x1080 picture panning at 60 fps that cuts to a completely
+/// different one every second (like scene changes in a film).
+#[cfg(test)]
+pub struct SceneCutSource;
+
+#[cfg(test)]
+impl ScreenSource for SceneCutSource {
+    fn start(&self) -> CaptureFuture {
+        Box::pin(async {
+            let (tx, frames) = watch::channel(None);
+            let (closed_tx, closed) = watch::channel(false);
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let s2 = stop.clone();
+            std::thread::spawn(move || {
+                let (w, h, extra) = (1920usize, 1080usize, 400usize);
+                let tw = w + extra;
+                let texture = |seed: u32| -> Vec<u8> {
+                    let mut s = seed.wrapping_mul(2654435761) | 1;
+                    let mut d = vec![0u8; tw * h * 4];
+                    for y in 0..h {
+                        for x in 0..tw {
+                            s ^= s << 13;
+                            s ^= s >> 17;
+                            s ^= s << 5;
+                            let n = (s % 60) as i32;
+                            let base = ((x * (seed as usize + 1) + y * 3) / 9 % 200) as i32;
+                            let c = |k: i32| (base + n + k).clamp(0, 255) as u8;
+                            d[(y * tw + x) * 4..(y * tw + x) * 4 + 4].copy_from_slice(&[c(seed as i32 * 30), c(40), c(-30), 255]);
+                        }
+                    }
+                    d
+                };
+                let scenes = [texture(1), texture(5), texture(3)];
+                let start = std::time::Instant::now();
+                let mut t = 0usize;
+                while !s2.load(std::sync::atomic::Ordering::SeqCst) {
+                    let src = &scenes[(t / 60) % scenes.len()];
+                    let off = (t * 2) % extra;
+                    let mut data = Vec::with_capacity(w * h * 4);
+                    for y in 0..h {
+                        data.extend_from_slice(&src[(y * tw + off) * 4..(y * tw + off + w) * 4]);
+                    }
+                    let _ = tx.send(Some(Arc::new(RawFrame { width: w, height: h, stride: w * 4, format: PixFmt::Bgrx, data })));
+                    t += 1;
+                    let due = start + std::time::Duration::from_micros(t as u64 * 16_667);
+                    std::thread::sleep(due.saturating_duration_since(std::time::Instant::now()));
+                }
+                let _ = closed_tx.send(true);
+            });
+            struct StopGuard(Arc<std::sync::atomic::AtomicBool>);
+            impl Drop for StopGuard {
+                fn drop(&mut self) {
+                    self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+            Ok(Capture { frames, closed, target: None, _stop: Box::new(StopGuard(stop)) })
+        })
+    }
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod real_tests {
     use super::*;

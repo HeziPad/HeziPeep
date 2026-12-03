@@ -23,6 +23,7 @@ cargo test real_devices -- --ignored --nocapture         # real mic/speakers
 cargo test real_screen_capture -- --ignored --nocapture  # real portal capture; user must pick in GNOME dialog
 cargo test bench_1080p -- --ignored --nocapture          # H.264 encode speed
 HEZIPEEP_SOAK_SECS=300 cargo test soak -- --ignored --nocapture  # memory soak (call+share+chat)
+HEZIPEEP_KBPS=0 HEZIPEEP_TEST_LINK_MBPS=25 cargo test scene_cut_share -- --ignored --nocapture  # 1080p scene cuts: longest viewer freeze (link limit optional)
 ```
 
 Two independent copies on one machine: `HEZIPEEP_PROFILE=a …/hezipeep & HEZIPEEP_PROFILE=b …/hezipeep &`

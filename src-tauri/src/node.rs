@@ -487,6 +487,10 @@ mod tests {
     }
 
     async fn start_settings(c: Config, id: &Identity, settings: Settings, mic: bool) -> TestNode {
+        start_media(c, id, settings, mic, Arc::new(crate::capture::FakeSource)).await
+    }
+
+    async fn start_media(c: Config, id: &Identity, settings: Settings, mic: bool, screen: Arc<dyn crate::capture::ScreenSource>) -> TestNode {
         let inbox = Arc::new(Mutex::new(Vec::new()));
         let transfers = Arc::new(Mutex::new(Vec::new()));
         let calls = Arc::new(Mutex::new(Vec::new()));
@@ -523,7 +527,7 @@ mod tests {
         let input = crate::control::FakeInput::default();
         let media = Media {
             audio: Arc::new(FakeAudio { played: played.clone(), mic }),
-            screen: Arc::new(crate::capture::FakeSource),
+            screen,
             sound: Arc::new(crate::sound::FakeSound { played: sound_played.clone() }),
             control: Arc::new(input.clone()),
         };
@@ -1320,6 +1324,56 @@ mod tests {
         a.node.screen.stop_share();
         until("injector released at the end", || open() == 0).await;
         until("share ended at B", || view(&b, &id).is_none()).await;
+    }
+
+    /// A 1080p film-like share (a scene cut every second) at each bitrate, watched by a
+    /// viewer that decodes like the window does: prints the longest freeze and how often
+    /// the viewer had to wait for a keyframe. cargo test scene_cut_share -- --ignored --nocapture
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn scene_cut_share() {
+        let (ia, ib) = (ident(90), ident(91));
+        let settings = |n: &str| Settings { display_name: n.into(), voice_processing: false, ..Settings::default() };
+        let a = start_media(cfg(47454, 47460), &ia, settings("A"), true, Arc::new(crate::capture::SceneCutSource)).await;
+        let b = start_settings(cfg(47454, 47460), &ib, settings("B"), true).await;
+        until("discovery", || a.node.disc.is_online(&ib.id) && b.node.disc.is_online(&ia.id)).await;
+        let kbps: u32 = std::env::var("HEZIPEEP_KBPS").ok().and_then(|k| k.parse().ok()).unwrap_or(BITRATE_AUTO);
+        let share = a.node.screen.start_share(&ib.id, ShareMode::Smooth, kbps, false).await.unwrap();
+        until("offer at B", || b.last_share().is_some_and(|s| s.id == share.id)).await;
+        b.node.screen.watch(&share.id).unwrap();
+        b.node.screen.set_packets(&share.id, true);
+        let mut dec = crate::video::VideoDecoder::new().unwrap();
+        let (mut buf, mut last, mut worst, mut frames) = (Vec::new(), None::<std::time::Instant>, Duration::ZERO, 0u32);
+        let t0 = std::time::Instant::now();
+        while t0.elapsed() < Duration::from_secs(8) {
+            buf.extend(b.node.screen.packets(&share.id, 0));
+            let mut at = 0;
+            while at + 9 <= buf.len() {
+                let n = u32::from_le_bytes(buf[at + 5..at + 9].try_into().unwrap()) as usize;
+                if at + 9 + n > buf.len() {
+                    break;
+                }
+                let seq = u32::from_le_bytes(buf[at..at + 4].try_into().unwrap());
+                if dec.decode(&buf[at + 9..at + 9 + n], seq).ok().flatten().is_some() {
+                    let now = std::time::Instant::now();
+                    if t0.elapsed() > Duration::from_secs(2) {
+                        frames += 1;
+                        if let Some(l) = last {
+                            worst = worst.max(now - l);
+                        }
+                    }
+                    last = Some(now);
+                }
+                at += 9 + n;
+            }
+            buf.drain(..at);
+            sleep(Duration::from_millis(16)).await;
+        }
+        let (v, s) = (b.node.screen.watch_stats(&share.id).unwrap(), a.node.screen.share_stats().unwrap());
+        println!(
+            "kbps {kbps}: {:.1} fps shown, longest freeze {} ms; viewer restarts {} keys {}; sharer frames {} dropped {} keys {}, {:.1} Mbit/s",
+            f64::from(frames) / 6.0, worst.as_millis(), v.restarts, v.keys, s.frames_out, s.dropped, s.keys, s.bytes as f64 * 8.0 / 8e6
+        );
     }
 
     async fn until(what: &str, f: impl Fn() -> bool) {

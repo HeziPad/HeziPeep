@@ -1250,6 +1250,11 @@ impl Screen {
                 let _sending = InFlight::new(&shared);
                 send.write_all(&f.head).await?;
                 send.write_all(&f.data).await?;
+                #[cfg(test)]
+                if let Some(mbps) = std::env::var("HEZIPEEP_TEST_LINK_MBPS").ok().and_then(|m| m.parse::<f64>().ok()) {
+                    // A slower link than loopback, for tests.
+                    tokio::time::sleep(Duration::from_secs_f64(f.data.len() as f64 * 8.0 / (mbps * 1e6))).await;
+                }
             }
             Ok(())
         }

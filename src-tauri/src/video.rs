@@ -363,6 +363,69 @@ mod bench {
         println!("{seq} packets, {} bytes", out.len());
     }
 
+    /// A video-like 1080p picture (detailed, slowly panning) that cuts to a completely
+    /// different one: prints the longest run of skipped frames after the cut, which the
+    /// viewer sees as a freeze. cargo test scene_cut -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn scene_cut() {
+        let (w, h) = (1920, 1080);
+        // Detailed texture: noise over a gradient, `seed` picks the scene.
+        let texture = |seed: u32| -> Vec<u8> {
+            let mut s = seed.wrapping_mul(2654435761) | 1;
+            let (tw, th) = (w + 400, h);
+            let mut d = vec![0u8; tw * th * 4];
+            for y in 0..th {
+                for x in 0..tw {
+                    s ^= s << 13;
+                    s ^= s >> 17;
+                    s ^= s << 5;
+                    let n = (s % 60) as i32;
+                    let base = ((x * (seed as usize + 1) + y * 3) / 9 % 200) as i32;
+                    let i = (y * tw + x) * 4;
+                    let c = |k: i32| (base + n + k).clamp(0, 255) as u8;
+                    d[i..i + 4].copy_from_slice(&[c(seed as i32 * 30), c(40), c(-30), 255]);
+                }
+            }
+            d
+        };
+        let scenes = [texture(1), texture(5)];
+        let frame = |scene: usize, t: usize| {
+            let tw = w + 400;
+            let src = &scenes[scene];
+            let off = (t * 2) % 400;
+            let mut data = Vec::with_capacity(w * h * 4);
+            for y in 0..h {
+                data.extend_from_slice(&src[(y * tw + off) * 4..(y * tw + off + w) * 4]);
+            }
+            RawFrame { width: w, height: h, stride: w * 4, format: PixFmt::Bgrx, data }
+        };
+        for (mode, kbps) in [(ShareMode::Smooth, BITRATE_AUTO), (ShareMode::Sharp, BITRATE_AUTO), (ShareMode::Smooth, BITRATE_UNLIMITED)] {
+            let fps = mode.fps() as usize;
+            let cut = fps; // one second in
+            let mut enc = None;
+            let (mut last_kept, mut worst_gap, mut cut_bytes) = (0usize, 0usize, 0usize);
+            for i in 0..fps * 3 {
+                let f = frame(usize::from(i >= cut), i);
+                let ms = (i * 1000 / fps) as u64;
+                if let Some(e) = VideoEncoder::encode(&mut enc, &f, i == 0, mode, kbps, ms).unwrap() {
+                    if i >= cut {
+                        worst_gap = worst_gap.max(i - last_kept);
+                        if cut_bytes == 0 {
+                            cut_bytes = e.data.len();
+                        }
+                    }
+                    last_kept = i;
+                }
+            }
+            println!(
+                "{mode:?} kbps {kbps}: first frame after cut {} KB, longest freeze after cut {} ms",
+                cut_bytes / 1024,
+                worst_gap.saturating_sub(1) * 1000 / fps
+            );
+        }
+    }
+
     /// Encode speed at 1080p. Run with: cargo test bench_1080p -- --ignored --nocapture
     #[test]
     #[ignore]
