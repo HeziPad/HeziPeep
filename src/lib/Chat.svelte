@@ -308,9 +308,9 @@
 <svelte:window onkeydown={(e) => { if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") { e.preventDefault(); showSearch = true; } }} />
 
 <section class="chat">
-  <header>
+  <header class="fixbar">
     <Avatar id={peer.id} online={peer.online} presence={peer.presence} size={38} />
-    <div class="who">
+    <div class="who grow">
       <div class="name">
         {peer.name}
         {#if peer.verified}<span class="badge ok" title="You compared fingerprints">Verified</span>{/if}

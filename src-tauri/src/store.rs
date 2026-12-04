@@ -933,21 +933,42 @@ impl Store {
         Ok(())
     }
 
-    /// group id → (unread messages plus file offers waiting for an answer, newest activity time).
-    pub fn group_activity(&self) -> Result<std::collections::HashMap<String, (u32, i64)>> {
+    /// group id → (unread messages plus file offers waiting for an answer, newest activity time,
+    /// newest thing received: message, file offer or call from someone else; 0 = none).
+    pub fn group_activity(&self) -> Result<std::collections::HashMap<String, (u32, i64, i64)>> {
         let db = self.db.lock().unwrap();
         let mut st = db.prepare(
-            "SELECT group_id, SUM(n), MAX(ts) FROM (
-                SELECT group_id, SUM(outgoing = 0 AND read = 0) AS n, MAX(ts) AS ts FROM group_messages GROUP BY group_id
+            "SELECT group_id, SUM(n), MAX(ts), MAX(t_in) FROM (
+                SELECT group_id, SUM(outgoing = 0 AND read = 0) AS n, MAX(ts) AS ts,
+                    MAX(CASE WHEN outgoing = 0 THEN ts END) AS t_in FROM group_messages GROUP BY group_id
                 UNION ALL
-                SELECT group_id, SUM(outgoing = 0 AND status = 'offered') AS n, MAX(ts) AS ts
-                    FROM transfers WHERE group_id != '' GROUP BY group_id
+                SELECT group_id, SUM(outgoing = 0 AND status = 'offered') AS n, MAX(ts) AS ts,
+                    MAX(CASE WHEN outgoing = 0 THEN ts END) AS t_in FROM transfers WHERE group_id != '' GROUP BY group_id
                 UNION ALL
-                SELECT group_id, SUM(read = 0) AS n, MAX(ts) AS ts FROM call_log WHERE group_id != '' GROUP BY group_id
+                SELECT group_id, SUM(read = 0) AS n, MAX(ts) AS ts,
+                    MAX(CASE WHEN outgoing = 0 THEN ts END) AS t_in FROM call_log WHERE group_id != '' GROUP BY group_id
              ) GROUP BY group_id",
         )?;
         Ok(st
-            .query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?
+            .query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get::<_, Option<i64>>(3)?.unwrap_or(0)))))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// peer id → time of the newest thing received from them in our 1:1 chat (message, file
+    /// offer, call). Chats are sorted by it.
+    pub fn last_incoming(&self) -> Result<std::collections::HashMap<String, i64>> {
+        let db = self.db.lock().unwrap();
+        let mut st = db.prepare(
+            "SELECT peer_id, MAX(ts) FROM (
+                SELECT peer_id, MAX(ts) AS ts FROM messages WHERE outgoing = 0 GROUP BY peer_id
+                UNION ALL
+                SELECT peer_id, MAX(ts) AS ts FROM transfers WHERE outgoing = 0 AND group_id = '' GROUP BY peer_id
+                UNION ALL
+                SELECT peer_id, MAX(ts) AS ts FROM call_log WHERE outgoing = 0 AND group_id = '' GROUP BY peer_id
+             ) GROUP BY peer_id",
+        )?;
+        Ok(st
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?)
     }
 }
@@ -1148,5 +1169,17 @@ mod tests {
         assert_eq!(all.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["a", "b", "c"]);
         let page = s.messages("p", Some(30), 1).unwrap();
         assert_eq!(page[0].id, "b");
+    }
+
+    #[test]
+    fn last_incoming_ignores_my_messages() {
+        // Chats sort by it: my own later message doesn't move the chat.
+        let s = Store::memory();
+        s.insert_message(&msg("b", false, 20)).unwrap();
+        s.insert_message(&msg("c", false, 30)).unwrap();
+        s.insert_message(&msg("d", true, 40)).unwrap();
+        assert_eq!(s.last_incoming().unwrap()["p"], 30);
+        s.mark_read("p").unwrap();
+        assert_eq!(s.last_incoming().unwrap()["p"], 30, "reading doesn't change it");
     }
 }

@@ -66,6 +66,8 @@ pub struct PeerView {
     pub verified: bool,
     pub fingerprint: Option<String>,
     pub unread: u32,
+    /// Newest message, file or call received from them (0 = none): chats sort by it.
+    pub last_in: i64,
     /// The version they run, while online (None when offline or invisible).
     pub version: Option<String>,
     /// Profile color and picture key (empty = default).
@@ -130,6 +132,7 @@ pub struct Events {
 pub fn peer_views(found: Vec<discovery::Peer>, store: &Store) -> Vec<PeerView> {
     let known: HashMap<String, _> = store.known_peers().unwrap_or_default().into_iter().map(|k| (k.id.clone(), k)).collect();
     let unread = store.unread_counts().unwrap_or_default();
+    let last_in = store.last_incoming().unwrap_or_default();
     let now = now_ms();
     let mut out: Vec<PeerView> = found
         .into_iter()
@@ -137,6 +140,7 @@ pub fn peer_views(found: Vec<discovery::Peer>, store: &Store) -> Vec<PeerView> {
             let k = known.get(&p.id);
             PeerView {
                 unread: unread.get(&p.id).copied().unwrap_or(0),
+                last_in: last_in.get(&p.id).copied().unwrap_or(0),
                 known: k.is_some(),
                 verified: k.is_some_and(|k| k.verified),
                 fingerprint: k.map(|k| k.fingerprint.clone()),
@@ -168,6 +172,7 @@ pub fn peer_views(found: Vec<discovery::Peer>, store: &Store) -> Vec<PeerView> {
         }
         out.push(PeerView {
             unread: unread.get(&id).copied().unwrap_or(0),
+            last_in: last_in.get(&id).copied().unwrap_or(0),
             id,
             name: k.name,
             os: k.os,
@@ -187,7 +192,7 @@ pub fn peer_views(found: Vec<discovery::Peer>, store: &Store) -> Vec<PeerView> {
             activity: String::new(),
         });
     }
-    out.sort_by(|a, b| b.online.cmp(&a.online).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+    out.sort_by(|a, b| b.last_in.cmp(&a.last_in).then(b.online.cmp(&a.online)).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
     out
 }
 

@@ -139,7 +139,7 @@
     background: conic-gradient(#e0457b, #e07a1f, #8a8a1e, #3f9a3a, #1d8fb8, #7c5cff, #e0457b);
   }
   .swatch.custom input { position: absolute; inset: 0; opacity: 0; width: 100%; height: 100%; cursor: pointer; padding: 0; border: 0; }
-  .pictures { display: grid; grid-template-columns: repeat(auto-fill, minmax(58px, 1fr)); gap: 6px; max-height: 260px; overflow: auto; padding: 4px; }
+  .pictures { display: grid; grid-template-columns: repeat(auto-fill, minmax(58px, 1fr)); gap: 6px; max-height: 320px; overflow: auto; padding: 4px; }
   .pic {
     border: 2px solid transparent; border-radius: 14px; background: none; padding: 3px; display: grid; place-items: center;
     transition: background 0.12s, border-color 0.12s;

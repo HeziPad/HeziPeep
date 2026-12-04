@@ -1,6 +1,6 @@
 <script lang="ts">
   import { avatarUrl, colorOf, initials } from "$lib/api";
-  import { builtinSvg } from "$lib/avatars";
+  import { builtinUrl } from "$lib/avatars";
   import { looks } from "$lib/looks.svelte";
 
   let {
@@ -34,7 +34,7 @@
   const shownName = $derived(name ?? look?.name ?? "?");
   const shownColor = $derived(colorOf(id, color ?? look?.color));
   const key = $derived(avatar ?? look?.avatar ?? "");
-  const svg = $derived(builtinSvg(key));
+  const builtin = $derived(builtinUrl(key));
   /** Others' photos can be switched off in Settings; mine always show. */
   const custom = $derived(key.startsWith("c:") && (looks.showPictures || id === looks.me) ? key : "");
 
@@ -56,8 +56,8 @@
   <span class="face">
     {#if img}
       <img src={img} alt="" draggable="false" />
-    {:else if svg}
-      <svg viewBox="0 0 64 64" aria-hidden="true">{@html svg}</svg>
+    {:else if builtin}
+      <img src={builtin} alt="" draggable="false" />
     {:else}
       {initials(shownName)}
     {/if}
@@ -75,7 +75,7 @@
   .group { border-radius: 30%; }
   .ring { box-shadow: 0 0 0 2px var(--panel), 0 0 0 4px var(--ok); }
   .av { transition: box-shadow 0.15s; }
-  img, svg { width: 100%; height: 100%; display: block; object-fit: cover; }
+  img { width: 100%; height: 100%; display: block; object-fit: cover; }
   .dot.busy { background: var(--err); }
   .dot.away { background: #e5a50a; }
   .dot { width: 30%; height: 30%; min-width: 9px; min-height: 9px; max-width: 13px; max-height: 13px; }

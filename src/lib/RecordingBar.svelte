@@ -34,11 +34,11 @@
   }
 </script>
 
-<div class="bar" class:failed={!rec.files.length} role="status" aria-label="Recording">
+<div class="bar fixbar" class:failed={!rec.files.length} role="status" aria-label="Recording">
   <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
     <rect x="2" y="5" width="14" height="14" rx="2" /><path d="m16 10 6-4v12l-6-4" />
   </svg>
-  <span class="text">
+  <span class="text grow">
     {#if rec.files.length}
       Recording saved: <strong title={rec.files.join("\n")}>{rec.files.map(fileName).join(", ")}</strong>
       {#if rec.error}<span class="warn">· {rec.error}</span>{/if}

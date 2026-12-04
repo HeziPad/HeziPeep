@@ -4,9 +4,34 @@ import { sveltekit } from "@sveltejs/kit/vite";
 import process from "node:process";
 const host = process.env.TAURI_DEV_HOST;
 
+/**
+ * Dev only. The app's window (WebKitGTK) can ask for a component's CSS before the dev server has
+ * compiled the component in this session; vite-plugin-svelte then fails ("failed to load virtual
+ * css module") and that component shows unstyled. Compile the component first.
+ */
+/** @type {import("vite").Plugin} */
+const svelteCssAfterJs = {
+  name: "peeps:svelte-css-after-js",
+  apply: "serve",
+  configureServer(server) {
+    server.middlewares.use(async (req, _res, next) => {
+      const url = /** @type {{ url?: string }} */ (req).url ?? "";
+      if (url.includes("?svelte&type=style")) {
+        try {
+          // Deduped with a compile already under way; cached afterwards.
+          await server.environments.client.transformRequest(url.split("?")[0]);
+        } catch {
+          // vite-plugin-svelte reports it as before.
+        }
+      }
+      next();
+    });
+  },
+};
+
 // https://vite.dev/config/
 export default defineConfig(() => ({
-  plugins: [sveltekit()],
+  plugins: [svelteCssAfterJs, sveltekit()],
 
   // Vite options tailored for Tauri development and only applied in `tauri dev` or `tauri build`
   //

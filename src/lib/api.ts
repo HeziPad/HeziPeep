@@ -16,6 +16,8 @@ export interface Peer {
   verified: boolean;
   fingerprint: string | null;
   unread: number;
+  /** Newest message, file or call received from them (ms, 0 = none): chats sort by it. */
+  last_in: number;
   /** The version they run, while online. */
   version: string | null;
   /** Profile color ("" = from the id, see `colorOf`) and picture key ("" = initials). */
@@ -743,6 +745,8 @@ export interface Group {
   joined: boolean;
   unread: number;
   last_ts: number;
+  /** Newest message, file or call received from someone else (ms, 0 = none): chats sort by it. */
+  last_in: number;
   /** Its color and picture, like a person's ("" = from its id / initials). */
   color: string;
   avatar: string;

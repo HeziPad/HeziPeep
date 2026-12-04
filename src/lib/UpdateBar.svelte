@@ -30,12 +30,11 @@
 </script>
 
 {#if upd?.can_install && later !== upd.held}
-  <div class="bar" role="status">
-    <span>
+  <div class="bar fixbar" role="status">
+    <span class="grow">
       <strong>Peeps {upd.held}</strong> is ready to install{upd.from ? ` (from ${nameOf(upd.from)})` : ""}.
       Peeps closes and restarts; Windows asks for permission first.
     </span>
-    <span class="spacer"></span>
     <button class="ghost" onclick={() => (later = upd?.held ?? null)}>Later</button>
     <button class="primary" disabled={busy} onclick={install}>{busy ? "Starting…" : "Install now"}</button>
   </div>
@@ -46,5 +45,4 @@
     display: flex; align-items: center; gap: 10px; padding: 8px 20px;
     background: color-mix(in srgb, var(--accent) 12%, var(--panel)); border-bottom: 1px solid var(--line);
   }
-  .spacer { flex: 1; }
 </style>

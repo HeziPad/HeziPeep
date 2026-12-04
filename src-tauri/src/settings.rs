@@ -106,9 +106,8 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        let host = gethostname::gethostname().to_string_lossy().trim().to_string();
         Self {
-            display_name: if host.is_empty() { "My computer".into() } else { host },
+            display_name: host_name(),
             scan_ranges: vec![],
             manual_peers: vec![],
             multicast_ttl: 1,
@@ -175,12 +174,18 @@ impl Settings {
         let loaded = std::fs::read_to_string(dir.join(FILE))
             .ok()
             .and_then(|t| serde_json::from_str::<Settings>(&t).ok())
-            .unwrap_or_default();
+            .unwrap_or_else(Settings::fresh);
         // Drop anything invalid rather than refusing to start.
         loaded.clone().normalized().unwrap_or_else(|e| {
             log::warn!("ignoring invalid settings: {e}");
-            Settings::default()
+            Settings::fresh()
         })
+    }
+
+    /// Settings for a first start: named after the person using the computer. Not `Default`,
+    /// which runs on every load (`#[serde(default)]`) and must stay cheap.
+    pub fn fresh() -> Self {
+        Self { display_name: user_name().unwrap_or_else(host_name), ..Self::default() }
     }
 
     pub fn save(&self, dir: &Path) -> Result<()> {
@@ -252,6 +257,31 @@ impl Settings {
     }
 }
 
+fn host_name() -> String {
+    let host = gethostname::gethostname().to_string_lossy().trim().to_string();
+    if host.is_empty() { "My computer".into() } else { host }
+}
+
+/// The account's full name, else its login name; no admin rights needed (Linux: the passwd
+/// entry; Windows: `GetUserNameExW`, then `GetUserNameW`). Bounded: on a domain PC that can't
+/// reach its domain controller the full-name lookup can stall.
+fn user_name() -> Option<String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let clean = |s: String| {
+            let s = s.trim().to_string();
+            (!s.is_empty() && !s.eq_ignore_ascii_case("unknown")).then_some(s)
+        };
+        let name = whoami::fallible::realname()
+            .ok()
+            .and_then(clean)
+            .or_else(|| whoami::fallible::username().ok().and_then(clean))
+            .map(|s| s.chars().take(64).collect::<String>());
+        let _ = tx.send(name);
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(2)).ok().flatten()
+}
+
 fn dedupe(v: Vec<String>) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for s in v {
@@ -266,6 +296,18 @@ fn dedupe(v: Vec<String>) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_start_is_named_after_the_user() {
+        let dir = std::env::temp_dir().join(format!("peeps-settings-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let s = Settings::load(&dir);
+        assert!(!s.display_name.is_empty());
+        if let Some(u) = user_name() {
+            assert_eq!(s.display_name, u);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn normalizes() {

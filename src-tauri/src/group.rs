@@ -63,6 +63,8 @@ pub struct GroupView {
     pub joined: bool,
     pub unread: u32,
     pub last_ts: i64,
+    /// Newest message, file or call received from someone else (0 = none): chats sort by it.
+    pub last_in: i64,
     pub color: String,
     pub avatar: String,
 }
@@ -494,8 +496,8 @@ impl Groups {
 
     // ---- views ----
 
-    fn view(&self, g: &GroupInfo, activity: &HashMap<String, (u32, i64)>) -> GroupView {
-        let (unread, last_ts) = activity.get(&g.id).copied().unwrap_or((0, 0));
+    fn view(&self, g: &GroupInfo, activity: &HashMap<String, (u32, i64, i64)>) -> GroupView {
+        let (unread, last_ts, last_in) = activity.get(&g.id).copied().unwrap_or((0, 0, 0));
         GroupView {
             id: g.id.clone(),
             name: g.name.clone(),
@@ -508,12 +510,13 @@ impl Groups {
             joined: is_joined(g, &self.0.me),
             unread,
             last_ts,
+            last_in,
             color: g.color.clone(),
             avatar: g.avatar.clone(),
         }
     }
 
-    /// All groups, most recently active first.
+    /// All groups, the one with the newest received message first.
     pub fn list(&self) -> Result<Vec<GroupView>> {
         let activity = self.0.store.group_activity()?;
         let mut v = Vec::new();
@@ -522,7 +525,7 @@ impl Groups {
                 v.push(self.view(&g, &activity));
             }
         }
-        v.sort_by(|a, b| b.last_ts.cmp(&a.last_ts).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+        v.sort_by(|a, b| b.last_in.cmp(&a.last_in).then(b.last_ts.cmp(&a.last_ts)).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
         Ok(v)
     }
 

@@ -400,9 +400,9 @@
 {/if}
 
 <section class="chat">
-  <header>
+  <header class="fixbar">
     <Avatar id={group.id} group size={38} />
-    <div class="who">
+    <div class="who grow">
       <div class="name">{group.name}</div>
       <div class="muted small members">
         {#if group.joined}

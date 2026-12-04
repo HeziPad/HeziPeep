@@ -109,12 +109,12 @@
   {/if}
 {/snippet}
 
-<div class="bar" class:mine={share.outgoing} role="region" aria-label="Screen sharing">
+<div class="bar fixbar" class:mine={share.outgoing} role="region" aria-label="Screen sharing">
   <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
     <rect x="2" y="3" width="20" height="14" rx="2" /><path d="M8 21h8M12 17v4" />
   </svg>
   {#if share.outgoing && groupName}
-    <span class="text">
+    <span class="text grow">
       You're presenting to <strong>{groupName}</strong>
       <span class="muted">· {share.viewers ? `${share.viewers} watching` : "nobody is watching yet"}</span>
       {@render stats()}
@@ -122,7 +122,7 @@
     {@render controls()}
     <button class="stop" onclick={() => run(stopShare)}>Stop presenting</button>
   {:else if share.outgoing}
-    <span class="text">
+    <span class="text grow">
       You're sharing your screen with <strong>{peerName}</strong>
       <span class="muted">· {share.viewers ? "they're watching" : "waiting for them to open it"}</span>
       {@render stats()}
@@ -130,7 +130,7 @@
     {@render controls()}
     <button class="stop" onclick={() => run(stopShare)}>Stop sharing</button>
   {:else}
-    <span class="text">
+    <span class="text grow">
       <strong>{peerName}</strong> {groupName ? "is presenting in" : "is sharing their screen"}
       {#if groupName}<strong>{groupName}</strong>{/if}
       {#if share.recording}<span class="rec-badge" title="{peerName} is recording this share">● Recording</span>{/if}
@@ -143,23 +143,23 @@
 
 {#if share.outgoing}
   {#each share.control_requests as p (p)}
-    <div class="ctl ask" role="alertdialog" aria-label="Request to control your screen">
-      <span class="text"><strong>{nameOf(p)}</strong> asks to control your screen (mouse and keyboard).</span>
+    <div class="ctl ask fixbar" role="alertdialog" aria-label="Request to control your screen">
+      <span class="text grow"><strong>{nameOf(p)}</strong> asks to control your screen (mouse and keyboard).</span>
       <button class="primary" onclick={() => run(() => answerControlRequest(p, true))}>Allow</button>
       <button class="ghost" onclick={() => run(() => answerControlRequest(p, false))}>Deny</button>
     </div>
   {/each}
   {#if share.controller}
-    <div class="ctl active" role="status">
-      <span class="text">
+    <div class="ctl active fixbar" role="status">
+      <span class="text grow">
         <strong>{nameOf(share.controller)}</strong> is controlling your screen.
         <span class="muted">{share.control === "paused" ? "Paused while you use your mouse or keyboard." : "Move your own mouse to pause them."}</span>
       </span>
       <button class="stop" onclick={() => run(endControl)}>Take back control</button>
     </div>
   {:else if share.control_offer}
-    <div class="ctl" role="status">
-      <span class="text">Waiting for <strong>{nameOf(share.control_offer)}</strong> to accept control…</span>
+    <div class="ctl fixbar" role="status">
+      <span class="text grow">Waiting for <strong>{nameOf(share.control_offer)}</strong> to accept control…</span>
       <button class="ghost" onclick={() => run(endControl)}>Cancel</button>
     </div>
   {/if}

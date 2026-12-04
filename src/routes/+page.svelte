@@ -8,7 +8,7 @@
   import RecordingBar from "$lib/RecordingBar.svelte";
   import GroupChat from "$lib/GroupChat.svelte";
   import GroupDialog from "$lib/GroupDialog.svelte";
-  import { getCurrentWindow, UserAttentionType } from "@tauri-apps/api/window";
+  import { getCurrentWindow, LogicalSize, UserAttentionType } from "@tauri-apps/api/window";
   import UpdateBar from "$lib/UpdateBar.svelte";
   import Avatar from "$lib/Avatar.svelte";
   import Chick from "$lib/Chick.svelte";
@@ -41,6 +41,10 @@
   /** Calls going on in my groups that I'm not in. */
   let groupCalls = $state<GroupCall[]>([]);
   let selectedGroupId = $state<string | null>(null);
+  /** Which list the sidebar shows (remembered). */
+  let tab = $state<"people" | "groups">(localStorage.getItem("peeps.tab") === "groups" ? "groups" : "people");
+  $effect(() => localStorage.setItem("peeps.tab", tab));
+  let settingsPanel = $state<SettingsPanel | null>(null);
   let switcher = $state(false);
   /** "new" = create a group; a group = add people to it. */
   let groupDialog = $state<"new" | Group | null>(null);
@@ -148,16 +152,31 @@
     groups = await getGroups();
   }
 
-  function selectPeer(id: string) {
-    selectedId = id;
-    selectedGroupId = null;
+  /** Settings with changes not applied asks first (Apply / Discard / Keep editing), like a game. */
+  async function leaveSettings(): Promise<boolean> {
+    if (!showSettings || !settingsPanel) return true;
+    if (!(await settingsPanel.confirmLeave())) return false;
     showSettings = false;
+    return true;
   }
 
-  function selectGroup(id: string) {
+  async function toggleSettings() {
+    if (!showSettings) showSettings = true;
+    else await leaveSettings();
+  }
+
+  async function selectPeer(id: string) {
+    if (!(await leaveSettings())) return;
+    selectedId = id;
+    selectedGroupId = null;
+    tab = "people";
+  }
+
+  async function selectGroup(id: string) {
+    if (!(await leaveSettings())) return;
     selectedGroupId = id;
     selectedId = null;
-    showSettings = false;
+    tab = "groups";
   }
 
   function handleShare(s: ShareView) {
@@ -241,10 +260,19 @@
   const selectedGroup = $derived(groups.find((g) => g.id === selectedGroupId) ?? null);
   const online = $derived(peers.filter((p) => p.online).length);
   const totalUnread = $derived(peers.reduce((n, p) => n + p.unread, 0) + groups.reduce((n, g) => n + g.unread, 0));
+  const byName = (a: { name: string }, b: { name: string }) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
+  /** Newest received message on top; then online people; then by name. */
+  const sortedPeers = $derived(
+    [...peers].sort((a, b) => b.last_in - a.last_in || Number(b.online) - Number(a.online) || byName(a, b)),
+  );
+  const sortedGroups = $derived([...groups].sort((a, b) => b.last_in - a.last_in || b.last_ts - a.last_ts || byName(a, b)));
+  /** How many chats in each tab have something unread. */
+  const unreadPeople = $derived(peers.filter((p) => p.unread > 0).length);
+  const unreadGroups = $derived(groups.filter((g) => g.unread > 0).length);
   const shown = $derived(
     filter.trim()
-      ? peers.filter((p) => (p.name + " " + p.ip).toLowerCase().includes(filter.trim().toLowerCase()))
-      : peers,
+      ? sortedPeers.filter((p) => (p.name + " " + p.ip).toLowerCase().includes(filter.trim().toLowerCase()))
+      : sortedPeers,
   );
 
   $effect(() => {
@@ -261,6 +289,77 @@
     await rescan();
     setTimeout(() => (scanning = false), 1500);
   }
+
+  // Bars (chat header, call, share, recording, update) never squeeze or wrap: the window's minimum
+  // width follows the widest one. In a bar (`.fixbar`) only the `.grow` part (a name, a text) may
+  // shrink, down to its text or GROW_MIN, with "…"; everything else keeps its full size.
+  const GROW_MIN = 240;
+  let mainEl = $state<HTMLElement | null>(null);
+  let minWidth = 0;
+
+  /** Width of the text inside `el`, as laid out on one line (even where it's cut off). */
+  function textWidth(el: HTMLElement) {
+    const left = el.getBoundingClientRect().left;
+    let right = left;
+    const walk = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    const range = document.createRange();
+    for (let n = walk.nextNode(); n; n = walk.nextNode()) {
+      if (!n.textContent?.trim()) continue;
+      range.selectNodeContents(n);
+      for (const r of range.getClientRects()) right = Math.max(right, r.right);
+    }
+    return right - left;
+  }
+
+  /** The narrowest a bar can be with everything but its `.grow` parts at full size. */
+  function barWidth(bar: HTMLElement) {
+    const cs = getComputedStyle(bar);
+    const kids = [...bar.children].filter((k): k is HTMLElement => {
+      const ks = getComputedStyle(k);
+      return k instanceof HTMLElement && ks.display !== "none" && ks.position !== "absolute" && ks.position !== "fixed";
+    });
+    let w = parseFloat(cs.paddingLeft) + parseFloat(cs.paddingRight) + (parseFloat(cs.columnGap) || 0) * Math.max(0, kids.length - 1);
+    for (const k of kids) {
+      const ks = getComputedStyle(k);
+      w += parseFloat(ks.marginLeft) + parseFloat(ks.marginRight);
+      w += k.classList.contains("grow") ? Math.min(GROW_MIN, Math.ceil(textWidth(k))) : k.getBoundingClientRect().width;
+    }
+    return w;
+  }
+
+  let fitQueued = false;
+  function fitWindow() {
+    if (fitQueued) return;
+    fitQueued = true;
+    requestAnimationFrame(async () => {
+      fitQueued = false;
+      if (!mainEl) return;
+      const bars = [...mainEl.querySelectorAll<HTMLElement>(".fixbar")];
+      const need = Math.max(0, ...bars.map(barWidth));
+      // Everything beside the chat side (sidebar, margins) plus the widest bar.
+      const outside = document.documentElement.clientWidth - mainEl.clientWidth;
+      const want = Math.max(640, Math.ceil(outside + need));
+      if (Math.abs(want - minWidth) < 4) return;
+      minWidth = want;
+      const win = getCurrentWindow();
+      await win.setMinSize(new LogicalSize(want, 420)).catch(() => {});
+      if (window.innerWidth < want) await win.setSize(new LogicalSize(want, window.innerHeight)).catch(() => {});
+    });
+  }
+
+  $effect(() => {
+    const el = mainEl;
+    if (!el) return;
+    const obs = new MutationObserver(fitWindow);
+    obs.observe(el, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ["class"] });
+    window.addEventListener("resize", fitWindow);
+    document.fonts.ready.then(fitWindow);
+    fitWindow();
+    return () => {
+      obs.disconnect();
+      window.removeEventListener("resize", fitWindow);
+    };
+  });
 
   onMount(() => {
     const unlisten: (() => void)[] = [];
@@ -363,7 +462,7 @@
         </div>
       </button>
       <button class="icon" title="Settings" aria-label="Settings" class:active={showSettings}
-        onclick={() => (showSettings = !showSettings)}>
+        onclick={toggleSettings}>
         <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2">
           <circle cx="12" cy="12" r="3" />
           <path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z" />
@@ -371,13 +470,25 @@
       </button>
     </header>
 
+    <div class="tabs" role="tablist" aria-label="Chats">
+      <button role="tab" class="tab" class:on={tab === "people"} aria-selected={tab === "people"} onclick={() => (tab = "people")}>
+        People
+        {#if unreadPeople}<span class="tcount" aria-label={`${unreadPeople} with unread messages`}>{unreadPeople}</span>{/if}
+      </button>
+      <button role="tab" class="tab" class:on={tab === "groups"} aria-selected={tab === "groups"} onclick={() => (tab = "groups")}>
+        Groups
+        {#if unreadGroups}<span class="tcount" aria-label={`${unreadGroups} with unread messages`}>{unreadGroups}</span>{/if}
+      </button>
+    </div>
+
+    {#if tab === "groups"}
     <div class="list-head">
-      <span>Groups</span>
+      <span>{groups.length} {groups.length === 1 ? "group" : "groups"}</span>
       <button class="link" onclick={() => (groupDialog = "new")}>New group</button>
     </div>
     {#if groups.length}
       <ul class="peers groups">
-        {#each groups as g (g.id)}
+        {#each sortedGroups as g (g.id)}
           <li>
             <button class="peer" class:sel={g.id === selectedGroupId && !showSettings} class:off={!g.joined}
               onclick={() => selectGroup(g.id)}>
@@ -400,6 +511,7 @@
       <p class="muted small hint">Make a group to chat with several people at once.</p>
     {/if}
 
+    {:else}
     <div class="list-head">
       <span>Computers <span class="muted">· {online} online</span></span>
       <button class="link" onclick={scanNow} disabled={scanning}>{scanning ? "Searching…" : "Search again"}</button>
@@ -441,9 +553,10 @@
         </p>
       </div>
     {/if}
+    {/if}
   </aside>
 
-  <main>
+  <main bind:this={mainEl}>
     {#if call || calls.held}
       <CallBar {call} held={calls.held} titleOf={callTitle} {nameOf} {inviteable} onError={showToast} onInfo={showToast} />
     {/if}
@@ -457,7 +570,7 @@
     {/each}
     <div class="content">
       {#if showSettings}
-        <SettingsPanel {me} onSaved={profileSaved} onEditProfile={() => (editingProfile = true)} />
+        <SettingsPanel bind:this={settingsPanel} {me} onSaved={profileSaved} onEditProfile={() => (editingProfile = true)} />
       {:else if selectedGroup}
         <GroupChat group={selectedGroup} {peers} {me} muted={settings?.muted_chats.includes(selectedGroup.id) ?? false} onToggleMute={() => toggleMute(selectedGroup.id)} {call} held={calls.held} sharing={shares.some((s) => s.outgoing)} groupCall={groupCalls.find((c) => c.group_id === selectedGroup.id) ?? null}
           onAddPeople={() => (groupDialog = selectedGroup)} onChange={refreshGroups} />
@@ -586,6 +699,12 @@
     background: var(--muted); border: 2px solid var(--panel);
   }
   :global(.dot.on) { background: var(--ok); }
+  /* Bars keep their size (see fitWindow); :where keeps these weaker than each component's own styles. */
+  :global(:where(.fixbar)) { flex-wrap: nowrap; }
+  :global(:where(.fixbar) > :where(:not(.grow))) { flex-shrink: 0; white-space: nowrap; }
+  :global(:where(.fixbar) > :where(.grow)) { flex: 1 1 0; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  :global(:where(.fixbar) > :where(.grow) :where(*)) { white-space: nowrap; }
+  :global(:where(.fixbar) > :where(.grow) :where(div)) { overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 
   .app { display: grid; grid-template-columns: 300px 1fr; height: 100vh; }
   .app.shaking { animation: shake 0.6s; }
@@ -636,7 +755,18 @@
   .filter { margin: 4px 14px 8px; }
 
   .peers { list-style: none; margin: 0; padding: 0 6px; overflow: auto; flex: 1; }
-  .peers.groups { flex: 0 1 auto; max-height: 40%; }
+  .tabs { display: flex; gap: 4px; margin: 12px 10px 0; padding: 4px; border-radius: 12px; background: var(--raised); }
+  .tab {
+    flex: 1; display: flex; align-items: center; justify-content: center; gap: 6px; padding: 7px 8px;
+    border: 0; border-radius: 9px; background: none; color: var(--muted); font-weight: 700;
+    transition: background 0.12s, color 0.12s;
+  }
+  .tab:hover { color: var(--text); }
+  .tab.on { background: var(--panel); color: var(--text); box-shadow: var(--shadow-1); }
+  .tcount {
+    min-width: 18px; height: 18px; padding: 0 5px; border-radius: 999px; background: var(--accent); color: var(--on-accent);
+    font-size: 11px; font-weight: 800; display: grid; place-items: center;
+  }
   .live { color: var(--ok); font-size: 11px; font-weight: 600; margin-left: 4px; }
   .hint { margin: 0; padding: 0 14px 6px; }
   .peer {

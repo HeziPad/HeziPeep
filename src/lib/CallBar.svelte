@@ -81,8 +81,8 @@
 </script>
 
 {#if call}
-  <div class="bar" role="region" aria-label="Call">
-    <div class="who">
+  <div class="bar fixbar" role="region" aria-label="Call">
+    <div class="who grow">
       <span class="pulse" class:live={call.status === "active" && !heldByThem}></span>
       <div>
         <div class="name">{titleOf(call)}</div>
@@ -96,7 +96,7 @@
     </div>
 
     {#if call.group_id && call.participants.length}
-      <ul class="people" aria-label="In the call">
+      <ul class="people grow" aria-label="In the call">
         {#each call.participants as p (p.id)}
           <li class:speaking={p.level > 0.05 && !p.held && !p.muted} class:onhold={p.held} class:silenced={p.muted}>
             <button class="chip" onclick={() => run(() => setPeerMuted(p.id, !p.muted))} aria-pressed={p.muted}
@@ -182,10 +182,9 @@
 {/if}
 
 {#if held}
-  <div class="heldbar" role="region" aria-label="Call on hold">
+  <div class="heldbar fixbar" role="region" aria-label="Call on hold">
     <span class="pause" aria-hidden="true">❚❚</span>
-    <span class="small"><strong>On hold</strong> · {titleOf(held)}{heldFor ? ` · ${heldFor}` : ""}</span>
-    <span class="spacer"></span>
+    <span class="small grow"><strong>On hold</strong> · {titleOf(held)}{heldFor ? ` · ${heldFor}` : ""}</span>
     <button class="ghost small" disabled={busy} onclick={() => run(swapCalls)}>{call ? "Switch to this call" : "Resume"}</button>
     <button class="ghost small danger" disabled={busy} onclick={() => run(endHeldCall)}>{held.group_id ? "Leave" : "End"}</button>
   </div>
@@ -250,6 +249,5 @@
     background: color-mix(in srgb, #b7791f 10%, var(--panel)); border-bottom: 1px solid var(--line);
   }
   .heldbar .pause { font-size: 10px; color: #b7791f; }
-  .heldbar .spacer { flex: 1; }
   .heldbar .danger { color: var(--err); }
 </style>

@@ -81,7 +81,7 @@
         <div class="page">
           {#if step === 0}
             <div class="hero">
-              <div class="bubble"><Avatar id={me.id} name={name} color={colorOf(me.id, color)} avatar="b:chick" size={92} /></div>
+              <div class="bubble"><Avatar id={me.id} name={name} color={colorOf(me.id, color)} avatar="b:dapper" size={92} /></div>
               <h1>Welcome to Peeps</h1>
               <p class="muted lead">Chat, send files, call and share your screen with the computers around you. No internet, no accounts: everything stays on your network.</p>
               <p class="muted small">Let's set you up. It takes less than a minute.</p>
@@ -92,7 +92,7 @@
             <ProfileEditor meId={me.id} bind:name bind:color bind:avatar part="name" />
           {:else if step === 2}
             <h2>Choose a picture</h2>
-            <p class="muted">Upload a photo or pick one of these. Your color shows behind it.</p>
+            <p class="muted">Upload a photo or pick one of these chicks.</p>
             <ProfileEditor meId={me.id} bind:name bind:color bind:avatar part="picture" />
           {:else if step === 3}
             <h2>Where should things go?</h2>

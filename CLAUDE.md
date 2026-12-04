@@ -217,7 +217,10 @@ not `tauri.conf.json`, and only after `AppState` is managed, because the page ca
 - Profile (`profile.rs`, 2026-12-03; part 1 of a 4-phase UX plan: profile → notifications/tray/
   presence → richer chat → sounds/Peep/group pictures; **every new behaviour gets its own on/off
   switch in Settings**, the user's request). Settings `color` (`""` = picked from the id by
-  `colorOf` in `api.ts`), `avatar` (`""` initials, `b:<name>` one of the SVGs in `src/lib/avatars.ts`,
+  `colorOf` in `api.ts`), `avatar` (`""` initials, `b:<id>` one of the 90 chick pictures listed in `src/lib/avatars.ts`
+  (`static/avatars/<id>.webp`, 128 px, ≤4 KB, cut from one sheet on 2026-12-04 with the area outside
+  each circle filled with its own background, so they also fill a group's rounded square; an unknown
+  `b:` key, e.g. the old drawn `b:cat`, shows initials),
   `c:<first 16 bytes of SHA-256, hex>` a photo), `onboarded`, `theme`, `accent_from_color`,
   `show_pictures`. Beacons carry only `color`/`avatar` keys; photos (≤128 KB, cropped to a 256 px
   JPEG in the page) are fetched once with `GetAvatar` → `Response::Avatar`, hash-checked and cached
@@ -232,7 +235,16 @@ not `tauri.conf.json`, and only after `AppState` is managed, because the page ca
   accent: the user's color can be light; `accentFrom` in `api.ts` computes all three). Fonts bundled
   via fontsource in `+layout.ts` (Nunito + Varela Round for Hebrew). `chat_pattern` = SVG tile in
   `--pattern`. Groups are rounded squares, people round: keep that distinction. The Settings form spreads `getSettings()` when
-  saving, so fields it doesn't show survive: keep it that way.
+  saving, so fields it doesn't show survive: keep it that way. Settings (2026-12-04) is a game-style
+  options screen: section tiles (each lists its form keys → a dot when changed), a fixed bar with
+  Revert/**Apply** (Ctrl+S), and `confirmLeave()` (Apply/Discard/Keep editing) that `+page.svelte`'s
+  `leaveSettings` awaits before any chat opens or the gear closes Settings.
+- Default name (2026-12-04): `Settings::fresh()` (first start only, not `Default`, which runs on every
+  load) = the account's full name, else login name (`whoami`; no admin rights), with a 2 s bound, else
+  the hostname.
+- Sidebar: People / Groups tabs (remembered), each with the number of chats that have unread items;
+  both sorted by `last_in` (newest message/file/call *received*; my own messages don't move a chat),
+  then online, then name. `last_in` comes from `store.last_incoming()` / `group_activity()`.
 - Presence, notifications, tray (phase 2, 2026-12-03). Settings `presence` (`available`/`busy`/
   `away`; old `do_not_disturb` turns into `busy` in `normalized()`; Busy = no ringing, no pop-ups),
   `status_text`, `auto_away` + `away_minutes`, `auto_activity`, `notifications` + `notify_*`,
@@ -278,6 +290,11 @@ not `tauri.conf.json`, and only after `AppState` is managed, because the page ca
 
 **UI** (`src/`): one SvelteKit SPA (adapter-static, `ssr = false`). `src/routes/+page.svelte` is the
 main window; `src/lib/api.ts` wraps every command/event and holds shared types and helpers.
+Bars never squeeze or wrap (the user's rule, 2026-12-04): a bar is `.fixbar`, and only its `.grow`
+part (name/text, cut with "…") may shrink; `fitWindow` in `+page.svelte` measures every `.fixbar` in
+`<main>` and sets the window's minimum width to fit the widest. New bars get these classes.
+`vite.config.js` has a dev-only middleware that compiles a `.svelte` file before serving its CSS
+(WebKitGTK can ask for the CSS first, which left components unstyled in `tauri dev`).
 
 ## Data and packaging
 
