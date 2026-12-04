@@ -1418,6 +1418,28 @@ mod tests {
         assert!(a.node.transport.is_connected(&ib.id));
     }
 
+    /// Both sides dial at once (as right after one starts): one connection is dropped as a
+    /// duplicate, and requests already on it must still get their answer. Closing it at once
+    /// lost a screen offer's reply, so the sharer stopped a share the viewer had just shown.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn requests_survive_duplicate_connections() {
+        let (ia, ib) = (ident(92), ident(93));
+        let a = start(cfg(15454, 15460), &ia, "A").await;
+        let b = start(cfg(15454, 15460), &ib, "B").await;
+        until("A sees B", || a.node.peers().iter().any(|p| p.id == ib.id && p.online)).await;
+        until("B sees A", || b.node.peers().iter().any(|p| p.id == ia.id && p.online)).await;
+        let req = Request::ScreenPing { id: "x".into() };
+        for round in 0..20 {
+            a.node.transport.forget(&ib.id);
+            b.node.transport.forget(&ia.id);
+            let (ra, rb) = tokio::join!(
+                a.node.transport.request(&ib.id, &req),
+                b.node.transport.request(&ia.id, &req),
+            );
+            assert!(ra.is_ok() && rb.is_ok(), "round {round}: {ra:?} / {rb:?}");
+        }
+    }
+
     /// A and B can't reach each other (they only know S, and S relays everyone): chat, a
     /// file (a raw stream), a call (datagrams), a screen share and remote control all go
     /// through S's relay.

@@ -282,6 +282,12 @@ impl Transport {
         self.0.live(peer_id).is_some()
     }
 
+    /// Forget the connection to a peer without closing it, so the next request dials again.
+    #[cfg(test)]
+    pub fn forget(&self, peer_id: &str) {
+        self.0.links.lock().unwrap().remove(peer_id);
+    }
+
     /// Packets lost so far on the connection to this peer, and its round-trip time.
     pub fn path_stats(&self, peer_id: &str) -> Option<(u64, Duration)> {
         self.0.live(peer_id).map(|c| {
@@ -344,11 +350,15 @@ impl Transport {
         let mut links = self.0.links.lock().unwrap();
         if let Some(old) = links.get(&peer_id) {
             if old.conn.close_reason().is_none() && old.dialer == preferred && dialer != preferred {
-                conn.close(1u32.into(), b"duplicate");
-                return Ok(old.conn.clone());
+                let keep = old.conn.clone();
+                drop(links);
+                // The other side may already have sent on it: answer until it closes.
+                tokio::spawn(self.clone().serve(conn.clone(), peer_id));
+                retire(conn);
+                return Ok(keep);
             }
             if old.conn.stable_id() != conn.stable_id() {
-                old.conn.close(1u32.into(), b"duplicate");
+                retire(old.conn.clone());
             }
         }
         log::info!("connected to {name} ({peer_id})");
@@ -446,6 +456,17 @@ impl Transport {
         }
         r
     }
+}
+
+/// Close a duplicate connection once requests already on it have had time to finish.
+/// Closing it at once lost them: a share offer reached the viewer (its bar showed), but the
+/// reply died with the connection, so the sharer gave up and stopped the share. New requests
+/// use the connection kept in `links`, so the duplicate only drains.
+fn retire(conn: Connection) {
+    tokio::spawn(async move {
+        tokio::time::sleep(RPC_TIMEOUT + Duration::from_secs(1)).await;
+        conn.close(1u32.into(), b"duplicate");
+    });
 }
 
 impl Inner {

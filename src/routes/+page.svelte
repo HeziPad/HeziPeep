@@ -274,6 +274,9 @@
       ? sortedPeers.filter((p) => (p.name + " " + p.ip).toLowerCase().includes(filter.trim().toLowerCase()))
       : sortedPeers,
   );
+  const shownGroups = $derived(
+    filter.trim() ? sortedGroups.filter((g) => g.name.toLowerCase().includes(filter.trim().toLowerCase())) : sortedGroups,
+  );
 
   $effect(() => {
     document.title = totalUnread ? `(${totalUnread}) Peeps` : "Peeps";
@@ -481,6 +484,17 @@
       </button>
     </div>
 
+    <div class="search">
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" /></svg>
+      <input placeholder={tab === "groups" ? "Search groups" : "Search people"} aria-label={tab === "groups" ? "Search groups" : "Search people"}
+        bind:value={filter} onkeydown={(e) => { if (e.key === "Escape" && filter) { e.stopPropagation(); filter = ""; } }} />
+      {#if filter}
+        <button class="clear" title="Clear" aria-label="Clear search" onclick={() => (filter = "")}>×</button>
+      {:else}
+        <button class="kbd" title="Go to any person or group (Ctrl+K)" onclick={() => (switcher = true)}>Ctrl K</button>
+      {/if}
+    </div>
+
     {#if tab === "groups"}
     <div class="list-head">
       <span>{groups.length} {groups.length === 1 ? "group" : "groups"}</span>
@@ -488,7 +502,7 @@
     </div>
     {#if groups.length}
       <ul class="peers groups">
-        {#each sortedGroups as g (g.id)}
+        {#each shownGroups as g (g.id)}
           <li>
             <button class="peer" class:sel={g.id === selectedGroupId && !showSettings} class:off={!g.joined}
               onclick={() => selectGroup(g.id)}>
@@ -507,18 +521,16 @@
           </li>
         {/each}
       </ul>
+      {#if !shownGroups.length}<p class="muted small hint">No group called “{filter.trim()}”.</p>{/if}
     {:else}
       <p class="muted small hint">Make a group to chat with several people at once.</p>
     {/if}
 
     {:else}
     <div class="list-head">
-      <span>Computers <span class="muted">· {online} online</span></span>
+      <span>People <span class="muted">· {online} online</span></span>
       <button class="link" onclick={scanNow} disabled={scanning}>{scanning ? "Searching…" : "Search again"}</button>
     </div>
-    {#if peers.length > 6}
-      <input class="filter" placeholder="Filter by name or IP" bind:value={filter} />
-    {/if}
 
     <ul class="peers">
       {#each shown as p (p.id)}
@@ -541,6 +553,7 @@
         </li>
       {/each}
     </ul>
+    {#if peers.length && !shown.length}<p class="muted small hint">No one called “{filter.trim()}”.</p>{/if}
 
     {#if peers.length === 0}
       <div class="empty">
@@ -579,7 +592,7 @@
       {:else}
         <div class="placeholder muted">
           <Chick size={72} />
-          {peers.length ? "Pick a computer on the left to start chatting, or press Ctrl+K to jump to anyone." : "Other computers running Peeps will appear on the left."}
+          {peers.length ? "Pick someone on the left to start chatting, or press Ctrl+K to jump to anyone." : "Other computers running Peeps will appear on the left."}
         </div>
       {/if}
     </div>
@@ -752,7 +765,16 @@
   }
   .list-head .link { text-transform: none; letter-spacing: 0; font-weight: 600; }
   .link.inline { font-size: inherit; }
-  .filter { margin: 4px 14px 8px; }
+  .search {
+    display: flex; align-items: center; gap: 6px; margin: 8px 10px 0; padding: 0 6px 0 10px; height: 32px;
+    border-radius: 10px; background: var(--raised); color: var(--muted); border: 1px solid transparent;
+  }
+  .search:focus-within { border-color: var(--accent); background: var(--bg); }
+  .search input { flex: 1; min-width: 0; border: 0; background: none; padding: 0; outline: none; font-size: 13px; box-shadow: none; }
+  .search .kbd, .search .clear { flex: none; border: 0; background: none; color: var(--muted); cursor: pointer; }
+  .search .kbd { font-size: 10.5px; font-weight: 700; padding: 2px 6px; border-radius: 6px; border: 1px solid var(--line); white-space: nowrap; }
+  .search .kbd:hover, .search .clear:hover { color: var(--accent-strong); border-color: var(--accent); }
+  .search .clear { font-size: 17px; line-height: 1; padding: 0 4px; }
 
   .peers { list-style: none; margin: 0; padding: 0 6px; overflow: auto; flex: 1; }
   .tabs { display: flex; gap: 4px; margin: 12px 10px 0; padding: 4px; border-radius: 12px; background: var(--raised); }
