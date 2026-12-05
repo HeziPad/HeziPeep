@@ -1,45 +1,49 @@
 <script lang="ts">
+  import { errorText, t } from "$lib/i18n/index.svelte";
   import { acceptTransfer, cancelTransfer, clock, isPicture, openTransfer, pictureUrl, size, type Transfer } from "$lib/api";
   import { looks } from "$lib/looks.svelte";
 
   /** `statusText` and `onCancel` replace the defaults (used for a file sent to a whole group). */
-  let { t, peerName, onError, statusText, onCancel }: {
+  let { t: tr, peerName, onError, statusText, onCancel }: {
     t: Transfer; peerName: string; onError: (e: string) => void; statusText?: string; onCancel?: () => Promise<void>;
   } = $props();
 
-  const pct = $derived(t.size ? Math.min(100, Math.floor((t.bytes / t.size) * 100)) : 100);
-  const eta = $derived(t.rate > 0 ? Math.max(0, Math.round((t.size - t.bytes) / t.rate)) : null);
+  const pct = $derived(tr.size ? Math.min(100, Math.floor((tr.bytes / tr.size) * 100)) : 100);
+  const eta = $derived(tr.rate > 0 ? Math.max(0, Math.round((tr.size - tr.bytes) / tr.rate)) : null);
 
   function duration(s: number) {
-    if (s < 60) return `${s} s`;
-    if (s < 3600) return `${Math.floor(s / 60)} min ${s % 60} s`;
-    return `${Math.floor(s / 3600)} h ${Math.floor((s % 3600) / 60)} min`;
+    if (s < 60) return t("file.s", { n: s });
+    if (s < 3600) return t("file.min", { m: Math.floor(s / 60), s: s % 60 });
+    return t("file.h", { h: Math.floor(s / 3600), m: Math.floor((s % 3600) / 60) });
   }
 
   const status = $derived.by(() => {
-    switch (t.status) {
-      case "pending": return `Waiting for ${peerName} to come online`;
-      case "offered": return t.outgoing ? `Waiting for ${peerName} to accept` : `${peerName} wants to send you a file`;
+    switch (tr.status) {
+      case "pending": return t("file.waitOnline", { name: peerName });
+      case "offered": return tr.outgoing ? t("file.waitAccept", { name: peerName }) : t("file.wantsToSend", { name: peerName });
       case "transferring":
-        if (t.rate > 0) return `${size(t.bytes)} of ${size(t.size)} · ${size(t.rate)}/s${eta !== null ? ` · ${duration(eta)} left` : ""}`;
-        return `${size(t.bytes)} of ${size(t.size)}${t.bytes > 0 ? " · paused, resumes when connected" : ""}`;
-      case "done": return t.outgoing ? "Sent" : "Saved";
-      case "declined": return t.outgoing ? `${peerName} declined` : "You declined";
-      case "canceled": return "Canceled";
-      case "failed": return t.error ?? "Failed";
+        if (tr.rate > 0) {
+          const p = t("file.progressRate", { done: size(tr.bytes), total: size(tr.size), rate: size(tr.rate) });
+          return eta !== null ? `${p} · ${t("file.left", { time: duration(eta) })}` : p;
+        }
+        return t("file.progress", { done: size(tr.bytes), total: size(tr.size) }) + (tr.bytes > 0 ? ` · ${t("file.paused")}` : "");
+      case "done": return tr.outgoing ? t("file.sent") : t("file.saved");
+      case "declined": return tr.outgoing ? t("file.theyDeclined", { name: peerName }) : t("file.youDeclined");
+      case "canceled": return t("file.canceled");
+      case "failed": return tr.error ? errorText(tr.error) : t("file.failed");
     }
   });
 
   /** Pictures show in the chat once they're here (setting "inline_images"). */
   let picture = $state<string | null>(null);
-  const showable = $derived(looks.inlineImages && isPicture(t.name) && t.size <= 25 << 20 && (t.outgoing ? t.status !== "canceled" : t.status === "done"));
+  const showable = $derived(looks.inlineImages && isPicture(tr.name) && tr.size <= 25 << 20 && (tr.outgoing ? tr.status !== "canceled" : tr.status === "done"));
   $effect(() => {
     if (!showable) {
       picture = null;
       return;
     }
     let live = true;
-    pictureUrl(t.peer_id, t.id).then((u) => live && (picture = u));
+    pictureUrl(tr.peer_id, tr.id).then((u) => live && (picture = u));
     return () => (live = false);
   });
 
@@ -47,20 +51,20 @@
     try {
       await f();
     } catch (e) {
-      onError(String(e));
+      onError(errorText(e));
     }
   }
 </script>
 
-<div class="row" class:out={t.outgoing}>
+<div class="row" class:out={tr.outgoing}>
   {#if picture}
-    <button type="button" class="pic" title={`${t.name} · ${size(t.size)} · ${clock(t.ts)} — click to open`}
-      onclick={() => run(() => openTransfer(t.peer_id, t.id, false))}>
-      <img src={picture} alt={t.name} />
-      {#if t.outgoing && t.status !== "done"}<span class="pic-status small">{statusText ?? status}</span>{/if}
+    <button type="button" class="pic" title={t("file.clickToOpen", { name: tr.name, size: size(tr.size), time: clock(tr.ts) })}
+      onclick={() => run(() => openTransfer(tr.peer_id, tr.id, false))}>
+      <img src={picture} alt={tr.name} />
+      {#if tr.outgoing && tr.status !== "done"}<span class="pic-status small">{statusText ?? status}</span>{/if}
     </button>
   {:else}
-  <div class="card" class:muted-card={["declined", "canceled", "failed"].includes(t.status)}>
+  <div class="card" class:muted-card={["declined", "canceled", "failed"].includes(tr.status)}>
     <div class="top">
       <div class="icon" aria-hidden="true">
         <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8">
@@ -68,27 +72,27 @@
         </svg>
       </div>
       <div class="info">
-        <div class="name" title={t.name}>{t.name}</div>
-        <div class="small sub">{size(t.size)} · {clock(t.ts)}</div>
+        <div class="name" dir="auto" title={tr.name}>{tr.name}</div>
+        <div class="small sub">{size(tr.size)} · {clock(tr.ts)}</div>
       </div>
     </div>
 
-    {#if t.status === "transferring"}
+    {#if tr.status === "transferring"}
       <div class="bar" role="progressbar" aria-valuenow={pct} aria-valuemin="0" aria-valuemax="100">
         <div style:width={`${pct}%`}></div>
       </div>
     {/if}
-    <div class="small status" class:err={t.status === "failed"}>{statusText ?? status}</div>
+    <div class="small status" class:err={tr.status === "failed"}>{statusText ?? status}</div>
 
     <div class="actions">
-      {#if !t.outgoing && t.status === "offered"}
-        <button class="primary small-btn" onclick={() => run(() => acceptTransfer(t.peer_id, t.id))}>Accept</button>
-        <button class="ghost small-btn" onclick={() => run(() => cancelTransfer(t.peer_id, t.id))}>Decline</button>
-      {:else if ["pending", "offered", "transferring"].includes(t.status)}
-        <button class="ghost small-btn" onclick={() => run(onCancel ?? (() => cancelTransfer(t.peer_id, t.id)))}>Cancel</button>
-      {:else if t.status === "done" && !t.outgoing}
-        <button class="primary small-btn" onclick={() => run(() => openTransfer(t.peer_id, t.id, false))}>Open</button>
-        <button class="ghost small-btn" onclick={() => run(() => openTransfer(t.peer_id, t.id, true))}>Show in folder</button>
+      {#if !tr.outgoing && tr.status === "offered"}
+        <button class="primary small-btn" onclick={() => run(() => acceptTransfer(tr.peer_id, tr.id))}>{t("file.accept")}</button>
+        <button class="ghost small-btn" onclick={() => run(() => cancelTransfer(tr.peer_id, tr.id))}>{t("file.decline")}</button>
+      {:else if ["pending", "offered", "transferring"].includes(tr.status)}
+        <button class="ghost small-btn" onclick={() => run(onCancel ?? (() => cancelTransfer(tr.peer_id, tr.id)))}>{t("common.cancel")}</button>
+      {:else if tr.status === "done" && !tr.outgoing}
+        <button class="primary small-btn" onclick={() => run(() => openTransfer(tr.peer_id, tr.id, false))}>{t("file.open")}</button>
+        <button class="ghost small-btn" onclick={() => run(() => openTransfer(tr.peer_id, tr.id, true))}>{t("rec.showInFolder")}</button>
       {/if}
     </div>
   </div>
@@ -98,7 +102,7 @@
 <style>
   .pic { position: relative; border: 1px solid var(--line); padding: 0; border-radius: 14px; overflow: hidden; background: var(--panel); max-width: min(320px, 70%); display: block; }
   .pic img { display: block; max-width: 100%; max-height: 280px; object-fit: contain; }
-  .pic-status { position: absolute; left: 6px; bottom: 6px; padding: 2px 8px; border-radius: 999px; background: rgba(0, 0, 0, 0.6); color: #fff; }
+  .pic-status { position: absolute; inset-inline-start: 6px; bottom: 6px; padding: 2px 8px; border-radius: 999px; background: rgba(0, 0, 0, 0.6); color: #fff; }
   .row { display: flex; margin: 2px 0; }
   .row.out { justify-content: flex-end; }
   .card {

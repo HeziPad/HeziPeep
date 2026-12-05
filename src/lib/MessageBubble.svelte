@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { t } from "$lib/i18n/index.svelte";
   import type { Snippet } from "svelte";
   import { openUrl } from "@tauri-apps/plugin-opener";
   import EmojiPicker from "$lib/EmojiPicker.svelte";
@@ -79,58 +80,58 @@
 <div class="row" class:out={outgoing} class:flash id={`msg-${id}`}>
   <div class="wrap">
     {#if !deleted}
-      <div class="tools" class:open={picking} role="toolbar" aria-label="Message actions">
+      <div class="tools" class:open={picking} role="toolbar" aria-label={t("msg.actions")}>
         {#each QUICK_REACTIONS as e (e)}
-          <button type="button" class="emo" title={`React ${e}`} onclick={() => quickReact(e)}>{e}</button>
+          <button type="button" class="emo" title={t("msg.react", { e })} onclick={() => quickReact(e)}>{e}</button>
         {/each}
         <span class="picker-at">
-          <button type="button" title="More reactions" aria-label="More reactions" onclick={() => (picking = !picking)}>
+          <button type="button" title={t("msg.moreReactions")} aria-label={t("msg.moreReactions")} onclick={() => (picking = !picking)}>
             <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9" /><path d="M8.5 14.5s1.3 2 3.5 2 3.5-2 3.5-2M9 9.5h.01M15 9.5h.01" /></svg>
           </button>
           {#if picking}
-            <EmojiPicker align={outgoing ? "right" : "left"} onClose={() => (picking = false)}
+            <EmojiPicker align={outgoing ? "end" : "start"} onClose={() => (picking = false)}
               onPick={(e) => { picking = false; const r = reactions.find((x) => x.emoji === e); onReact(e, !(r && mine(r))); }} />
           {/if}
         </span>
         <span class="sep"></span>
-        <button type="button" title="Reply" aria-label="Reply" onclick={onReply}>
-          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 14L4 9l5-5" /><path d="M4 9h10a6 6 0 0 1 6 6v5" /></svg>
+        <button type="button" title={t("msg.reply")} aria-label={t("msg.reply")} onclick={onReply}>
+          <svg class="flip-rtl" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 14L4 9l5-5" /><path d="M4 9h10a6 6 0 0 1 6 6v5" /></svg>
         </button>
-        <button type="button" title={copied ? "Copied" : "Copy text"} aria-label="Copy text" onclick={copy}>
+        <button type="button" title={copied ? t("msg.copied") : t("msg.copy")} aria-label={t("msg.copy")} onclick={copy}>
           {#if copied}✓{:else}<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="12" height="12" rx="2" /><path d="M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1" /></svg>{/if}
         </button>
         {#if onEdit}
-          <button type="button" title="Edit" aria-label="Edit" onclick={onEdit}>
+          <button type="button" title={t("msg.edit")} aria-label={t("msg.edit")} onclick={onEdit}>
             <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z" /></svg>
           </button>
         {/if}
         {#if onDelete}
-          <button type="button" class="danger" title="Delete for everyone" aria-label="Delete for everyone" onclick={onDelete}>
+          <button type="button" class="danger" title={t("msg.delete")} aria-label={t("msg.delete")} onclick={onDelete}>
             <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6" /></svg>
           </button>
         {/if}
       </div>
     {/if}
     <div class="bubble" class:pending class:deleted class:mention={mentionsMe && !outgoing} class:big={bigEmoji}>
-      {#if sender}<div class="sender">{sender}</div>{/if}
+      {#if sender}<div class="sender" dir="auto">{sender}</div>{/if}
       {#if reply && !deleted}
-        <button type="button" class="quote" onclick={() => onJump(reply.id)} title="Show the message this answers">
-          <span class="qname">{reply.name}</span>
-          <span class="qtext">{reply.text || "Message not loaded"}</span>
+        <button type="button" class="quote" onclick={() => onJump(reply.id)} title={t("msg.showReplied")}>
+          <span class="qname" dir="auto">{reply.name}</span>
+          <span class="qtext" dir="auto">{reply.text || t("msg.notLoaded")}</span>
         </button>
       {/if}
       {#if deleted}
-        <div class="text gone">This message was deleted.</div>
+        <div class="text gone">{t("msg.deleted")}</div>
       {:else}
         <div class="text" dir="auto">{#each segments as seg, i (i)}{#if seg.t === "link"}<a href={seg.s} onclick={(e) => { e.preventDefault(); openUrl(seg.s).catch(() => {}); }}>{seg.s}</a>{:else if seg.t === "mention"}<span class="at">{seg.s}</span>{:else}{seg.s}{/if}{/each}</div>
       {/if}
-      <div class="meta">{#if edited && !deleted}<span class="edited" title="Edited">edited</span>{/if}{@render meta()}</div>
+      <div class="meta">{#if edited && !deleted}<span class="edited" title={t("msg.editedTitle")}>{t("msg.edited")}</span>{/if}{@render meta()}</div>
     </div>
     {#if reactions.length && looks.showReactions && !deleted}
       <div class="reactions">
         {#each reactions as r (r.emoji)}
           <button type="button" class="chip" class:me={mine(r)} onclick={() => onReact(r.emoji, !mine(r))}
-            title={r.by.map((b) => (b === looks.me ? "You" : nameOf(b))).join(", ")}>
+            title={r.by.map((b) => (b === looks.me ? t("msg.you") : nameOf(b))).join(", ")}>
             <span class="e">{r.emoji}</span>{#if r.by.length > 1}<span class="n">{r.by.length}</span>{/if}
           </button>
         {/each}
@@ -149,12 +150,13 @@
   @keyframes pop { from { transform: scale(0.96) translateY(4px); opacity: 0; } }
   @media (prefers-reduced-motion: reduce) { .row { animation: none; } }
   .bubble {
-    padding: 8px 13px 5px; border-radius: 18px 18px 18px 6px; background: var(--panel); border: 1px solid transparent; max-width: 100%;
+    padding: 8px 13px 5px; border-radius: 18px; border-end-start-radius: 6px; background: var(--panel); border: 1px solid transparent; max-width: 100%;
     box-shadow: var(--shadow-1); transition: box-shadow 0.3s;
   }
-  .row.out .bubble { background: var(--accent); color: var(--on-accent); border-color: var(--accent); border-radius: 18px 18px 6px 18px; }
+  .row.out .bubble { background: var(--accent); color: var(--on-accent); border-color: var(--accent); border-radius: 18px; border-end-end-radius: 6px; }
   .bubble.pending { opacity: 0.7; }
   .bubble.mention { border-color: #e5a50a; box-shadow: inset 3px 0 0 #e5a50a, var(--shadow-1); }
+  :global([dir="rtl"]) .bubble.mention { box-shadow: inset -3px 0 0 #e5a50a, var(--shadow-1); }
   .bubble.deleted { background: none; border-color: var(--line); border-style: dashed; color: var(--muted); box-shadow: none; }
   .row.out .bubble.deleted { background: none; color: var(--muted); border-color: var(--line); }
   .bubble.big { background: none; border-color: transparent; padding: 0 2px; box-shadow: none; }
@@ -166,12 +168,12 @@
   .text.gone { font-style: italic; }
   .text a { color: inherit; text-decoration: underline; }
   .at { font-weight: 650; background: color-mix(in srgb, #e5a50a 25%, transparent); border-radius: 4px; padding: 0 2px; }
-  .meta { font-size: 11px; opacity: 0.7; text-align: right; margin-top: 2px; display: flex; gap: 4px; justify-content: flex-end; align-items: center; }
+  .meta { font-size: 11px; opacity: 0.7; text-align: end; margin-top: 2px; display: flex; gap: 4px; justify-content: flex-end; align-items: center; }
   .bubble.big .meta { color: var(--muted); opacity: 1; }
   .edited { font-style: italic; }
   .quote {
-    display: flex; flex-direction: column; text-align: left; width: 100%; border: 0; margin: 2px 0 5px; padding: 4px 8px;
-    border-left: 3px solid currentColor; border-radius: 6px; background: color-mix(in srgb, currentColor 10%, transparent); font-size: 12.5px;
+    display: flex; flex-direction: column; text-align: start; width: 100%; border: 0; margin: 2px 0 5px; padding: 4px 8px;
+    border-inline-start: 3px solid currentColor; border-radius: 6px; background: color-mix(in srgb, currentColor 10%, transparent); font-size: 12.5px;
   }
   .qname { font-weight: 650; }
   .qtext { opacity: 0.85; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 420px; }
@@ -184,9 +186,9 @@
     background: var(--panel); border: 1px solid var(--line); border-radius: 10px; box-shadow: 0 4px 16px rgba(0, 0, 0, 0.12);
     visibility: hidden; opacity: 0; transition: opacity 0.12s 0.3s, visibility 0s 0.42s;
   }
-  .tools::after { content: ""; position: absolute; left: -10px; right: -10px; top: 100%; height: 12px; }
-  .row:not(.out) .tools { left: 0; }
-  .row.out .tools { right: 0; }
+  .tools::after { content: ""; position: absolute; inset-inline: -10px; top: 100%; height: 12px; }
+  .row:not(.out) .tools { inset-inline-start: 0; }
+  .row.out .tools { inset-inline-end: 0; }
   .row:hover .tools, .tools:focus-within, .tools.open { visibility: visible; opacity: 1; transition: opacity 0.08s, visibility 0s; }
   /* Only one at a time: once another message is hovered, every other bar goes at once (no
      lingering, and a bar kept by focus after a click goes too). An open emoji picker stays. */

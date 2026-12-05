@@ -36,7 +36,9 @@
       },
       "nsis": {
         "installMode": "perMachine",
-        "installerHooks": "./windows/hooks.nsh"
+        "installerHooks": "./windows/hooks.nsh",
+        "languages": ["English", "Hebrew"],
+        "displayLanguageSelector": true
       }
     },
     "linux": {

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { errorText, t } from "$lib/i18n/index.svelte";
   import Avatar from "$lib/Avatar.svelte";
   import Cropper from "$lib/Cropper.svelte";
   import { BUILTIN } from "$lib/avatars";
@@ -48,7 +49,7 @@
       avatar = key;
       cropping = null;
     } catch (e) {
-      error = String(e);
+      error = errorText(e);
     }
   }
 </script>
@@ -57,25 +58,25 @@
   <div class="card" style:--c={shownColor}>
     <Avatar {group} id={meId} name={name || "?"} {color} {avatar} size={64} online={group ? undefined : true} />
     <div class="card-text">
-      <div class="card-name">{name.trim() || (group ? "Group name" : "Your name")}</div>
-      <div class="muted small">{subtitle || (group ? "Everyone in the group sees this" : "This is how others see you")}</div>
+      <div class="card-name" dir="auto">{name.trim() || (group ? t("pe.groupName") : t("pe.yourName"))}</div>
+      <div class="muted small">{subtitle || (group ? t("pe.groupSees") : t("pe.othersSee"))}</div>
     </div>
   </div>
 
   {#if part !== "picture"}
     <label class="field">
-      <span>Name</span>
-      <input bind:value={name} maxlength="64" placeholder={group ? "e.g. Accounts team" : "e.g. Dana from Accounts"} />
+      <span>{t("pe.name")}</span>
+      <input bind:value={name} maxlength="64" dir="auto" placeholder={group ? t("pe.groupExample") : t("pe.nameExample")} />
     </label>
     <div class="field">
-      <span>Color</span>
-      <div class="swatches" role="radiogroup" aria-label="Color">
+      <span>{t("pe.color")}</span>
+      <div class="swatches" role="radiogroup" aria-label={t("pe.color")}>
         {#each PALETTE as c (c)}
           <button type="button" class="swatch" style:background={c} role="radio" aria-checked={shownColor === c}
             aria-label={c} class:sel={shownColor === c} onclick={() => (color = c)}></button>
         {/each}
-        <label class="swatch custom" class:sel={!PALETTE.includes(shownColor)} title="Any color">
-          <input type="color" value={shownColor} oninput={(e) => (color = (e.currentTarget as HTMLInputElement).value)} aria-label="Any color" />
+        <label class="swatch custom" class:sel={!PALETTE.includes(shownColor)} title={t("pe.anyColor")}>
+          <input type="color" value={shownColor} oninput={(e) => (color = (e.currentTarget as HTMLInputElement).value)} aria-label={t("pe.anyColor")} />
           <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><path d="M12 5v14M5 12h14" /></svg>
         </label>
       </div>
@@ -84,22 +85,22 @@
 
   {#if part !== "name"}
     <div class="field">
-      {#if part === "both"}<span>Picture</span>{/if}
+      {#if part === "both"}<span>{t("pe.picture")}</span>{/if}
       {#if cropping}
         <Cropper file={cropping} onDone={cropped} onCancel={() => (cropping = null)} />
       {:else}
-        <div class="pictures" role="radiogroup" aria-label="Picture">
+        <div class="pictures" role="radiogroup" aria-label={t("pe.picture")}>
           <button type="button" class="pic" role="radio" aria-checked={avatar === ""} class:sel={avatar === ""}
-            title="Initials" onclick={() => (avatar = "")}>
+            title={t("pe.initials")} onclick={() => (avatar = "")}>
             <Avatar {group} id={meId} name={name || "?"} {color} avatar="" size={48} />
           </button>
-          <button type="button" class="pic upload" title="Upload a photo…" onclick={() => fileInput?.click()}>
+          <button type="button" class="pic upload" title={t("pe.upload")} onclick={() => fileInput?.click()}>
             <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3M12 4v12M7 9l5-5 5 5" /></svg>
-            <span>Photo…</span>
+            <span>{t("pe.photo")}</span>
           </button>
           {#if ownPhoto}
             <button type="button" class="pic" role="radio" aria-checked={avatar === ownPhoto} class:sel={avatar === ownPhoto}
-              title="Your photo" onclick={() => (avatar = ownPhoto)}>
+              title={t("pe.yourPhoto")} onclick={() => (avatar = ownPhoto)}>
               <Avatar {group} id={meId} name={name || "?"} {color} avatar={ownPhoto} size={48} />
             </button>
           {/if}

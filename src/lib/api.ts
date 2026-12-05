@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { fmtAgo, fmtDate, fmtTime, t, type Key } from "$lib/i18n/index.svelte";
 
 export type Via = "lan" | "scan" | "gossip" | "manual" | "direct" | "relay";
 
@@ -83,6 +84,8 @@ export interface Settings {
   /** The welcome window was finished or skipped. */
   onboarded: boolean;
   theme: "system" | "light" | "dark";
+  /** UI language: "system" (the PC's) or a code from `LANGUAGES`. */
+  language: string;
   /** Use the profile color for buttons and highlights. */
   accent_from_color: boolean;
   /** Show other people's pictures (off = initials). */
@@ -153,15 +156,17 @@ export const setUnread = (count: number) => invoke<void>("set_unread", { count }
 
 /** Words for a presence: what a person is doing, or their mood. */
 export function presenceLabel(presence: string, activity = "", online = true): string {
-  if (!online) return "Offline";
-  if (activity === "call") return "In a call";
-  if (activity === "share") return "Presenting";
-  if (presence === "busy") return "Busy";
-  if (presence === "away") return "Away";
-  return "Available";
+  if (!online) return t("presence.offline");
+  if (activity === "call") return t("presence.inCall");
+  if (activity === "share") return t("presence.presenting");
+  if (presence === "busy") return t("presence.busy");
+  if (presence === "away") return t("presence.away");
+  return t("presence.available");
 }
 
-export const STATUS_PRESETS = ["In a meeting", "At lunch", "On a break", "Working from home", "Back soon", "Focusing"];
+/** Ready-made status texts, in the UI language. */
+export const statusPresets = () =>
+  (["status.meeting", "status.lunch", "status.break", "status.home", "status.backSoon", "status.focusing"] as const).map((k) => t(k));
 
 /** Profile colors to choose from (all readable with white text). */
 export const PALETTE = [
@@ -435,19 +440,22 @@ export const onCallLog = (cb: (e: CallLogEntry) => void): Promise<UnlistenFn> =>
   listen<CallLogEntry>("call-log", (e) => cb(e.payload));
 
 /** How a call-log line reads, from your side. */
-/** `name`: the other person (used for Peeps). */
-export function callLogText(e: CallLogEntry, group: boolean, name = "They"): string {
-  if (e.outcome === "peep") return e.outgoing ? `You peeped ${name === "They" ? "them" : name}` : `${name} peeped you!`;
-  const kind = group ? "group call" : "call";
+/** `name`: the other person (used for Peeps; null = unknown). */
+export function callLogText(e: CallLogEntry, group: boolean, name: string | null = null): string {
+  if (e.outcome === "peep") {
+    if (e.outgoing) return name ? t("log.youPeeped", { name }) : t("log.youPeepedThem");
+    return t("log.peepedYou", { name: name ?? t("common.they") });
+  }
   const dur = e.duration_ms > 0 ? ` · ${duration(e.duration_ms)}` : "";
   switch (e.outcome) {
-    case "answered": return `${e.outgoing ? "Outgoing" : "Incoming"} ${kind}${dur}`;
-    case "missed": return `Missed ${kind}`;
-    case "declined": return e.outgoing ? "They declined the call" : `You declined the ${kind}`;
-    case "no_answer": return "No answer";
-    case "busy": return "They were on another call";
-    case "canceled": return "Call canceled";
-    default: return "Call failed";
+    case "answered":
+      return t(group ? (e.outgoing ? "log.outgoingGroupCall" : "log.incomingGroupCall") : e.outgoing ? "log.outgoingCall" : "log.incomingCall") + dur;
+    case "missed": return t(group ? "log.missedGroupCall" : "log.missedCall");
+    case "declined": return e.outgoing ? t("log.theyDeclined") : t(group ? "log.youDeclinedGroupCall" : "log.youDeclinedCall");
+    case "no_answer": return t("log.noAnswer");
+    case "busy": return t("log.otherCall");
+    case "canceled": return t("log.canceled");
+    default: return t("log.failed");
   }
 }
 export const listAudioDevices = () => invoke<{ inputs: AudioDevice[]; outputs: AudioDevice[] }>("list_audio_devices");
@@ -540,15 +548,14 @@ export type InputEvent =
 
 export const BITRATE_UNLIMITED = 4294967295;
 /** Choices for the screen sharing bitrate limit (kbit/s). */
-export const BITRATE_OPTIONS: { kbps: number; label: string }[] = [
-  { kbps: 0, label: "Automatic (about 5 Mbit/s at 1080p)" },
-  { kbps: 2000, label: "2 Mbit/s" },
-  { kbps: 5000, label: "5 Mbit/s" },
-  { kbps: 10000, label: "10 Mbit/s" },
-  { kbps: 20000, label: "20 Mbit/s" },
-  { kbps: 50000, label: "50 Mbit/s" },
-  { kbps: BITRATE_UNLIMITED, label: "No limit (can use up to 100 Mbit/s)" },
-];
+export const BITRATE_OPTIONS: { kbps: number; readonly label: string }[] = [0, 2000, 5000, 10000, 20000, 50000, BITRATE_UNLIMITED].map(
+  (kbps) => ({
+    kbps,
+    get label() {
+      return kbps === 0 ? t("bitrate.auto") : kbps === BITRATE_UNLIMITED ? t("bitrate.unlimited") : t("bitrate.mbps", { n: kbps / 1000 });
+    },
+  }),
+);
 
 /** Running totals from the sharer (`shareStats`) or a viewer (`watchStats`); the UI makes
  * rates from two readings. Sharer: in = captured, out = sent, dropped = over the bitrate,
@@ -677,7 +684,13 @@ export function mergeTransfer(list: Transfer[], t: Transfer): Transfer[] {
   return out;
 }
 
+/** A byte count, like 2.3 MB. Isolated left-to-right (U+2066…U+2069) so a right-to-left
+ *  sentence around it doesn't turn it into "MB 2.3". */
 export function size(n: number): string {
+  return `\u2066${sizeText(n)}\u2069`;
+}
+
+function sizeText(n: number): string {
   if (n < 1024) return `${n} B`;
   const units = ["KB", "MB", "GB", "TB"];
   let v = n / 1024;
@@ -694,38 +707,23 @@ export const onPeers = (cb: (p: Peer[]) => void): Promise<UnlistenFn> =>
 export const onMessage = (cb: (m: Message) => void): Promise<UnlistenFn> =>
   listen<Message>("chat-message", (e) => cb(e.payload));
 
-export const viaLabel: Record<Via, string> = {
-  lan: "Same network",
-  scan: "IP range scan",
-  gossip: "Introduced by a peer",
-  manual: "Added by you",
-  direct: "Found you",
-  relay: "Through a relay PC",
-};
+/** How a peer was found, in words. */
+export const viaLabel = (via: Via) => t(`via.${via}` as Key);
 
 export const osLabel = (os: string) =>
-  ({ linux: "Linux", windows: "Windows", macos: "macOS" })[os] ?? (os || "Unknown");
+  ({ linux: "Linux", windows: "Windows", macos: "macOS" })[os] ?? (os || t("os.unknown"));
 
-export function seen(secs: number): string {
-  if (secs < 10) return "just now";
-  if (secs < 60) return `${secs} s ago`;
-  if (secs < 3600) return `${Math.floor(secs / 60)} min ago`;
-  if (secs < 86400) return `${Math.floor(secs / 3600)} h ago`;
-  return `${Math.floor(secs / 86400)} days ago`;
-}
+export const seen = (secs: number) => fmtAgo(secs);
 
-export function clock(ts: number): string {
-  const d = new Date(ts);
-  return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-}
+export const clock = (ts: number) => fmtTime(ts);
 
 export function day(ts: number): string {
   const d = new Date(ts);
   const today = new Date();
   const yesterday = new Date(Date.now() - 86400000);
-  if (d.toDateString() === today.toDateString()) return "Today";
-  if (d.toDateString() === yesterday.toDateString()) return "Yesterday";
-  return d.toLocaleDateString([], { weekday: "long", day: "numeric", month: "long", year: "numeric" });
+  if (d.toDateString() === today.toDateString()) return t("time.today");
+  if (d.toDateString() === yesterday.toDateString()) return t("time.yesterday");
+  return fmtDate(ts);
 }
 
 // ---- groups ----

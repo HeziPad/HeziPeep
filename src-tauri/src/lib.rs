@@ -7,6 +7,7 @@ mod devices;
 mod discovery;
 mod files;
 mod group;
+mod i18n;
 mod identity;
 mod node;
 mod protocol;
@@ -125,6 +126,12 @@ fn recordings_dir(s: &Settings, default: &Path) -> PathBuf {
 #[tauri::command]
 async fn get_peers(state: State<'_, AppState>) -> CmdResult<Vec<PeerView>> {
     Ok(state.node.peers())
+}
+
+/// The PC's language as a code from `i18n::LANGS` (for the `system` language setting).
+#[tauri::command]
+async fn system_language() -> CmdResult<&'static str> {
+    Ok(i18n::system().code())
 }
 
 #[tauri::command]
@@ -792,11 +799,13 @@ async fn watch_share(app: AppHandle, state: State<'_, AppState>, id: String) -> 
     }
     let share = state.node.screen.list().into_iter().find(|s| s.id == id);
     let peer = share.as_ref().map(|s| s.peer_id.clone()).unwrap_or_default();
-    let name = state.node.peers().into_iter().find(|p| p.id == peer).map(|p| p.name).unwrap_or_else(|| "Shared screen".into());
+    let lang = i18n::lang(&state.settings.lock().unwrap().clone());
+    let name = state.node.peers().into_iter().find(|p| p.id == peer).map(|p| p.name);
     let group = share.and_then(|s| s.group_id).and_then(|g| state.node.store.group(&g).ok().flatten()).map(|g| g.name);
-    let title = match group {
-        Some(g) => format!("{name} presenting — {g}"),
-        None => format!("{name} — screen"),
+    let title = match (name, group) {
+        (None, _) => i18n::tr(lang, i18n::Key::SharedScreen).to_string(),
+        (Some(name), Some(g)) => i18n::trf(lang, i18n::Key::PresentingInGroup, &[("name", &name), ("group", &g)]),
+        (Some(name), None) => i18n::trf(lang, i18n::Key::PersonScreen, &[("name", &name)]),
     };
     WebviewWindowBuilder::new(&app, &label, WebviewUrl::App(format!("viewer?id={id}").into()))
         .title(title)
@@ -821,7 +830,7 @@ fn startup_error(app: &tauri::App, e: &dyn std::fmt::Display) {
     use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
     log::error!("startup failed: {e}");
     app.dialog()
-        .message(format!("Peeps couldn't start:\n\n{e}"))
+        .message(i18n::trf(i18n::system(), i18n::Key::CouldntStart, &[("e", &e.to_string())]))
         .kind(MessageDialogKind::Error)
         .title("Peeps")
         .blocking_show();
@@ -850,7 +859,8 @@ pub fn run() {
                                     let state = app.state::<AppState>();
                                     let a = app.clone();
                                     let open: desktop::OnClick = Arc::new(move || tray::show_main(&a));
-                                    state.desktop.notify("Peeps is still running", "You stay reachable. Open it again from the tray icon; quit from its menu.", desktop::Urgency::Normal, Some(open)).await;
+                                    let l = i18n::lang(&s);
+                                    state.desktop.notify(i18n::tr(l, i18n::Key::StillRunningTitle), i18n::tr(l, i18n::Key::StillRunningBody), desktop::Urgency::Normal, Some(open)).await;
                                     let mut s = state.settings.lock().unwrap().clone();
                                     s.tray_hint_shown = true;
                                     drop(state);
@@ -881,6 +891,7 @@ pub fn run() {
             get_self,
             get_peers,
             get_settings,
+            system_language,
             save_settings,
             edit_message,
             delete_message,

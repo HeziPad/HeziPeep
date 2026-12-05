@@ -18,6 +18,7 @@
   import ProfileDialog from "$lib/ProfileDialog.svelte";
   import StatusMenu from "$lib/StatusMenu.svelte";
   import { looks, setLooks } from "$lib/looks.svelte";
+  import { errorText, setLanguage, t, tn } from "$lib/i18n/index.svelte";
   import {
     accentFrom, colorOf, onPeep, getPresence, notify, onOpenChat, onPresence, onSettingsChanged, presenceLabel, setUnread, size, type PresenceView, elapsed, getCalls, getGroupCalls, getGroups, onGroupCalls, type GroupCall, getPeers, getSelf, getShares, onCalls, onCallEnded, onCallLog,
     onGroup, onGroupMessage, onMessage, onPeers, onRecording, onShare, getSettings, saveSettings, type RecordingView,
@@ -90,7 +91,7 @@
       const muted = cur.muted_chats.includes(id) ? cur.muted_chats.filter((x) => x !== id) : [...cur.muted_chats, id];
       settings = await saveSettings({ ...cur, muted_chats: muted });
     } catch (e) {
-      showToast(String(e));
+      showToast(errorText(e));
     }
   }
 
@@ -115,6 +116,11 @@
   darkQuery.addEventListener("change", (e) => (systemDark = e.matches));
   // Set before the first paint so a dark system doesn't flash light while settings load.
   document.documentElement.dataset.scheme = darkQuery.matches ? "dark" : "light";
+  // UI language (and with it left-to-right or right-to-left).
+  $effect(() => {
+    if (settings) setLanguage(settings.language);
+  });
+
   $effect(() => {
     const root = document.documentElement;
     const theme = settings?.theme ?? "system";
@@ -185,18 +191,18 @@
     const newAsker = s.outgoing && s.control_requests.find((p) => !before?.control_requests.includes(p));
     if (newAsker) {
       // Someone wants to control this PC: make sure the sharer sees it, even in a full-screen app.
-      showToast(`${nameOf(newAsker)} asks to control your screen.`);
+      showToast(t("app.asksControl", { name: nameOf(newAsker) }));
       getCurrentWindow().requestUserAttention(UserAttentionType.Critical).catch(() => {});
     }
     shares = s.status === "ended" ? shares.filter((x) => x.id !== s.id) : [...shares.filter((x) => x.id !== s.id), s];
-    if (s.status === "ended" && s.reason && !s.outgoing) showToast(`${nameOf(s.peer_id)}: ${s.reason}`);
-    if (s.status === "ended" && s.outgoing && s.group_id && s.reason?.startsWith("Someone else")) showToast(`${groupName(s.group_id)}: ${s.reason}`);
+    if (s.status === "ended" && s.reason && !s.outgoing) showToast(`${nameOf(s.peer_id)}: ${errorText(s.reason)}`);
+    if (s.status === "ended" && s.outgoing && s.group_id && s.reason?.startsWith("Someone else")) showToast(`${groupName(s.group_id)}: ${errorText(s.reason)}`);
     // During a call with them, open their screen right away (like a meeting app).
     const inCallWith =
       call?.status === "active" &&
       (call.peer_id === s.peer_id || call.participants.some((p) => p.id === s.peer_id) || (s.group_id !== null && call.group_id === s.group_id));
     if (isNewOffer && inCallWith) {
-      watchShare(s.id).catch((e) => showToast(String(e)));
+      watchShare(s.id).catch((e) => showToast(errorText(e)));
     }
   }
   let toast = $state("");
@@ -205,8 +211,8 @@
   const nameOf = (id: string) =>
     peers.find((p) => p.id === id)?.name ??
     groups.flatMap((g) => g.members).find((m) => m.id === id)?.name ??
-    "Unknown computer";
-  const groupName = (id: string | null) => (id ? groups.find((g) => g.id === id)?.name ?? "Group" : null);
+    t("common.unknownComputer");
+  const groupName = (id: string | null) => (id ? groups.find((g) => g.id === id)?.name ?? t("common.group") : null);
   /** What the call bar and messages call this call. */
   const callTitle = (c: CallView) => groupName(c.group_id) ?? nameOf(c.peer_id);
   const incoming = $derived(calls.waiting && calls.waiting.status === "ringing" ? calls.waiting : null);
@@ -246,14 +252,14 @@
       const who = nameOf(w.peer_id);
       const g = groupName(w.group_id);
       popUp("notify_calls", w.group_id ? { group_id: w.group_id } : { peer_id: w.peer_id },
-        g ? `Call in ${g}` : `${who} is calling`, g ? `${who} is calling the group` : "Click to answer", true);
+        g ? t("app.callIn", { group: g }) : t("app.isCalling", { name: who }), g ? t("app.isCallingGroup", { name: who }) : t("app.clickToAnswer"), true);
     }
   }
 
   function handleCallEnded(c: CallView) {
     if (c.started_ms) playSound("leave");
     const dur = c.started_ms ? ` · ${elapsed(c.started_ms)}` : "";
-    showToast(`${callTitle(c)}: ${c.ended_reason ?? "Call ended."}${dur}`);
+    showToast(`${callTitle(c)}: ${c.ended_reason ? errorText(c.ended_reason) : t("app.callEnded")}${dur}`);
   }
 
   const selected = $derived(peers.find((p) => p.id === selectedId) ?? null);
@@ -301,17 +307,20 @@
   let minWidth = 0;
 
   /** Width of the text inside `el`, as laid out on one line (even where it's cut off). */
+  /** Direction-neutral: right to left, cut-off text runs past the box's left edge instead. */
   function textWidth(el: HTMLElement) {
-    const left = el.getBoundingClientRect().left;
-    let right = left;
+    let left = Infinity, right = -Infinity;
     const walk = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
     const range = document.createRange();
     for (let n = walk.nextNode(); n; n = walk.nextNode()) {
       if (!n.textContent?.trim()) continue;
       range.selectNodeContents(n);
-      for (const r of range.getClientRects()) right = Math.max(right, r.right);
+      for (const r of range.getClientRects()) {
+        left = Math.min(left, r.left);
+        right = Math.max(right, r.right);
+      }
     }
-    return right - left;
+    return right > left ? right - left : 0;
   }
 
   /** The narrowest a bar can be with everything but its `.grow` parts at full size. */
@@ -380,7 +389,7 @@
           requestAnimationFrame(() => (shaking = true));
           setTimeout(() => (shaking = false), 700);
         }
-        popUp("notify_peeps", { peer_id: id }, `${nameOf(id)} peeped you!`, "🐥 Peep!");
+        popUp("notify_peeps", { peer_id: id }, t("app.peepedYou", { name: nameOf(id) }), "🐥 Peep!");
       }));
       unlisten.push(await onCallEnded(handleCallEnded));
       // Missed calls count as unread.
@@ -388,7 +397,7 @@
         if (e.read) return;
         if (e.outcome === "missed") {
           popUp("notify_calls", e.group_id ? { group_id: e.group_id } : { peer_id: e.peer_id },
-            "Missed call", e.group_id ? `${groupName(e.group_id)}${e.peer_id ? ` (${nameOf(e.peer_id)})` : ""}` : nameOf(e.peer_id));
+            t("app.missedCall"), e.group_id ? `${groupName(e.group_id)}${e.peer_id ? ` (${nameOf(e.peer_id)})` : ""}` : nameOf(e.peer_id));
         }
         if (e.group_id) refreshGroups();
         else refreshPeers();
@@ -415,8 +424,8 @@
         const muted = settings?.muted_chats.includes(m.group_id) && !(me && m.mentions.includes(me.id));
         if (!muted && !chatOnScreen(m.group_id)) playSound("message");
         const mention = !!me && m.mentions.includes(me.id);
-        popUp("notify_groups", { group_id: m.group_id }, `${nameOf(m.sender)} ${mention ? "mentioned you" : ""} in ${groupName(m.group_id)}`.replace("  ", " "),
-          settings?.notify_preview ? m.text : mention ? "You were mentioned" : "New message", false, mention);
+        popUp("notify_groups", { group_id: m.group_id }, t(mention ? "app.mentionedIn" : "app.wroteIn", { name: nameOf(m.sender), group: groupName(m.group_id) ?? "" }),
+          settings?.notify_preview ? m.text : mention ? t("app.mentioned") : t("app.newMessage"), false, mention);
       }));
       // New messages change unread counts.
       unlisten.push(await onMessage((m) => {
@@ -424,26 +433,26 @@
         refreshPeers();
         if (!firstTime(`p/${m.peer_id}/${m.id}`) || m.deleted) return;
         if (!settings?.muted_chats.includes(m.peer_id) && !chatOnScreen(m.peer_id)) playSound("message");
-        popUp("notify_messages", { peer_id: m.peer_id }, nameOf(m.peer_id), settings?.notify_preview ? m.text : "New message");
+        popUp("notify_messages", { peer_id: m.peer_id }, nameOf(m.peer_id), settings?.notify_preview ? m.text : t("app.newMessage"));
       }));
       // File offers count as unread until answered.
-      unlisten.push(await onTransfer((t) => {
-        if (t.outgoing || t.rate !== 0) return;
-        const key = `${t.peer_id}/${t.id}`;
-        if (t.status === "offered" && !announcedOffers.has(key)) {
+      unlisten.push(await onTransfer((tr) => {
+        if (tr.outgoing || tr.rate !== 0) return;
+        const key = `${tr.peer_id}/${tr.id}`;
+        if (tr.status === "offered" && !announcedOffers.has(key)) {
           announcedOffers.add(key);
-          popUp("notify_files", t.group_id ? { group_id: t.group_id } : { peer_id: t.peer_id },
-            t.group_id ? `${nameOf(t.peer_id)} in ${groupName(t.group_id)}` : nameOf(t.peer_id), `Wants to send you ${t.name} (${size(t.size)})`);
+          popUp("notify_files", tr.group_id ? { group_id: tr.group_id } : { peer_id: tr.peer_id },
+            tr.group_id ? t("app.wroteIn", { name: nameOf(tr.peer_id), group: groupName(tr.group_id) ?? "" }) : nameOf(tr.peer_id), t("app.wantsToSend", { file: tr.name, size: size(tr.size) }));
         }
-        if (t.group_id) refreshGroups();
+        if (tr.group_id) refreshGroups();
         else refreshPeers();
       }));
     })();
     // Local IPs can change (Wi-Fi, cable); refresh them now and then.
-    const t = setInterval(async () => (me = await getSelf()), 15000);
+    const ipTimer = setInterval(async () => (me = await getSelf()), 15000);
     return () => {
       unlisten.forEach((u) => u());
-      clearInterval(t);
+      clearInterval(ipTimer);
     };
   });
 </script>
@@ -453,18 +462,18 @@
 <div class="app" class:shaking>
   <aside>
     <header class="me">
-      <button class="me-av" title="Edit your profile" aria-label="Edit your profile" onclick={() => (editingProfile = true)} disabled={!me}>
+      <button class="me-av" title={t("app.editProfile")} aria-label={t("app.editProfile")} onclick={() => (editingProfile = true)} disabled={!me}>
         {#if me}<Avatar id={me.id} size={40} />{/if}
       </button>
-      <button class="me-text" onclick={() => (showStatus = !showStatus)} aria-expanded={showStatus} title="Set your status">
-        <div class="me-name">{me?.name ?? "…"}</div>
+      <button class="me-text" onclick={() => (showStatus = !showStatus)} aria-expanded={showStatus} title={t("app.setStatus")}>
+        <div class="me-name" dir="auto">{me?.name ?? "…"}</div>
         <div class="muted small me-status">
           <span class="sdot {settings?.invisible ? '' : presence?.presence ?? 'available'}"></span>
-          {#if settings?.invisible}Invisible{:else}{presenceLabel(presence?.presence ?? "available", presence?.activity ?? "")}{/if}{#if settings?.status_text}{" · "}<em>{settings.status_text}</em>{:else if me}{" · "}{me.ips[0] ?? "No network"}{me.profile ? ` · ${me.profile}` : ""}{/if}
+          {#if settings?.invisible}{t("presence.invisible")}{:else}{presenceLabel(presence?.presence ?? "available", presence?.activity ?? "")}{/if}{#if settings?.status_text}{" · "}<em dir="auto">{settings.status_text}</em>{:else if me}{" · "}{me.ips[0] ?? t("app.noNetwork")}{me.profile ? ` · ${me.profile}` : ""}{/if}
           <svg class="chev" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M6 9l6 6 6-6" /></svg>
         </div>
       </button>
-      <button class="icon" title="Settings" aria-label="Settings" class:active={showSettings}
+      <button class="icon" title={t("app.settings")} aria-label={t("app.settings")} class:active={showSettings}
         onclick={toggleSettings}>
         <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2">
           <circle cx="12" cy="12" r="3" />
@@ -473,32 +482,32 @@
       </button>
     </header>
 
-    <div class="tabs" role="tablist" aria-label="Chats">
+    <div class="tabs" role="tablist" aria-label={t("app.chats")}>
       <button role="tab" class="tab" class:on={tab === "people"} aria-selected={tab === "people"} onclick={() => (tab = "people")}>
-        People
-        {#if unreadPeople}<span class="tcount" aria-label={`${unreadPeople} with unread messages`}>{unreadPeople}</span>{/if}
+        {t("app.people")}
+        {#if unreadPeople}<span class="tcount" aria-label={t("app.unreadChats", { n: unreadPeople })}>{unreadPeople}</span>{/if}
       </button>
       <button role="tab" class="tab" class:on={tab === "groups"} aria-selected={tab === "groups"} onclick={() => (tab = "groups")}>
-        Groups
-        {#if unreadGroups}<span class="tcount" aria-label={`${unreadGroups} with unread messages`}>{unreadGroups}</span>{/if}
+        {t("app.groups")}
+        {#if unreadGroups}<span class="tcount" aria-label={t("app.unreadChats", { n: unreadGroups })}>{unreadGroups}</span>{/if}
       </button>
     </div>
 
     <div class="search">
       <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7" /><path d="m20 20-3.5-3.5" /></svg>
-      <input placeholder={tab === "groups" ? "Search groups" : "Search people"} aria-label={tab === "groups" ? "Search groups" : "Search people"}
+      <input placeholder={tab === "groups" ? t("app.searchGroups") : t("app.searchPeople")} aria-label={tab === "groups" ? t("app.searchGroups") : t("app.searchPeople")}
         bind:value={filter} onkeydown={(e) => { if (e.key === "Escape" && filter) { e.stopPropagation(); filter = ""; } }} />
       {#if filter}
-        <button class="clear" title="Clear" aria-label="Clear search" onclick={() => (filter = "")}>×</button>
+        <button class="clear" title={t("app.clear")} aria-label={t("app.clearSearch")} onclick={() => (filter = "")}>×</button>
       {:else}
-        <button class="kbd" title="Go to any person or group (Ctrl+K)" onclick={() => (switcher = true)}>Ctrl K</button>
+        <button class="kbd" title={t("app.goToAny")} onclick={() => (switcher = true)}>Ctrl K</button>
       {/if}
     </div>
 
     {#if tab === "groups"}
     <div class="list-head">
-      <span>{groups.length} {groups.length === 1 ? "group" : "groups"}</span>
-      <button class="link" onclick={() => (groupDialog = "new")}>New group</button>
+      <span>{tn("app.groupCount", groups.length)}</span>
+      <button class="link" onclick={() => (groupDialog = "new")}>{t("app.newGroup")}</button>
     </div>
     {#if groups.length}
       <ul class="peers groups">
@@ -508,28 +517,28 @@
               onclick={() => selectGroup(g.id)}>
               <Avatar id={g.id} group />
               <div class="peer-text">
-                <div class="peer-name">
+                <div class="peer-name" dir="auto">
                   {g.name}
-                  {#if call?.group_id === g.id && call.status === "active"}<span class="live" title="You're in this group's call">● in call</span>
-                  {:else if calls.held?.group_id === g.id}<span class="live" title="This group's call is on hold">❚❚ on hold</span>
-                  {:else if groupCalls.some((c) => c.group_id === g.id)}<span class="live" title="A call is going on">● call</span>{/if}
+                  {#if call?.group_id === g.id && call.status === "active"}<span class="live" title={t("app.inGroupCall")}>{t("app.inCallBadge")}</span>
+                  {:else if calls.held?.group_id === g.id}<span class="live" title={t("app.onHold")}>{t("app.onHoldBadge")}</span>
+                  {:else if groupCalls.some((c) => c.group_id === g.id)}<span class="live" title={t("app.callGoingOn")}>{t("app.callBadge")}</span>{/if}
                 </div>
-                <div class="muted small">{g.joined ? `${g.members.length} people` : "You left"}</div>
+                <div class="muted small">{g.joined ? tn("app.peopleCount", g.members.length) : t("app.youLeft")}</div>
               </div>
-              {#if g.unread}<span class="unread" aria-label={`${g.unread} unread`}>{g.unread > 99 ? "99+" : g.unread}</span>{/if}
+              {#if g.unread}<span class="unread" aria-label={t("app.unread", { n: g.unread })}>{g.unread > 99 ? "99+" : g.unread}</span>{/if}
             </button>
           </li>
         {/each}
       </ul>
-      {#if !shownGroups.length}<p class="muted small hint">No group called “{filter.trim()}”.</p>{/if}
+      {#if !shownGroups.length}<p class="muted small hint">{t("app.noGroupCalled", { q: filter.trim() })}</p>{/if}
     {:else}
-      <p class="muted small hint">Make a group to chat with several people at once.</p>
+      <p class="muted small hint">{t("app.makeGroup")}</p>
     {/if}
 
     {:else}
     <div class="list-head">
-      <span>People <span class="muted">· {online} online</span></span>
-      <button class="link" onclick={scanNow} disabled={scanning}>{scanning ? "Searching…" : "Search again"}</button>
+      <span>{t("app.people")} <span class="muted">· {t("app.online", { n: online })}</span></span>
+      <button class="link" onclick={scanNow} disabled={scanning}>{scanning ? t("app.searching") : t("app.searchAgain")}</button>
     </div>
 
     <ul class="peers">
@@ -539,30 +548,29 @@
             onclick={() => selectPeer(p.id)}>
             <Avatar id={p.id} online={p.online} presence={p.presence} />
             <div class="peer-text">
-              <div class="peer-name">{p.name}</div>
+              <div class="peer-name" dir="auto">{p.name}</div>
               <div class="muted small line2">
-                {#if !p.online}Offline
-                {:else if p.activity}<span class="doing">{presenceLabel(p.presence, p.activity)}</span>{p.status ? ` · ${p.status}` : ""}
-                {:else if p.status}{p.presence ? `${presenceLabel(p.presence)} · ` : ""}<em>{p.status}</em>
+                {#if !p.online}{t("presence.offline")}
+                {:else if p.activity}<span class="doing">{presenceLabel(p.presence, p.activity)}</span>{#if p.status} · <bdi>{p.status}</bdi>{/if}
+                {:else if p.status}{p.presence ? `${presenceLabel(p.presence)} · ` : ""}<em dir="auto">{p.status}</em>
                 {:else if p.presence}{presenceLabel(p.presence)} · {p.ip}
                 {:else}{p.ip} · {osLabel(p.os)}{/if}
               </div>
             </div>
-            {#if p.unread}<span class="unread" aria-label={`${p.unread} unread`}>{p.unread > 99 ? "99+" : p.unread}</span>{/if}
+            {#if p.unread}<span class="unread" aria-label={t("app.unread", { n: p.unread })}>{p.unread > 99 ? "99+" : p.unread}</span>{/if}
           </button>
         </li>
       {/each}
     </ul>
-    {#if peers.length && !shown.length}<p class="muted small hint">No one called “{filter.trim()}”.</p>{/if}
+    {#if peers.length && !shown.length}<p class="muted small hint">{t("app.noOneCalled", { q: filter.trim() })}</p>{/if}
 
     {#if peers.length === 0}
       <div class="empty">
         <div class="sonar"><Chick size={44} /></div>
-        <p><strong>Looking for other computers…</strong></p>
+        <p><strong>{t("app.looking")}</strong></p>
         <p class="muted small">
-          Start Peeps on another computer. Computers on this network show up by themselves.
-          For computers on other subnets, add their IP range in
-          <button class="link inline" onclick={() => (showSettings = true)}>Settings</button>.
+          {t("app.lookingHint1")}
+          <button class="link inline" onclick={() => (showSettings = true)}>{t("app.settings")}</button>{t("app.lookingHint2")}
         </p>
       </div>
     {/if}
@@ -592,7 +600,7 @@
       {:else}
         <div class="placeholder muted">
           <Chick size={72} />
-          {peers.length ? "Pick someone on the left to start chatting, or press Ctrl+K to jump to anyone." : "Other computers running Peeps will appear on the left."}
+          {peers.length ? t("app.pickSomeone") : t("app.willAppear")}
         </div>
       {/if}
     </div>
@@ -682,6 +690,8 @@
   :global(body) { margin: 0; }
   :global(*) { box-sizing: border-box; }
   :global(.muted) { color: var(--muted); }
+  /* Icons that point along the reading direction (reply arrows) turn around right to left. */
+  :global([dir="rtl"] .flip-rtl) { transform: scaleX(-1); }
   :global(.small) { font-size: 12px; }
   :global(.mono) { font-family: ui-monospace, "Cascadia Mono", "DejaVu Sans Mono", monospace; font-size: 12.5px; }
   :global(button) { font: inherit; color: inherit; cursor: pointer; }
@@ -708,7 +718,7 @@
   :global(dt) { color: var(--muted); }
   :global(dd) { margin: 0; word-break: break-all; }
   :global(.dot) {
-    position: absolute; right: -1px; bottom: -1px; width: 11px; height: 11px; border-radius: 50%;
+    position: absolute; inset-inline-end: -1px; bottom: -1px; width: 11px; height: 11px; border-radius: 50%;
     background: var(--muted); border: 2px solid var(--panel);
   }
   :global(.dot.on) { background: var(--ok); }
@@ -731,7 +741,7 @@
   /* The chat side is a card set into the sidebar's color: the two areas read apart in both themes. */
   main {
     display: flex; flex-direction: column; min-height: 0; min-width: 0; background: var(--bg);
-    margin-top: 8px; border-top-left-radius: 18px; overflow: hidden;
+    margin-top: 8px; border-start-start-radius: 18px; overflow: hidden;
     box-shadow: inset 0 0 0 1px var(--line), var(--shadow-1);
   }
   .content { flex: 1; min-height: 0; overflow: auto; }
@@ -742,7 +752,7 @@
   }
 
   .me { display: flex; align-items: center; gap: 10px; padding: 14px; margin: 8px 8px 0; border-radius: 14px; background: var(--panel); box-shadow: var(--shadow-1); }
-  .me-text { flex: 1; min-width: 0; border: 0; background: none; padding: 4px 6px; margin: -4px -6px; border-radius: 8px; text-align: left; }
+  .me-text { flex: 1; min-width: 0; border: 0; background: none; padding: 4px 6px; margin: -4px -6px; border-radius: 8px; text-align: start; }
   .me-text:hover { background: var(--raised); }
   .me-status { display: flex; align-items: center; gap: 5px; white-space: nowrap; overflow: hidden; }
   .me-status em { overflow: hidden; text-overflow: ellipsis; }
@@ -766,7 +776,7 @@
   .list-head .link { text-transform: none; letter-spacing: 0; font-weight: 600; }
   .link.inline { font-size: inherit; }
   .search {
-    display: flex; align-items: center; gap: 6px; margin: 8px 10px 0; padding: 0 6px 0 10px; height: 32px;
+    display: flex; align-items: center; gap: 6px; margin: 8px 10px 0; padding-block: 0; padding-inline: 10px 6px; height: 32px;
     border-radius: 10px; background: var(--raised); color: var(--muted); border: 1px solid transparent;
   }
   .search:focus-within { border-color: var(--accent); background: var(--bg); }
@@ -789,14 +799,15 @@
     min-width: 18px; height: 18px; padding: 0 5px; border-radius: 999px; background: var(--accent); color: var(--on-accent);
     font-size: 11px; font-weight: 800; display: grid; place-items: center;
   }
-  .live { color: var(--ok); font-size: 11px; font-weight: 600; margin-left: 4px; }
+  .live { color: var(--ok); font-size: 11px; font-weight: 600; margin-inline-start: 4px; }
   .hint { margin: 0; padding: 0 14px 6px; }
   .peer {
     width: 100%; display: flex; align-items: center; gap: 10px; padding: 8px; border: 0;
-    border-radius: 12px; background: none; text-align: left;
+    border-radius: 12px; background: none; text-align: start;
   }
   .peer:hover { background: var(--raised); }
   .peer.sel { background: var(--accent-soft); box-shadow: inset 3px 0 0 var(--accent); }
+  :global([dir="rtl"]) .peer.sel { box-shadow: inset -3px 0 0 var(--accent); }
   .peer.off .peer-name { color: var(--muted); }
   .peer.off :global(.av) { opacity: 0.6; filter: saturate(0.5); }
   .peer-text { min-width: 0; flex: 1; }

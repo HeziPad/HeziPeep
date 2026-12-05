@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { t } from "$lib/i18n/index.svelte";
   import { onMount } from "svelte";
   import Avatar from "$lib/Avatar.svelte";
   import type { Group, Peer } from "$lib/api";
@@ -54,24 +55,24 @@
 <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
 <div class="scrim" onclick={onClose}>
   <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-  <div class="box" role="dialog" aria-label="Go to a chat" tabindex="-1" onclick={(e) => e.stopPropagation()}>
-    <input bind:this={input} bind:value={query} onkeydown={key} placeholder="Go to a person or group…" />
-    <ul role="listbox" aria-label="Chats">
+  <div class="box" role="dialog" aria-label={t("qs.dialog")} tabindex="-1" onclick={(e) => e.stopPropagation()}>
+    <input bind:this={input} bind:value={query} onkeydown={key} dir="auto" placeholder={t("qs.placeholder")} />
+    <ul role="listbox" aria-label={t("app.chats")}>
       {#each items as it, i (it.kind + it.id)}
         <li>
           <button type="button" role="option" aria-selected={i === sel} class:sel={i === sel}
             onmouseenter={() => (sel = i)} onclick={() => onPick(it.kind, it.id)}>
             <Avatar id={it.id} name={it.name} size={28} group={it.kind === "group"} online={it.kind === "peer" ? it.online : undefined} />
-            <span class="name">{it.name}</span>
-            {#if it.kind === "group"}<span class="muted small">Group</span>{/if}
+            <span class="name" dir="auto">{it.name}</span>
+            {#if it.kind === "group"}<span class="muted small">{t("common.group")}</span>{/if}
             {#if it.unread}<span class="badge">{it.unread}</span>{/if}
           </button>
         </li>
       {:else}
-        <li class="muted small none">No one by that name.</li>
+        <li class="muted small none">{t("qs.none")}</li>
       {/each}
     </ul>
-    <div class="hint muted small">↑ ↓ to choose · Enter to open · Esc to close</div>
+    <div class="hint muted small">{t("qs.hint")}</div>
   </div>
 </div>
 
@@ -80,7 +81,7 @@
   .box { width: min(460px, 92vw); background: var(--panel); border: 1px solid var(--line); border-radius: 14px; box-shadow: 0 20px 60px rgba(0, 0, 0, 0.3); overflow: hidden; }
   input { width: 100%; border: 0; border-bottom: 1px solid var(--line); border-radius: 0; padding: 14px 16px; font-size: 15px; background: none; outline: none; }
   ul { list-style: none; margin: 0; padding: 6px; max-height: 50vh; overflow: auto; }
-  li button { width: 100%; display: flex; align-items: center; gap: 10px; border: 0; background: none; padding: 7px 10px; border-radius: 9px; text-align: left; }
+  li button { width: 100%; display: flex; align-items: center; gap: 10px; border: 0; background: none; padding: 7px 10px; border-radius: 9px; text-align: start; }
   li button.sel { background: var(--accent-soft); }
   .name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .badge { background: var(--accent); color: var(--on-accent); border-radius: 999px; font-size: 11px; padding: 1px 7px; font-weight: 600; }

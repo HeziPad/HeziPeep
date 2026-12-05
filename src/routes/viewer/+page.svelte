@@ -4,7 +4,13 @@
   import {
     answerControlOffer, controlInput, fmtMbps, getShares, onShare, requestControl, screenFrame, screenPackets, setWatchPackets, setWatchVolume,
     statRates, stopControl, watchShare, watchStats, type ControlStatus, type InputEvent, type StreamStats,
+    getSettings, onSettingsChanged,
   } from "$lib/api";
+  import { errorText, setLanguage, t } from "$lib/i18n/index.svelte";
+
+  // The UI language follows the settings, like the main window.
+  getSettings().then((s) => setLanguage(s.language)).catch(() => {});
+  onSettingsChanged((s) => setLanguage(s.language));
 
   const id = new URLSearchParams(location.search).get("id") ?? "";
 
@@ -44,7 +50,7 @@
     try {
       await f();
     } catch (e) {
-      note(String(e));
+      note(errorText(e));
     }
   }
 
@@ -315,7 +321,7 @@
       await watchShare(id);
     } catch (e) {
       status = "ended";
-      message = String(e);
+      message = errorText(e);
     }
   }
 
@@ -323,7 +329,7 @@
     const gl = canvas!.getContext("webgl2", { antialias: false, alpha: false });
     if (!gl) {
       status = "ended";
-      message = "This system can't display the shared screen (WebGL2 is unavailable).";
+      message = t("view.noWebgl");
       return;
     }
     const g = setup(gl);
@@ -513,16 +519,15 @@
           mbps = r.mbps;
           hasSound = s.sound;
           const decoding = windowDecodes
-            ? `decoded ${dec} fps in this window (${decMs.toFixed(0)} ms)`
-            : `decoded ${r.fpsOut} fps by the app (${r.busyMs.toFixed(0)} ms)`;
+            ? t("view.decWindow", { n: dec, ms: decMs.toFixed(0) })
+            : t("view.decApp", { n: r.fpsOut, ms: r.busyMs.toFixed(0) });
           const restarts = r.restarts + windowRestarts;
           const late = unseen;
           windowRestarts = unseen = 0;
-          detail = `received ${r.fpsIn} fps · ${decoding} · shown ${shownNow} fps (fetch ${fetch.toFixed(0)} ms)`
-            + ` · ${r.keys} key/s · network: lost ${r.lost}/s, ${r.rttMs.toFixed(1)} ms round trip`
-            + (restarts ? ` · ${restarts} restart${restarts > 1 ? "s" : ""} (skipped to a keyframe)` : "")
-            + (r.dropped ? ` · ${r.dropped} dropped/s` : "")
-            + (late ? ` · ${late} not shown/s` : "");
+          detail = t("view.detail", { in: r.fpsIn, decoding, shown: shownNow, fetch: fetch.toFixed(0), keys: r.keys, lost: r.lost, rtt: r.rttMs.toFixed(1) })
+            + (restarts ? ` · ${t("view.restarts", { n: restarts })}` : "")
+            + (r.dropped ? ` · ${t("view.dropped", { n: r.dropped })}` : "")
+            + (late ? ` · ${t("view.late", { n: late })}` : "");
         }
         prev = s;
         prevAt = now;
@@ -544,16 +549,16 @@
       if (s.status !== "ended") {
         canControl = s.can_control;
         ctl = s.control;
-        if (s.status === "watching" && s.reason) note(s.reason);
+        if (s.status === "watching" && s.reason) note(errorText(s.reason));
       } else {
         ctl = "none";
       }
       if (s.status === "ended") {
         status = "ended";
-        message = s.reason ?? "Sharing ended.";
+        message = s.reason ? errorText(s.reason) : t("view.ended");
       } else if (s.status === "offered" && s.reason) {
         status = "interrupted";
-        message = s.reason;
+        message = errorText(s.reason);
       }
     }).then((u) => (unlisten = u));
 
@@ -588,13 +593,13 @@
     <div class="overlay">
       {#if status === "connecting"}
         <div class="spinner" aria-hidden="true"></div>
-        <p>Connecting to the shared screen…</p>
+        <p>{t("view.connecting")}</p>
       {:else if status === "interrupted"}
         <p>{message}</p>
-        <button onclick={reconnect}>Reconnect</button>
+        <button onclick={reconnect}>{t("view.reconnect")}</button>
       {:else}
         <p>{message}</p>
-        <button onclick={() => getCurrentWindow().close()}>Close</button>
+        <button onclick={() => getCurrentWindow().close()}>{t("common.close")}</button>
       {/if}
     </div>
   {/if}
@@ -604,40 +609,40 @@
       <span>{size} · {fps} fps · {fmtMbps(mbps)} Mbit/s{#if detail}<small class="detail">{detail}</small>{/if}</span>
       {#if hasSound}
         <span class="vol">
-          <button onclick={() => (soundMuted = !soundMuted)} aria-pressed={soundMuted} title={soundMuted ? "Unmute the shared sound" : "Mute the shared sound"}>
+          <button onclick={() => (soundMuted = !soundMuted)} aria-pressed={soundMuted} title={soundMuted ? t("view.unmuteSound") : t("view.muteSound")}>
             {#if soundMuted || volume === 0}
               <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M11 5 6 9H2v6h4l5 4V5zM23 9l-6 6M17 9l6 6" /></svg>
             {:else}
               <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M11 5 6 9H2v6h4l5 4V5zM15.5 8.5a5 5 0 0 1 0 7M19 5a10 10 0 0 1 0 14" /></svg>
             {/if}
-            <span class="sr">{soundMuted ? "Unmute" : "Mute"}</span>
+            <span class="sr">{soundMuted ? t("cb.unmute") : t("cb.mute")}</span>
           </button>
-          <input type="range" min="0" max="1" step="0.05" bind:value={volume} aria-label="Volume of the shared sound"
+          <input type="range" min="0" max="1" step="0.05" bind:value={volume} aria-label={t("view.volume")}
             oninput={() => (soundMuted = false)} />
         </span>
       {/if}
       {#if canControl && ctl === "none"}
-        <button onclick={() => ctlRun(() => requestControl(id))} title="Ask to use their mouse and keyboard">Request control</button>
+        <button onclick={() => ctlRun(() => requestControl(id))} title={t("view.requestTitle")}>{t("view.request")}</button>
       {:else if ctl === "requested"}
-        <button onclick={() => ctlRun(() => stopControl(id))} title="Withdraw the request">Asking… Cancel</button>
+        <button onclick={() => ctlRun(() => stopControl(id))} title={t("view.withdraw")}>{t("view.askingCancel")}</button>
       {/if}
-      <button onclick={toggleFullscreen} title={controlling ? "Full screen" : "Full screen (F)"}>Full screen</button>
+      <button onclick={toggleFullscreen} title={controlling ? t("view.fullscreen") : t("view.fullscreenF")}>{t("view.fullscreen")}</button>
     </div>
   {/if}
 
   {#if status === "live" && recording}
-    <div class="recbadge" role="status" title="The person sharing is recording this share">● Recording</div>
+    <div class="recbadge" role="status" title={t("view.recTitle")}>{t("sb.recBadge")}</div>
   {/if}
 
   {#if status === "live" && (ctl === "offered" || controlling || ctlNote)}
     <div class="ctlbar" class:on={controlling} role="status">
       {#if ctl === "offered"}
-        <span>They offer you control of their screen.</span>
-        <button class="accept" onclick={() => ctlRun(() => answerControlOffer(id, true))}>Accept</button>
-        <button onclick={() => ctlRun(() => answerControlOffer(id, false))}>Decline</button>
+        <span>{t("view.offer")}</span>
+        <button class="accept" onclick={() => ctlRun(() => answerControlOffer(id, true))}>{t("file.accept")}</button>
+        <button onclick={() => ctlRun(() => answerControlOffer(id, false))}>{t("file.decline")}</button>
       {:else if controlling}
-        <span>{ctl === "paused" ? "Paused: they're using their mouse or keyboard" : "You're controlling this screen"}</span>
-        <button onclick={() => { releaseAll(); ctlRun(() => stopControl(id)); }}>Stop control</button>
+        <span>{ctl === "paused" ? t("view.pausedCtl") : t("view.controlling")}</span>
+        <button onclick={() => { releaseAll(); ctlRun(() => stopControl(id)); }}>{t("view.stopControl")}</button>
       {:else}
         <span>{ctlNote}</span>
       {/if}
@@ -646,7 +651,7 @@
 </div>
 
 <style>
-  :global(body) { margin: 0; background: #0d0f12; color: #e7e9ec; font-family: system-ui, -apple-system, "Segoe UI", Ubuntu, sans-serif; font-size: 14px; overflow: hidden; }
+  :global(body) { margin: 0; background: #0d0f12; color: #e7e9ec; font-family: "Nunito Variable", "Varela Round", system-ui, -apple-system, "Segoe UI", Ubuntu, sans-serif; font-size: 14px; overflow: hidden; }
   .stage { position: fixed; inset: 0; display: grid; place-items: center; }
   .vol { display: flex; align-items: center; gap: 6px; }
   .vol input { width: 90px; }
@@ -659,18 +664,18 @@
   button { font: inherit; color: #fff; background: rgba(255, 255, 255, 0.14); border: 1px solid rgba(255, 255, 255, 0.2); border-radius: 8px; padding: 6px 14px; cursor: pointer; }
   button:hover { background: rgba(255, 255, 255, 0.22); }
   .bar {
-    position: absolute; top: 12px; right: 12px; display: flex; gap: 10px; align-items: center;
-    background: rgba(0, 0, 0, 0.55); padding: 6px 8px 6px 12px; border-radius: 10px; font-size: 12px;
+    position: absolute; top: 12px; inset-inline-end: 12px; display: flex; gap: 10px; align-items: center;
+    background: rgba(0, 0, 0, 0.55); padding-block: 6px; padding-inline: 12px 8px; border-radius: 10px; font-size: 12px;
     opacity: 0; transition: opacity 0.2s;
   }
   .bar.show { opacity: 1; }
   .stage.controlling { cursor: crosshair; box-shadow: inset 0 0 0 2px #e0a020; }
   .ctlbar {
     position: absolute; top: 12px; left: 50%; transform: translateX(-50%); display: flex; gap: 10px; align-items: center;
-    background: rgba(0, 0, 0, 0.7); padding: 6px 8px 6px 14px; border-radius: 10px; font-size: 13px; cursor: default;
+    background: rgba(0, 0, 0, 0.7); padding-block: 6px; padding-inline: 14px 8px; border-radius: 10px; font-size: 13px; cursor: default;
   }
   .recbadge {
-    position: absolute; top: 12px; left: 12px; padding: 3px 10px; border-radius: 999px; background: rgba(214, 69, 69, 0.9);
+    position: absolute; top: 12px; inset-inline-start: 12px; padding: 3px 10px; border-radius: 999px; background: rgba(214, 69, 69, 0.9);
     color: #fff; font-size: 12px; font-weight: 600; pointer-events: none;
   }
   .ctlbar.on { background: rgba(150, 100, 10, 0.85); }

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { errorText, t } from "$lib/i18n/index.svelte";
   import { onMount } from "svelte";
   import { getUpdate, installUpdate, onUpdate, type UpdateInfo } from "$lib/api";
 
@@ -23,7 +24,7 @@
     try {
       await installUpdate();
     } catch (e) {
-      onError(String(e));
+      onError(errorText(e));
       busy = false;
     }
   }
@@ -32,11 +33,11 @@
 {#if upd?.can_install && later !== upd.held}
   <div class="bar fixbar" role="status">
     <span class="grow">
-      <strong>Peeps {upd.held}</strong> is ready to install{upd.from ? ` (from ${nameOf(upd.from)})` : ""}.
-      Peeps closes and restarts; Windows asks for permission first.
+      <strong>Peeps {upd.held}</strong> {t("upd.ready")}{upd.from ? ` ${t("upd.from", { name: nameOf(upd.from) })}` : ""}.
+      {t("upd.restarts")}
     </span>
-    <button class="ghost" onclick={() => (later = upd?.held ?? null)}>Later</button>
-    <button class="primary" disabled={busy} onclick={install}>{busy ? "Starting…" : "Install now"}</button>
+    <button class="ghost" onclick={() => (later = upd?.held ?? null)}>{t("upd.later")}</button>
+    <button class="primary" disabled={busy} onclick={install}>{busy ? t("upd.starting") : t("upd.installNow")}</button>
   </div>
 {/if}
 

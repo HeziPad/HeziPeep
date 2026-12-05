@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { errorText, t } from "$lib/i18n/index.svelte";
   import ProfileEditor from "$lib/ProfileEditor.svelte";
   import { colorOf, renameGroup, setGroupLooks, type Group } from "$lib/api";
 
@@ -22,7 +23,7 @@
       if (color !== (group.color || colorOf(group.id, "")) || avatar !== group.avatar) await setGroupLooks(group.id, color, avatar);
       onSaved();
     } catch (err) {
-      error = String(err);
+      error = errorText(err);
       saving = false;
     }
   }
@@ -31,14 +32,14 @@
 <svelte:window onkeydown={(e) => e.key === "Escape" && onClose()} />
 <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
 <div class="backdrop" onclick={(e) => e.target === e.currentTarget && onClose()}>
-  <form class="sheet" aria-label="Edit group" onsubmit={save}>
-    <h2>Edit group</h2>
+  <form class="sheet" aria-label={t("glooks.edit")} onsubmit={save}>
+    <h2>{t("glooks.edit")}</h2>
     <ProfileEditor group meId={group.id} bind:name bind:color bind:avatar />
-    <small class="muted">Anyone in the group can change these. A photo is passed on by whoever in the group is online.</small>
+    <small class="muted">{t("glooks.note")}</small>
     {#if error}<p class="error">{error}</p>{/if}
     <footer>
-      <button type="button" class="ghost" onclick={onClose}>Cancel</button>
-      <button type="submit" class="primary" disabled={saving || !name.trim()}>{saving ? "Saving…" : "Save"}</button>
+      <button type="button" class="ghost" onclick={onClose}>{t("common.cancel")}</button>
+      <button type="submit" class="primary" disabled={saving || !name.trim()}>{saving ? t("prof.saving") : t("common.save")}</button>
     </footer>
   </form>
 </div>

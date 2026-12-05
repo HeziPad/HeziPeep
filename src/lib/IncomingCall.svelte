@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { errorText, t } from "$lib/i18n/index.svelte";
   import { startRinging } from "$lib/sounds";
   import Avatar from "$lib/Avatar.svelte";
   import { onMount } from "svelte";
@@ -24,7 +25,7 @@
     try {
       await f();
     } catch (e) {
-      onError(String(e));
+      onError(errorText(e));
     } finally {
       busy = false;
     }
@@ -45,13 +46,13 @@
   }
 
   const title = $derived(groupName ?? peerName);
-  const subtitle = $derived(groupName ? `${peerName} is calling the group` : "is calling you");
+  const subtitle = $derived(groupName ? t("inc.callingGroup", { name: peerName }) : t("inc.callingYou"));
 </script>
 
 {#snippet bell()}
   {#if !quiet}
-    <button class="bell" onclick={silence} disabled={silenced} title={silenced ? "Ringing silenced" : "Silence the ringing"}
-      aria-label={silenced ? "Ringing silenced" : "Silence the ringing"}>
+    <button class="bell" onclick={silence} disabled={silenced} title={silenced ? t("inc.silenced") : t("inc.silence")}
+      aria-label={silenced ? t("inc.silenced") : t("inc.silence")}>
       <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
         <path d="M6 8a6 6 0 0 1 9.3-5M18 8c0 7 3 9 3 9H7M13.7 21a2 2 0 0 1-3.4 0M3 3l18 18" />
       </svg>
@@ -65,19 +66,19 @@
     <div class="row">
       <Avatar id={groupId ?? peerId} name={title} group={!!groupId} />
       <div class="text">
-        <div id="incoming-title" class="name">{title}</div>
-        <div class="muted small">{subtitle}{quiet ? " · do not disturb" : ""}</div>
+        <div id="incoming-title" class="name" dir="auto">{title}</div>
+        <div class="muted small">{subtitle}{quiet ? ` ${t("inc.dnd")}` : ""}</div>
       </div>
       {@render bell()}
     </div>
     <div class="buttons">
-      <button class="decline" disabled={busy} onclick={() => run(declineCall)}>{groupName ? "Not now" : "Decline"}</button>
+      <button class="decline" disabled={busy} onclick={() => run(declineCall)}>{groupName ? t("inc.notNow") : t("inc.decline")}</button>
       {#if !hasHeld}
         <button class="accept" disabled={busy} onclick={() => run(() => acceptCall("hold"))}
-          title="Put your current call on hold and answer">Hold &amp; answer</button>
+          title={t("inc.holdTitle")}>{t("inc.holdAnswer")}</button>
       {/if}
       <button class="accept alt" disabled={busy} onclick={() => run(() => acceptCall("end"))}
-        title="Hang up your current call and answer">End &amp; answer</button>
+        title={t("inc.endTitle")}>{t("inc.endAnswer")}</button>
     </div>
   </div>
 {:else}
@@ -85,12 +86,12 @@
     <div class="dialog" role="alertdialog" aria-labelledby="incoming-title">
       <div class="corner">{@render bell()}</div>
       <div class="big"><Avatar id={groupId ?? peerId} name={title} group={!!groupId} size={72} /></div>
-      <h2 id="incoming-title">{title}</h2>
+      <h2 id="incoming-title" dir="auto">{title}</h2>
       <p class="muted">{subtitle}</p>
-      {#if quiet}<p class="muted small dnd">Do not disturb is on</p>{/if}
+      {#if quiet}<p class="muted small dnd">{t("inc.dndOn")}</p>{/if}
       <div class="buttons">
-        <button class="decline" disabled={busy} onclick={() => run(declineCall)}>{groupName ? "Not now" : "Decline"}</button>
-        <button class="accept" disabled={busy} onclick={() => run(() => acceptCall())}>{groupName ? "Join" : "Answer"}</button>
+        <button class="decline" disabled={busy} onclick={() => run(declineCall)}>{groupName ? t("inc.notNow") : t("inc.decline")}</button>
+        <button class="accept" disabled={busy} onclick={() => run(() => acceptCall())}>{groupName ? t("inc.join") : t("inc.answer")}</button>
       </div>
     </div>
   </div>
@@ -107,7 +108,7 @@
     background: var(--panel); border: 1px solid var(--line); box-shadow: 0 20px 60px rgba(0, 0, 0, 0.3);
     display: flex; flex-direction: column; align-items: center;
   }
-  .corner { position: absolute; top: 10px; right: 10px; }
+  .corner { position: absolute; top: 10px; inset-inline-end: 10px; }
   .big { margin-bottom: 12px; display: grid; justify-content: center; }
   h2 { margin: 0; }
   p { margin: 4px 0 20px; }
@@ -124,7 +125,7 @@
   .bell:hover:not(:disabled) { background: var(--line); color: var(--text); }
 
   .card {
-    position: fixed; right: 20px; bottom: 20px; z-index: 50; width: 340px; padding: 14px;
+    position: fixed; inset-inline-end: 20px; bottom: 20px; z-index: 50; width: 340px; padding: 14px;
     border-radius: 14px; background: var(--panel); border: 1px solid var(--line);
     box-shadow: 0 12px 40px rgba(0, 0, 0, 0.25); display: flex; flex-direction: column; gap: 12px;
   }

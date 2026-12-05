@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { errorText, t } from "$lib/i18n/index.svelte";
   import { openRecording, sendFiles, sendGroupFiles, type RecordingView } from "$lib/api";
 
   let { rec, sendTo, onClose, onError, onInfo }: {
@@ -18,7 +19,7 @@
     try {
       await f();
     } catch (e) {
-      onError(String(e));
+      onError(errorText(e));
     }
   }
 
@@ -27,33 +28,33 @@
     await run(async () => {
       if (rec.group_id) await sendGroupFiles(rec.group_id, rec.files);
       else await sendFiles(rec.peer_id, rec.files);
-      onInfo(`Sending the recording to ${sendTo}.`);
+      onInfo(t("rec.sending", { name: sendTo ?? "" }));
       onClose();
     });
     sending = false;
   }
 </script>
 
-<div class="bar fixbar" class:failed={!rec.files.length} role="status" aria-label="Recording">
+<div class="bar fixbar" class:failed={!rec.files.length} role="status" aria-label={t("rec.label")}>
   <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
     <rect x="2" y="5" width="14" height="14" rx="2" /><path d="m16 10 6-4v12l-6-4" />
   </svg>
   <span class="text grow">
     {#if rec.files.length}
-      Recording saved: <strong title={rec.files.join("\n")}>{rec.files.map(fileName).join(", ")}</strong>
-      {#if rec.error}<span class="warn">· {rec.error}</span>{/if}
+      {t("rec.saved")} <strong dir="auto" title={rec.files.join("\n")}>{rec.files.map(fileName).join(", ")}</strong>
+      {#if rec.error}<span class="warn">· {errorText(rec.error)}</span>{/if}
     {:else}
-      <span class="warn">{rec.error ?? "Nothing was recorded."}</span>
+      <span class="warn">{rec.error ? errorText(rec.error) : t("rec.nothing")}</span>
     {/if}
   </span>
   {#if rec.files.length}
-    <button class="ghost" onclick={() => run(() => openRecording(rec.files[0], false))}>Play</button>
-    <button class="ghost" onclick={() => run(() => openRecording(rec.files[0], true))}>Show in folder</button>
+    <button class="ghost" onclick={() => run(() => openRecording(rec.files[0], false))}>{t("rec.play")}</button>
+    <button class="ghost" onclick={() => run(() => openRecording(rec.files[0], true))}>{t("rec.showInFolder")}</button>
     {#if sendTo}
-      <button class="primary" disabled={sending} onclick={send} title="Offer the file to {sendTo}, like any file">Send to {sendTo}</button>
+      <button class="primary" disabled={sending} onclick={send} title={t("rec.offerTitle", { name: sendTo })}>{t("rec.sendTo", { name: sendTo })}</button>
     {/if}
   {/if}
-  <button class="close" onclick={onClose} aria-label="Close">×</button>
+  <button class="close" onclick={onClose} aria-label={t("common.close")}>×</button>
 </div>
 
 <style>

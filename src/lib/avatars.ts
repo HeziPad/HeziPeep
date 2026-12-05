@@ -2,7 +2,9 @@
 // from one sheet; the area outside the circle is filled with the picture's own background, so they
 // also fill a group's rounded square). Saved in settings as `b:<id>`; an unknown id shows initials.
 
-export const BUILTIN: { id: string; label: string }[] = [
+import { t, type Key } from "$lib/i18n/index.svelte";
+
+const LIST: { id: string; label: string }[] = [
   { id: "pirate", label: "Pirate" },
   { id: "nerd", label: "Nerd" },
   { id: "ninja", label: "Ninja" },
@@ -95,7 +97,7 @@ export const BUILTIN: { id: string; label: string }[] = [
   { id: "queen", label: "Queen" },
 ];
 
-const IDS = new Set(BUILTIN.map((b) => b.id));
+const IDS = new Set(LIST.map((b) => b.id));
 
 /** The picture file for a `b:<id>` key, or null (not a built-in, or one this version doesn't have). */
 export function builtinUrl(key: string): string | null {
@@ -103,3 +105,11 @@ export function builtinUrl(key: string): string | null {
   const id = key.slice(2);
   return IDS.has(id) ? `/avatars/${id}.webp` : null;
 }
+
+/** The built-in pictures, named in the UI language. */
+export const BUILTIN: { id: string; readonly label: string }[] = LIST.map(({ id }) => ({
+  id,
+  get label() {
+    return t(`av.${id}` as Key);
+  },
+}));

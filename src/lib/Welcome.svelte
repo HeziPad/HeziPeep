@@ -3,10 +3,11 @@
   import Avatar from "$lib/Avatar.svelte";
   import ProfileEditor from "$lib/ProfileEditor.svelte";
   import { colorOf, saveSettings, type SelfInfo, type Settings } from "$lib/api";
+  import { LANGUAGES, errorText, setLanguage, systemLanguage, t } from "$lib/i18n/index.svelte";
 
   let { me, settings, onDone }: { me: SelfInfo; settings: Settings; onDone: (s: Settings) => void } = $props();
 
-  const STEPS = ["Welcome", "You", "Picture", "Folders", "Ready"];
+  const STEPS = $derived([t("wel.stepWelcome"), t("wel.stepYou"), t("wel.stepPicture"), t("wel.stepFolders"), t("wel.stepReady")]);
   let step = $state(0);
   // svelte-ignore state_referenced_locally
   let name = $state(settings.display_name);
@@ -18,6 +19,16 @@
   let downloads = $state(settings.download_dir);
   // svelte-ignore state_referenced_locally
   let recordings = $state(settings.recordings_dir);
+  // svelte-ignore state_referenced_locally
+  let language = $state(settings.language || "system");
+  /** The PC's language, named in itself (for the "System" choice). */
+  let systemName = $state("");
+  systemLanguage().then((c) => (systemName = LANGUAGES.find((l) => l.code === c)?.name ?? ""));
+  /** Switch at once, so the rest of the welcome is in the chosen language. */
+  function pickLanguage(code: string) {
+    language = code;
+    setLanguage(code);
+  }
   let error = $state("");
   let saving = $state(false);
 
@@ -30,12 +41,12 @@
       const cur = settings;
       const s = await saveSettings(
         skip
-          ? { ...cur, onboarded: true }
-          : { ...cur, display_name: name, color, avatar, download_dir: downloads, recordings_dir: recordings, onboarded: true },
+          ? { ...cur, language, onboarded: true }
+          : { ...cur, language, display_name: name, color, avatar, download_dir: downloads, recordings_dir: recordings, onboarded: true },
       );
       onDone(s);
     } catch (e) {
-      error = String(e);
+      error = errorText(e);
       saving = false;
     }
   }
@@ -49,7 +60,7 @@
   async function choose(which: "downloads" | "recordings") {
     const dir = await open({
       directory: true,
-      title: which === "downloads" ? "Folder for received files" : "Folder for recordings",
+      title: which === "downloads" ? t("set.receivedFolder") : t("set.recordingsFolder"),
       defaultPath: which === "downloads" ? downloads || me.download_dir : recordings || me.recordings_dir,
     });
     if (typeof dir !== "string") return;
@@ -66,10 +77,10 @@
 </script>
 
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-<div class="backdrop" role="dialog" aria-modal="true" aria-label="Welcome to Peeps" tabindex="-1" onkeydown={keydown}>
+<div class="backdrop" role="dialog" aria-modal="true" aria-label={t("wel.dialog")} tabindex="-1" onkeydown={keydown}>
   <div class="sheet" style:--c={colorOf(me.id, color)}>
-    <ol class="steps" aria-label="Steps">
-      {#each STEPS as s, i (s)}
+    <ol class="steps" aria-label={t("wel.steps")}>
+      {#each STEPS as s, i (i)}
         <li class:done={i < step} class:now={i === step} aria-current={i === step ? "step" : undefined}>
           <span class="bullet">{i < step ? "✓" : i + 1}</span><span class="label">{s}</span>
         </li>
@@ -82,51 +93,59 @@
           {#if step === 0}
             <div class="hero">
               <div class="bubble"><Avatar id={me.id} name={name} color={colorOf(me.id, color)} avatar="b:dapper" size={92} /></div>
-              <h1>Welcome to Peeps</h1>
-              <p class="muted lead">Chat, send files, call and share your screen with the computers around you. No internet, no accounts: everything stays on your network.</p>
-              <p class="muted small">Let's set you up. It takes less than a minute.</p>
+              <h1>{t("wel.title")}</h1>
+              <p class="muted lead">{t("wel.lead")}</p>
+              <div class="langs" role="radiogroup" aria-label={t("wel.language")}>
+                <button type="button" role="radio" aria-checked={language === "system"} class:on={language === "system"}
+                  onclick={() => pickLanguage("system")}>{t("wel.system", { name: systemName })}</button>
+                {#each LANGUAGES as l (l.code)}
+                  <button type="button" role="radio" aria-checked={language === l.code} class:on={language === l.code}
+                    lang={l.code} dir={l.dir} onclick={() => pickLanguage(l.code)}>{l.name}</button>
+                {/each}
+              </div>
+              <p class="muted small">{t("wel.setup")}</p>
             </div>
           {:else if step === 1}
-            <h2>What should people call you?</h2>
-            <p class="muted">Pick a name and a color. You can change both any time.</p>
+            <h2>{t("wel.nameTitle")}</h2>
+            <p class="muted">{t("wel.nameLead")}</p>
             <ProfileEditor meId={me.id} bind:name bind:color bind:avatar part="name" />
           {:else if step === 2}
-            <h2>Choose a picture</h2>
-            <p class="muted">Upload a photo or pick one of these chicks.</p>
+            <h2>{t("wel.picTitle")}</h2>
+            <p class="muted">{t("wel.picLead")}</p>
             <ProfileEditor meId={me.id} bind:name bind:color bind:avatar part="picture" />
           {:else if step === 3}
-            <h2>Where should things go?</h2>
-            <p class="muted">The usual folders are fine for most people.</p>
+            <h2>{t("wel.foldersTitle")}</h2>
+            <p class="muted">{t("wel.foldersLead")}</p>
             <div class="folders">
               <div class="folder">
                 <div class="ficon">⬇</div>
                 <div class="ftext">
-                  <strong>Files people send you</strong>
-                  <div class="muted small path">{downloads || me.download_dir}</div>
+                  <strong>{t("wel.filesFolder")}</strong>
+                  <div class="muted small path" dir="auto">{downloads || me.download_dir}</div>
                 </div>
-                <button type="button" class="ghost" onclick={() => choose("downloads")}>Change…</button>
-                {#if downloads}<button type="button" class="link" onclick={() => (downloads = "")}>Default</button>{/if}
+                <button type="button" class="ghost" onclick={() => choose("downloads")}>{t("wel.change")}</button>
+                {#if downloads}<button type="button" class="link" onclick={() => (downloads = "")}>{t("wel.default")}</button>{/if}
               </div>
               <div class="folder">
                 <div class="ficon">●</div>
                 <div class="ftext">
-                  <strong>Recordings of your screen shares</strong>
-                  <div class="muted small path">{recordings || me.recordings_dir}</div>
+                  <strong>{t("wel.recFolder")}</strong>
+                  <div class="muted small path" dir="auto">{recordings || me.recordings_dir}</div>
                 </div>
-                <button type="button" class="ghost" onclick={() => choose("recordings")}>Change…</button>
-                {#if recordings}<button type="button" class="link" onclick={() => (recordings = "")}>Default</button>{/if}
+                <button type="button" class="ghost" onclick={() => choose("recordings")}>{t("wel.change")}</button>
+                {#if recordings}<button type="button" class="link" onclick={() => (recordings = "")}>{t("wel.default")}</button>{/if}
               </div>
             </div>
           {:else}
             <div class="hero">
               <div class="bubble"><Avatar id={me.id} {name} color={colorOf(me.id, color)} {avatar} size={92} online={true} /></div>
-              <h1>You're all set, {name.trim()}!</h1>
-              <p class="muted lead">Others on the network will see you like this. Here are some things to try:</p>
+              <h1>{t("wel.allSet", { name: name.trim() })}</h1>
+              <p class="muted lead">{t("wel.allSetLead")}</p>
               <ul class="tips">
-                <li><strong>Click someone</strong> on the left to chat, call or share your screen.</li>
-                <li><strong>Drop files</strong> into a chat to send them, as big as you like.</li>
-                <li><strong>Make a group</strong> to talk with several people at once.</li>
-                <li><strong>Click your picture</strong> any time to change how you look.</li>
+                <li><strong>{t("wel.tip1a")}</strong> {t("wel.tip1b")}</li>
+                <li><strong>{t("wel.tip2a")}</strong> {t("wel.tip2b")}</li>
+                <li><strong>{t("wel.tip3a")}</strong> {t("wel.tip3b")}</li>
+                <li><strong>{t("wel.tip4a")}</strong> {t("wel.tip4b")}</li>
               </ul>
             </div>
           {/if}
@@ -137,13 +156,13 @@
     {#if error}<p class="error">{error}</p>{/if}
     <footer>
       {#if step === 0}
-        <button type="button" class="link" onclick={() => finish(true)} disabled={saving}>Skip for now</button>
+        <button type="button" class="link" onclick={() => finish(true)} disabled={saving}>{t("wel.skip")}</button>
       {:else}
-        <button type="button" class="ghost" onclick={() => step--} disabled={saving}>Back</button>
+        <button type="button" class="ghost" onclick={() => step--} disabled={saving}>{t("common.back")}</button>
       {/if}
       <span class="grow"></span>
       <button type="button" class="primary go" onclick={next} disabled={!canNext || saving}>
-        {step === 0 ? "Get started" : step === STEPS.length - 1 ? (saving ? "Saving…" : "Start using Peeps") : "Next"}
+        {step === 0 ? t("wel.start") : step === STEPS.length - 1 ? (saving ? t("prof.saving") : t("wel.finish")) : t("common.next")}
       </button>
     </footer>
   </div>
@@ -179,7 +198,7 @@
   .hero p { margin: 4px 0; max-width: 440px; }
   .lead { font-size: 15px; }
   .bubble { animation: bob 3s ease-in-out infinite; filter: drop-shadow(0 8px 18px color-mix(in srgb, var(--c) 40%, transparent)); }
-  .tips { text-align: left; margin: 14px 0 0; padding: 0; list-style: none; display: grid; gap: 8px; }
+  .tips { text-align: start; margin: 14px 0 0; padding: 0; list-style: none; display: grid; gap: 8px; }
   .tips li { padding: 10px 14px; border-radius: 10px; background: var(--bg); }
   .folders { display: grid; gap: 10px; margin-top: 6px; }
   .folder { display: flex; align-items: center; gap: 12px; padding: 12px 14px; border: 1px solid var(--line); border-radius: 12px; }
@@ -196,6 +215,11 @@
   @keyframes fade { from { opacity: 0; } }
   @keyframes rise { from { opacity: 0; transform: translateY(16px) scale(0.98); } }
   @keyframes slide { from { opacity: 0; transform: translateX(14px); } }
+  @keyframes slide-rtl { from { opacity: 0; transform: translateX(-14px); } }
+  :global([dir="rtl"]) .page { animation-name: slide-rtl; }
+  .langs { display: flex; flex-wrap: wrap; justify-content: center; gap: 6px; margin: 12px 0 4px; }
+  .langs button { padding: 6px 14px; border-radius: 999px; border: 1px solid var(--line); background: var(--panel); }
+  .langs button.on { background: color-mix(in srgb, var(--c) 15%, var(--panel)); border-color: var(--c); font-weight: 700; }
   @keyframes bob { 50% { transform: translateY(-6px); } }
   @media (prefers-reduced-motion: reduce) {
     .backdrop, .sheet, .page, .bubble { animation: none; }

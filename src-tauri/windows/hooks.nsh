@@ -1,4 +1,4 @@
-; Peeps installer hooks: Windows Firewall rules so other computers on the network can
+﻿; Peeps installer hooks: Windows Firewall rules so other computers on the network can
 ; reach the app, done the same way as BeeBEEP's installer (per-machine install, run as
 ; administrator, rules tied to the program and allowed on every network profile).
 ; Every profile, because Windows labels offline networks ("Unidentified network") and its
@@ -41,7 +41,13 @@
   ; (Variables of Tauri's installer template; an update never deletes data.)
   ${If} $DeleteAppDataCheckboxState = 1
   ${AndIf} $UpdateMode <> 1
-    MessageBox MB_YESNO|MB_ICONEXCLAMATION|MB_DEFBUTTON2 "Deleting the application data erases your chats and gives this computer a new identity: groups will no longer recognize it.$\n$\nTo keep it, choose No, open Peeps and use Settings > Your identity > Back up first.$\n$\nDelete the application data anyway?" /SD IDYES IDYES peeps_delete_ok
+    ; In the installer's language: chosen at runtime ($LANGUAGE is the Windows language id,
+    ; 1037 = Hebrew), since this file may be included before the LANG_* constants exist.
+    ${If} $LANGUAGE == 1037
+      MessageBox MB_YESNO|MB_ICONEXCLAMATION|MB_DEFBUTTON2|MB_RIGHT|MB_RTLREADING "מחיקת נתוני היישום מוחקת את השיחות שלך ונותנת למחשב הזה זהות חדשה: הקבוצות כבר לא יזהו אותו.$\n$\nכדי לשמור אותה, יש לבחור 'לא', לפתוח את Peeps ולגבות קודם דרך הגדרות > אודות > הזהות שלך > גיבוי.$\n$\nלמחוק את נתוני היישום בכל זאת?" /SD IDYES IDYES peeps_delete_ok
+    ${Else}
+      MessageBox MB_YESNO|MB_ICONEXCLAMATION|MB_DEFBUTTON2 "Deleting the application data erases your chats and gives this computer a new identity: groups will no longer recognize it.$\n$\nTo keep it, choose No, open Peeps and use Settings > About > Your identity > Back up first.$\n$\nDelete the application data anyway?" /SD IDYES IDYES peeps_delete_ok
+    ${EndIf}
     StrCpy $DeleteAppDataCheckboxState 0
     peeps_delete_ok:
   ${EndIf}

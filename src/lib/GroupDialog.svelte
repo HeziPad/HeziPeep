@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { errorText, t } from "$lib/i18n/index.svelte";
   import Avatar from "$lib/Avatar.svelte";
   import { addGroupMembers, createGroup, osLabel, type Group, type Peer } from "$lib/api";
 
@@ -31,7 +32,7 @@
     try {
       onDone(group ? await addGroupMembers(group.id, picked, shareHistory) : await createGroup(name, picked));
     } catch (e) {
-      error = String(e);
+      error = errorText(e);
     } finally {
       busy = false;
     }
@@ -47,12 +48,12 @@
 <div class="backdrop" role="presentation" onclick={(e) => { if (e.target === e.currentTarget) onClose(); }}>
   <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="gd-title">
   <form onsubmit={(e) => { e.preventDefault(); submit(); }}>
-    <h2 id="gd-title">{group ? `Add people to ${group.name}` : "New group"}</h2>
+    <h2 id="gd-title">{group ? t("gd.addTo", { name: group.name }) : t("gd.new")}</h2>
     {#if !group}
       <!-- svelte-ignore a11y_autofocus -->
-      <input placeholder="Group name" bind:value={name} maxlength="64" autofocus />
+      <input placeholder={t("gd.name")} dir="auto" bind:value={name} maxlength="64" autofocus />
     {/if}
-    <div class="muted small">Pick who's in it · {total} of {MAX} people</div>
+    <div class="muted small">{t("gd.pick", { n: total, max: MAX })}</div>
     <ul>
       {#each choices as p (p.id)}
         <li>
@@ -61,26 +62,26 @@
               disabled={!picked.includes(p.id) && total >= MAX} />
             <Avatar id={p.id} size={28} online={p.online} />
             <span class="who">
-              <span>{p.name}</span>
-              <span class="muted small">{p.online ? `${p.ip} · ${osLabel(p.os)}` : "Offline — gets the group when back"}</span>
+              <span dir="auto">{p.name}</span>
+              <span class="muted small">{p.online ? `${p.ip} · ${osLabel(p.os)}` : t("gd.offline")}</span>
             </span>
           </label>
         </li>
       {:else}
-        <li class="muted small none">No other computers to add yet.</li>
+        <li class="muted small none">{t("gd.noOne")}</li>
       {/each}
     </ul>
     {#if group}
       <label class="history small">
         <input type="checkbox" bind:checked={shareHistory} />
-        Share the last 30 days of chat with them
+        {t("gd.history")}
       </label>
     {/if}
     {#if error}<div class="error small">{error}</div>{/if}
     <div class="actions">
-      <button type="button" class="ghost" onclick={onClose}>Cancel</button>
+      <button type="button" class="ghost" onclick={onClose}>{t("common.cancel")}</button>
       <button type="submit" class="primary" disabled={busy || picked.length === 0 || (!group && !name.trim())}>
-        {group ? "Add" : "Create group"}
+        {group ? t("gd.add") : t("gd.create")}
       </button>
     </div>
   </form>

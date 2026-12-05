@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { errorText, t } from "$lib/i18n/index.svelte";
   import ProfileEditor from "$lib/ProfileEditor.svelte";
   import { colorOf, getSettings, saveSettings, type SelfInfo, type Settings } from "$lib/api";
 
@@ -22,7 +23,7 @@
       const cur = await getSettings();
       onSaved(await saveSettings({ ...cur, display_name: name, color, avatar }));
     } catch (err) {
-      error = String(err);
+      error = errorText(err);
       saving = false;
     }
   }
@@ -31,13 +32,13 @@
 <svelte:window onkeydown={(e) => e.key === "Escape" && onClose()} />
 <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
 <div class="backdrop" onclick={(e) => e.target === e.currentTarget && onClose()}>
-  <form class="sheet" aria-label="Edit profile" onsubmit={save}>
-    <h2>Your profile</h2>
+  <form class="sheet" aria-label={t("prof.edit")} onsubmit={save}>
+    <h2>{t("prof.title")}</h2>
     <ProfileEditor meId={me.id} bind:name bind:color bind:avatar />
     {#if error}<p class="error">{error}</p>{/if}
     <footer>
-      <button type="button" class="ghost" onclick={onClose}>Cancel</button>
-      <button type="submit" class="primary" disabled={saving || !name.trim()}>{saving ? "Saving…" : "Save"}</button>
+      <button type="button" class="ghost" onclick={onClose}>{t("common.cancel")}</button>
+      <button type="submit" class="primary" disabled={saving || !name.trim()}>{saving ? t("prof.saving") : t("common.save")}</button>
     </footer>
   </form>
 </div>

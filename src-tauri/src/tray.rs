@@ -3,12 +3,22 @@
 use tauri::image::Image;
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+use crate::i18n::{self, Key, Lang};
 use tauri::{AppHandle, Manager};
 
 const ID: &str = "main";
 
+/// The language of the menu and tooltip (set by `sync`).
+static LANG: std::sync::Mutex<Lang> = std::sync::Mutex::new(Lang::En);
+
+fn lang() -> Lang {
+    *LANG.lock().unwrap()
+}
+
 /// Menu items that follow the settings.
 pub struct Items {
+    open: MenuItem<tauri::Wry>,
+    quit: MenuItem<tauri::Wry>,
     available: CheckMenuItem<tauri::Wry>,
     busy: CheckMenuItem<tauri::Wry>,
     away: CheckMenuItem<tauri::Wry>,
@@ -29,6 +39,8 @@ fn tray(app: &AppHandle) -> Option<TrayIcon> {
 
 /// Show or remove the tray icon to match the settings.
 pub fn sync(app: &AppHandle, s: &crate::Settings, unread: u32) {
+    let new_lang = i18n::lang(s);
+    let lang_changed = std::mem::replace(&mut *LANG.lock().unwrap(), new_lang) != new_lang;
     if !s.tray {
         if app.remove_tray_by_id(ID).is_some() {
             log::info!("tray icon removed");
@@ -41,6 +53,8 @@ pub fn sync(app: &AppHandle, s: &crate::Settings, unread: u32) {
             return;
         }
         set_unread(app, unread);
+    } else if lang_changed {
+        set_unread(app, unread);
     }
     if let Some(items) = app.try_state::<std::sync::Mutex<Option<Items>>>() {
         if let Some(i) = items.lock().unwrap().as_ref() {
@@ -48,17 +62,27 @@ pub fn sync(app: &AppHandle, s: &crate::Settings, unread: u32) {
             let _ = i.busy.set_checked(s.presence == "busy");
             let _ = i.away.set_checked(s.presence == "away");
             let _ = i.invisible.set_checked(s.invisible);
+            if lang_changed {
+                let l = new_lang;
+                let _ = i.open.set_text(i18n::tr(l, Key::TrayOpen));
+                let _ = i.available.set_text(i18n::tr(l, Key::TrayAvailable));
+                let _ = i.busy.set_text(i18n::tr(l, Key::TrayBusy));
+                let _ = i.away.set_text(i18n::tr(l, Key::TrayAway));
+                let _ = i.invisible.set_text(i18n::tr(l, Key::TrayInvisible));
+                let _ = i.quit.set_text(i18n::tr(l, Key::TrayQuit));
+            }
         }
     }
 }
 
 fn create(app: &AppHandle) -> tauri::Result<()> {
-    let open = MenuItem::with_id(app, "open", "Open Peeps", true, None::<&str>)?;
-    let available = CheckMenuItem::with_id(app, "available", "Available", true, false, None::<&str>)?;
-    let busy = CheckMenuItem::with_id(app, "busy", "Busy (no ringing or pop-ups)", true, false, None::<&str>)?;
-    let away = CheckMenuItem::with_id(app, "away", "Away", true, false, None::<&str>)?;
-    let invisible = CheckMenuItem::with_id(app, "invisible", "Invisible", true, false, None::<&str>)?;
-    let quit = MenuItem::with_id(app, "quit", "Quit Peeps", true, None::<&str>)?;
+    let l = lang();
+    let open = MenuItem::with_id(app, "open", i18n::tr(l, Key::TrayOpen), true, None::<&str>)?;
+    let available = CheckMenuItem::with_id(app, "available", i18n::tr(l, Key::TrayAvailable), true, false, None::<&str>)?;
+    let busy = CheckMenuItem::with_id(app, "busy", i18n::tr(l, Key::TrayBusy), true, false, None::<&str>)?;
+    let away = CheckMenuItem::with_id(app, "away", i18n::tr(l, Key::TrayAway), true, false, None::<&str>)?;
+    let invisible = CheckMenuItem::with_id(app, "invisible", i18n::tr(l, Key::TrayInvisible), true, false, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", i18n::tr(l, Key::TrayQuit), true, None::<&str>)?;
     let sep1 = PredefinedMenuItem::separator(app)?;
     let sep2 = PredefinedMenuItem::separator(app)?;
     let menu = Menu::with_items(app, &[&open, &sep1, &available, &busy, &away, &invisible, &sep2, &quit])?;
@@ -85,7 +109,7 @@ fn create(app: &AppHandle) -> tauri::Result<()> {
         b = b.icon(icon.clone());
     }
     b.build(app)?;
-    let items = Items { available, busy, away, invisible };
+    let items = Items { open, quit, available, busy, away, invisible };
     match app.try_state::<std::sync::Mutex<Option<Items>>>() {
         Some(m) => *m.lock().unwrap() = Some(items),
         None => {
@@ -100,8 +124,8 @@ pub fn set_unread(app: &AppHandle, n: u32) {
     let Some(t) = tray(app) else { return };
     let _ = t.set_tooltip(Some(match n {
         0 => "Peeps".to_string(),
-        1 => "Peeps: 1 unread".to_string(),
-        n => format!("Peeps: {n} unread"),
+        1 => i18n::tr(lang(), Key::TrayUnreadOne).to_string(),
+        n => i18n::trf(lang(), Key::TrayUnreadMany, &[("n", &n.to_string())]),
     }));
     let Some(base) = app.default_window_icon() else { return };
     let icon = if n == 0 { base.clone() } else { badge(base, n) };

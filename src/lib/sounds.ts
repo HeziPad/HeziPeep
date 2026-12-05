@@ -1,6 +1,8 @@
 // App sounds, synthesized with Web Audio: no sound files, works offline, nothing to license.
 // The page keeps `soundPrefs` in step with the settings; every sound checks them.
 
+import { t } from "$lib/i18n/index.svelte";
+
 export const soundPrefs = {
   on: true,
   /** 0..1 */
@@ -15,12 +17,12 @@ export const soundPrefs = {
 };
 
 export type Ringtone = "chirp" | "classic" | "marimba" | "none";
-export const RINGTONES: { id: Ringtone; label: string }[] = [
-  { id: "chirp", label: "Chirp" },
-  { id: "classic", label: "Classic" },
-  { id: "marimba", label: "Marimba" },
-  { id: "none", label: "None (silent)" },
-];
+export const RINGTONES: { id: Ringtone; readonly label: string }[] = (["chirp", "classic", "marimba", "none"] as const).map((id) => ({
+  id,
+  get label() {
+    return t(`ring.${id}`);
+  },
+}));
 
 let ctx: AudioContext | null = null;
 function audio(): AudioContext | null {

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { t } from "$lib/i18n/index.svelte";
   import { onMount } from "svelte";
 
   let { file, onDone, onCancel }: { file: File; onDone: (jpeg: Uint8Array) => void; onCancel: () => void } = $props();
@@ -81,14 +82,14 @@
       const blob = await new Promise<Blob | null>((r) => out.toBlob(r, "image/jpeg", q));
       if (blob && blob.size < 100_000) return onDone(new Uint8Array(await blob.arrayBuffer()));
     }
-    error = "That picture couldn't be made small enough.";
+    error = t("crop.tooBig");
   }
 
   onMount(() => {
     const url = URL.createObjectURL(file);
     const im = new Image();
     im.onload = () => (image = im);
-    im.onerror = () => (error = "That file isn't a picture Peeps can open.");
+    im.onerror = () => (error = t("crop.notPicture"));
     im.src = url;
     return () => URL.revokeObjectURL(url);
   });
@@ -100,7 +101,7 @@
   {:else}
     <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
     <div class="frame" style:width="{VIEW}px" style:height="{VIEW}px" tabindex="0" role="application"
-      aria-label="Move the picture with the mouse or arrow keys; zoom with the wheel or + and -"
+      aria-label={t("crop.frame")}
       onpointerdown={down} onpointermove={move} onpointerup={() => (drag = null)} onwheel={wheel} onkeydown={key}>
       <canvas bind:this={canvas} width={VIEW * devicePixelRatio} height={VIEW * devicePixelRatio}
         style:width="{VIEW}px" style:height="{VIEW}px"></canvas>
@@ -108,14 +109,14 @@
     </div>
     <label class="zoom">
       <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7" /><path d="M8 11h6" /></svg>
-      <input type="range" min="1" max="4" step="0.01" bind:value={zoom} oninput={clamp} aria-label="Zoom" />
+      <input type="range" min="1" max="4" step="0.01" bind:value={zoom} oninput={clamp} aria-label={t("crop.zoom")} />
       <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7" /><path d="M8 11h6M11 8v6" /></svg>
     </label>
-    <p class="muted small">Drag to move, scroll to zoom.</p>
+    <p class="muted small">{t("crop.hint")}</p>
   {/if}
   <div class="buttons">
-    <button type="button" class="ghost" onclick={onCancel}>Cancel</button>
-    {#if !error}<button type="button" class="primary" onclick={done} disabled={!image}>Use this picture</button>{/if}
+    <button type="button" class="ghost" onclick={onCancel}>{t("common.cancel")}</button>
+    {#if !error}<button type="button" class="primary" onclick={done} disabled={!image}>{t("crop.use")}</button>{/if}
   </div>
 </div>
 

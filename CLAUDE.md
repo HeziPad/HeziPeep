@@ -288,6 +288,26 @@ not `tauri.conf.json`, and only after `AppState` is managed, because the page ca
   `set_group_looks`; a group photo is fetched from any online member (`avatar_image` with a
   group id), since `Profiles::serve` answers for every cached picture.
 
+- Languages (2026-12-05): English and Hebrew; setting `language` (`system` = the PC's, resolved
+  in Rust with `sys-locale` → `system_language` command, so tray and page agree). Page:
+  `src/lib/i18n/` — `en.ts` is the source dictionary, `he.ts` is `Record<Key,string>` (a missing
+  key fails `npm run check`, which also runs `scripts/check-i18n.mjs`: same `{placeholders}` in
+  every language). **No literal UI text**: `t("area.key", {x})`, counts with `tn(base, n)`
+  (`_one`/`_two`/`_other` keys), dates/times via `fmtTime`/`fmtDate`/`fmtAgo`; lists with labels
+  use getters or `$derived` so they follow a live switch. A sentence with bold values = `Rich`.
+  Hebrew is gender-neutral (infinitive/noun buttons, no slash forms) with a maqaf before Latin
+  names (`ל־{name}`). Hebrew = `<html dir="rtl">`: **logical CSS only** (`inset-inline-*`,
+  `margin-inline-*`, `text-align: start`, `border-end-start-radius`…; a `:global([dir="rtl"])`
+  variant for `translateX`/inset shadows, `.flip-rtl` for arrows); user text gets `dir="auto"` or
+  `<bdi>`; `size()` wraps in LTR isolates. Rust errors stay **English** (logged, compared, stored,
+  sent between peers): show them with `errorText(e)`, and add new user-visible ones to
+  `src/lib/i18n/errors.ts` (`{x}` = any value; ending ":" = a detail that is itself translated).
+  Rust's own texts (tray, viewer titles, notification, startup error) are in `i18n.rs` (`tr`).
+  A new language = a dictionary, entries in `LANGUAGES`/`DICTS`, an arm in `i18n.rs`, and the
+  installer's `nsis.languages`. Installer: English + Hebrew with a language selector; the
+  delete-data warning in `hooks.nsh` picks its text by `$LANGUAGE` (1037 = Hebrew; file is UTF-8
+  with BOM).
+
 **UI** (`src/`): one SvelteKit SPA (adapter-static, `ssr = false`). `src/routes/+page.svelte` is the
 main window; `src/lib/api.ts` wraps every command/event and holds shared types and helpers.
 Bars never squeeze or wrap (the user's rule, 2026-12-04): a bar is `.fixbar`, and only its `.grow`

@@ -44,6 +44,8 @@ pub struct Settings {
     pub onboarded: bool,
     /// `system`, `light` or `dark`.
     pub theme: String,
+    /// UI language: `system` (follow the PC) or a code from `i18n::LANGS` (`en`, `he`).
+    pub language: String,
     /// Use the profile color for buttons and highlights.
     pub accent_from_color: bool,
     /// Show other people's pictures (off = initials only).
@@ -124,6 +126,7 @@ impl Default for Settings {
             avatar: String::new(),
             onboarded: false,
             theme: "system".into(),
+            language: "system".into(),
             accent_from_color: true,
             show_pictures: true,
             chat_pattern: true,
@@ -252,6 +255,9 @@ impl Settings {
         self.muted_chats = dedupe(self.muted_chats);
         if !matches!(self.theme.as_str(), "system" | "light" | "dark") {
             self.theme = "system".into();
+        }
+        if self.language != "system" && !crate::i18n::LANGS.contains(&self.language.as_str()) {
+            self.language = "system".into();
         }
         Ok(self)
     }

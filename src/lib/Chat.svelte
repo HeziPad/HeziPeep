@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { errorText, t, tn } from "$lib/i18n/index.svelte";
   import Avatar from "$lib/Avatar.svelte";
   import MuteButton from "$lib/MuteButton.svelte";
   import MessageBubble from "$lib/MessageBubble.svelte";
@@ -30,7 +31,7 @@
       await startShare(peer.id);
     } catch (e) {
       const msg = String(e);
-      if (!msg.includes("canceled")) error = msg;
+      if (!msg.includes("canceled")) error = errorText(msg);
     } finally {
       choosing = false;
     }
@@ -41,7 +42,7 @@
     try {
       await startCall(peer.id);
     } catch (e) {
-      error = String(e);
+      error = errorText(e);
     }
   }
 
@@ -92,7 +93,7 @@
         onChange();
       }
     } catch (e) {
-      error = String(e);
+      error = errorText(e);
     } finally {
       loading = false;
     }
@@ -128,9 +129,9 @@
     }
   });
 
-  async function send(t: string) {
+  async function send(text: string) {
     error = "";
-    const m = await sendMessage(peer.id, t, reply?.id ?? null);
+    const m = await sendMessage(peer.id, text, reply?.id ?? null);
     upsert(m);
     playSound("sent");
     await toBottom();
@@ -145,11 +146,11 @@
       await peep(peer.id);
       playSound("peep");
     } catch (e) {
-      error = String(e);
+      error = errorText(e);
     }
   }
 
-  const nameFor = (m: Message) => (m.outgoing ? "You" : peer.name);
+  const nameFor = (m: Message) => (m.outgoing ? t("chat.you") : peer.name);
 
   function startReply(m: Message) {
     editing = null;
@@ -167,12 +168,12 @@
   }
 
   async function remove(m: Message) {
-    const ok = await ask("Delete this message for everyone? They'll see that a message was deleted.", { title: "Delete message", kind: "warning" });
+    const ok = await ask(t("chat.deleteQ"), { title: t("chat.deleteMsg"), kind: "warning", okLabel: t("chat.delete"), cancelLabel: t("common.cancel") });
     if (!ok) return;
     try {
       await deleteMessage({ peerId: peer.id }, m.id);
     } catch (e) {
-      error = String(e);
+      error = errorText(e);
     }
   }
 
@@ -180,7 +181,7 @@
     try {
       await react({ peerId: peer.id }, m.id, emoji, on);
     } catch (e) {
-      error = String(e);
+      error = errorText(e);
     }
   }
 
@@ -190,7 +191,7 @@
     await tick();
     const el = document.getElementById(`msg-${id}`);
     if (!el) {
-      error = "That message isn't here any more.";
+      error = t("chat.gone");
       return;
     }
     el.scrollIntoView({ block: "center", behavior: "smooth" });
@@ -202,8 +203,8 @@
     messages = mergeMessage(messages, m);
   }
 
-  function upsertTransfer(t: Transfer) {
-    transfers = mergeTransfer(transfers, t);
+  function upsertTransfer(tr: Transfer) {
+    transfers = mergeTransfer(transfers, tr);
   }
 
   async function send_paths(paths: string[]) {
@@ -213,12 +214,12 @@
       (await sendFiles(peer.id, paths)).forEach(upsertTransfer);
       await toBottom();
     } catch (e) {
-      error = String(e);
+      error = errorText(e);
     }
   }
 
   async function pickFiles() {
-    const picked = await open({ multiple: true, directory: false, title: `Send files to ${peer.name}` });
+    const picked = await open({ multiple: true, directory: false, title: t("chat.sendFilesTo", { name: peer.name }) });
     if (picked) await send_paths(Array.isArray(picked) ? picked : [picked]);
   }
 
@@ -228,17 +229,17 @@
       await setVerified(peer.id, !peer.verified);
       onChange();
     } catch (e) {
-      error = String(e);
+      error = errorText(e);
     }
   }
 
   onMount(() => {
     const unlisten: (() => void)[] = [];
-    onTransfer(async (t) => {
-      if (t.peer_id !== peer.id || t.group_id) return;
-      const isNew = !transfers.some((x) => x.id === t.id && x.outgoing === t.outgoing);
+    onTransfer(async (tr) => {
+      if (tr.peer_id !== peer.id || tr.group_id) return;
+      const isNew = !transfers.some((x) => x.id === tr.id && x.outgoing === tr.outgoing);
       const stick = nearBottom();
-      upsertTransfer(t);
+      upsertTransfer(tr);
       if (isNew && stick) await toBottom();
     }).then((u) => unlisten.push(u));
     getCurrentWebview()
@@ -294,14 +295,14 @@
     const from = hasMore && messages.length ? messages[0].ts : -Infinity;
     const list: Item[] = [
       ...messages.map((m) => ({ kind: "m" as const, ts: m.ts, key: `m${m.outgoing}${m.id}`, m })),
-      ...transfers.filter((t) => t.ts >= from).map((t) => ({ kind: "t" as const, ts: t.ts, key: `t${t.outgoing}${t.id}`, t })),
+      ...transfers.filter((x) => x.ts >= from).map((x) => ({ kind: "t" as const, ts: x.ts, key: `t${x.outgoing}${x.id}`, t: x })),
       ...callLog.filter((c) => c.ts >= from).map((c, i) => ({ kind: "c" as const, ts: c.ts, key: `c${c.id}${i}`, c })),
     ];
     return list.sort((a, b) => a.ts - b.ts);
   });
   const showDay = (i: number) => i === 0 || day(items[i - 1].ts) !== day(items[i].ts);
   const pendingCount = $derived(
-    messages.filter((m) => m.status === "pending").length + transfers.filter((t) => t.status === "pending").length,
+    messages.filter((m) => m.status === "pending").length + transfers.filter((x) => x.status === "pending").length,
   );
 </script>
 
@@ -312,35 +313,35 @@
     <Avatar id={peer.id} online={peer.online} presence={peer.presence} size={38} />
     <div class="who grow">
       <div class="name">
-        {peer.name}
-        {#if peer.verified}<span class="badge ok" title="You compared fingerprints">Verified</span>{/if}
+        <bdi>{peer.name}</bdi>
+        {#if peer.verified}<span class="badge ok" title={t("chat.verifiedTitle")}>{t("chat.verified")}</span>{/if}
       </div>
       <div class="status muted small" class:on={peer.online}>
-        {peer.online ? presenceLabel(peer.presence, peer.activity) : `Offline · last seen ${seen(peer.last_seen_secs)}`}
-        {#if peer.online && peer.status}· <span class="said">“{peer.status}”</span>{/if}
+        {peer.online ? presenceLabel(peer.presence, peer.activity) : t("chat.offlineSeen", { ago: seen(peer.last_seen_secs) })}
+        {#if peer.online && peer.status}· <span class="said">“<bdi>{peer.status}</bdi>”</span>{/if}
         {#if peer.version}
           {@const old = me ? olderVersion(peer.version, me.version) : false}
-          · <span class:old title={old ? `They run an older version than yours (${me?.version}): they haven't updated yet` : "The Peeps version they run"}>v{peer.version}{old ? " (older)" : ""}</span>
+          · <span class:old title={old ? t("chat.olderVersion", { v: me?.version ?? "" }) : t("chat.theirVersion")}>v{peer.version}{old ? ` ${t("chat.older")}` : ""}</span>
         {/if}
       </div>
     </div>
     <button class="ghost call" disabled={!canCall} onclick={callPeer}
-      title={!canCall ? "End or resume your call on hold first" : peer.online ? `Call ${peer.name}` : `${peer.name} looks offline; the call may not get through`}>
+      title={!canCall ? t("chat.endHeldFirst") : peer.online ? t("chat.callTitle", { name: peer.name }) : t("chat.offlineCall", { name: peer.name })}>
       <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 16.9v3a2 2 0 0 1-2.2 2 19.8 19.8 0 0 1-8.6-3.1 19.5 19.5 0 0 1-6-6A19.8 19.8 0 0 1 2.1 4.2 2 2 0 0 1 4.1 2h3a2 2 0 0 1 2 1.7c.1.9.4 1.8.7 2.7a2 2 0 0 1-.5 2.1L8 9.8a16 16 0 0 0 6 6l1.3-1.3a2 2 0 0 1 2.1-.4c.9.3 1.8.6 2.7.7a2 2 0 0 1 1.7 2z" /></svg>
-      Call
+      {t("chat.call")}
     </button>
     <button class="ghost call" disabled={!peer.online || sharing || choosing} onclick={sharePeer}
-      title={!peer.online ? `${peer.name} is offline` : sharing ? "You're already sharing" : `Share your screen with ${peer.name}`}>
+      title={!peer.online ? t("chat.isOffline", { name: peer.name }) : sharing ? t("chat.alreadySharing") : t("chat.shareTitle", { name: peer.name })}>
       <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="3" width="20" height="14" rx="2" /><path d="M8 21h8M12 17v4" /></svg>
-      {choosing ? "Choosing…" : "Share screen"}
+      {choosing ? t("chat.choosing") : t("chat.shareScreen")}
     </button>
     <button class="ghost icon-btn peep-btn" class:bounce={peeping} disabled={!peer.online} onclick={sendPeep}
-      title={peer.online ? `Peep! — nudge ${peer.name} (their window shakes)` : `${peer.name} is offline`} aria-label="Peep">🐥</button>
-    <button class="ghost icon-btn" class:active={showSearch} onclick={() => (showSearch = !showSearch)} title="Search this chat (Ctrl+F)" aria-label="Search this chat">
+      title={peer.online ? t("chat.peepTitle", { name: peer.name }) : t("chat.isOffline", { name: peer.name })} aria-label={t("chat.peep")}>🐥</button>
+    <button class="ghost icon-btn" class:active={showSearch} onclick={() => (showSearch = !showSearch)} title={t("chat.search")} aria-label={t("chat.searchLabel")}>
       <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7" /><path d="M21 21l-4.3-4.3" /></svg>
     </button>
     <MuteButton {muted} onToggle={onToggleMute} />
-    <button class="ghost" class:active={showInfo} onclick={() => (showInfo = !showInfo)}>Details</button>
+    <button class="ghost" class:active={showInfo} onclick={() => (showInfo = !showInfo)}>{t("chat.details")}</button>
   </header>
 
   {#if showSearch}
@@ -351,39 +352,36 @@
   {#if showInfo}
     <div class="info">
       <dl>
-        <dt>Address</dt><dd class="mono">{peer.addr || "Not currently on the network"}</dd>
-        <dt>System</dt><dd>{osLabel(peer.os)}</dd>
-        <dt>Version</dt><dd>{peer.version ?? "Known while they're online"}</dd>
-        {#if peer.via}<dt>Found by</dt><dd>{viaLabel[peer.via]}</dd>{/if}
-        <dt>Device ID</dt><dd class="mono">{peer.id}</dd>
-        <dt>Their fingerprint</dt>
-        <dd class="mono">{peer.fingerprint ?? "Known after the first connection"}</dd>
-        {#if me}<dt>Your fingerprint</dt><dd class="mono">{me.fingerprint}</dd>{/if}
+        <dt>{t("chat.address")}</dt><dd class="mono" dir="ltr">{peer.addr || t("chat.notOnNetwork")}</dd>
+        <dt>{t("chat.system")}</dt><dd>{osLabel(peer.os)}</dd>
+        <dt>{t("chat.version")}</dt><dd>{peer.version ?? t("chat.knownOnline")}</dd>
+        {#if peer.via}<dt>{t("chat.foundBy")}</dt><dd>{viaLabel(peer.via)}</dd>{/if}
+        <dt>{t("chat.deviceId")}</dt><dd class="mono" dir="ltr">{peer.id}</dd>
+        <dt>{t("chat.theirFp")}</dt>
+        <dd class="mono" dir="ltr">{peer.fingerprint ?? t("chat.knownAfter")}</dd>
+        {#if me}<dt>{t("chat.yourFp")}</dt><dd class="mono" dir="ltr">{me.fingerprint}</dd>{/if}
       </dl>
       {#if peer.fingerprint}
-        <p class="muted small">
-          To be sure you are talking to the right computer, check that the fingerprint shown on <em>their</em>
-          screen (under Settings) is the same as the one above, then mark it verified. All messages are encrypted either way.
-        </p>
-        <button class="ghost" onclick={toggleVerified}>{peer.verified ? "Remove verification" : "Mark as verified"}</button>
+        <p class="muted small">{t("chat.verifyNote")}</p>
+        <button class="ghost" onclick={toggleVerified}>{peer.verified ? t("chat.unverify") : t("chat.verify")}</button>
       {/if}
     </div>
   {/if}
 
   <div class="messages" bind:this={scroller}>
     {#if hasMore}
-      <button class="link older" onclick={loadOlder}>Load older messages</button>
+      <button class="link older" onclick={loadOlder}>{t("chat.loadOlder")}</button>
     {/if}
     {#if !loading && items.length === 0}
       <div class="empty muted">
-        No messages yet. Say hello to {peer.name}, or drop a file here to send it.
+        {t("chat.empty", { name: peer.name })}
       </div>
     {/if}
     {#each items as item, i (item.key)}
       {#if showDay(i)}<div class="day muted small">{day(item.ts)}</div>{/if}
       {#if item.kind === "c"}
         {@const c = item.c}
-        <CallLogLine e={c} name={peer.name} action={c.outcome !== "peep" && (!c.outgoing && c.outcome === "missed" || c.outgoing && c.outcome !== "answered") ? "Call back" : null}
+        <CallLogLine e={c} name={peer.name} action={c.outcome !== "peep" && (!c.outgoing && c.outcome === "missed" || c.outgoing && c.outcome !== "answered") ? t("chat.callBack") : null}
           onAction={callPeer} />
       {:else if item.kind === "t"}
         <FileCard t={item.t} peerName={peer.name} onError={(e) => (error = e)} />
@@ -392,14 +390,14 @@
       {@const r = m.reply_to ? messages.find((x) => x.id === m.reply_to) : null}
       <MessageBubble id={m.id} outgoing={m.outgoing} text={shownText(m)} deleted={m.deleted} edited={m.edited_text !== null}
         reactions={m.reactions} pending={m.status === "pending"} flash={flashId === m.id}
-        reply={m.reply_to ? { id: m.reply_to, name: r ? nameFor(r) : "", text: r ? (r.deleted ? "Deleted message" : shownText(r)) : "" } : null}
-        nameOf={(id) => (id === peer.id ? peer.name : "You")} onReply={() => startReply(m)} onReact={(e, on) => reactTo(m, e, on)}
+        reply={m.reply_to ? { id: m.reply_to, name: r ? nameFor(r) : "", text: r ? (r.deleted ? t("chat.deletedMsg") : shownText(r)) : "" } : null}
+        nameOf={(id) => (id === peer.id ? peer.name : t("chat.you"))} onReply={() => startReply(m)} onReact={(e, on) => reactTo(m, e, on)}
         onEdit={m.outgoing ? () => startEdit(m) : undefined} onDelete={m.outgoing ? () => remove(m) : undefined} onJump={jump}>
         {#snippet meta()}
           {clock(m.ts)}
           {#if m.outgoing}
             <span class="tick" class:read={m.status === "read"}
-              title={m.status === "read" ? "Read" : m.status === "sent" ? "Delivered" : "Waiting to be delivered"}>
+              title={m.status === "read" ? t("chat.read") : m.status === "sent" ? t("chat.delivered") : t("chat.waitingDelivery")}>
               {m.status === "read" ? "✓✓" : m.status === "sent" ? "✓" : "🕓"}
             </span>
           {/if}
@@ -410,21 +408,21 @@
   </div>
 
   {#if dragging}
-    <div class="drop" aria-hidden="true"><div>Drop to send to {peer.name}</div></div>
+    <div class="drop" aria-hidden="true"><div>{t("chat.dropTo", { name: peer.name })}</div></div>
   {/if}
 
   {#if pendingCount > 0 && !peer.online}
     <div class="queued small">
-      {pendingCount === 1 ? "1 item" : `${pendingCount} items`} will be delivered when {peer.name} is back online.
+      {tn("chat.queued", pendingCount, { name: peer.name })}
     </div>
   {/if}
   {#if error}<div class="error small">{error}</div>{/if}
 
   {#if typingUntil > now}
-    <div class="typing small muted"><span class="dots"><i></i><i></i><i></i></span>{peer.name} is typing…</div>
+    <div class="typing small muted"><span class="dots"><i></i><i></i><i></i></span>{t("chat.typing", { name: peer.name })}</div>
   {/if}
-  <Composer bind:this={composer} scope={{ peerId: peer.id }} placeholder={`Message ${peer.name}`} bind:reply bind:editing
-    onSend={send} onSaveEdit={(id, t) => editMessage({ peerId: peer.id }, id, t)} onFiles={send_paths} onPickFiles={pickFiles}
+  <Composer bind:this={composer} scope={{ peerId: peer.id }} placeholder={t("chat.messageTo", { name: peer.name })} bind:reply bind:editing
+    onSend={send} onSaveEdit={(id, text) => editMessage({ peerId: peer.id }, id, text)} onFiles={send_paths} onPickFiles={pickFiles}
     onEditLast={editLast} onError={(e) => (error = e)} />
 </section>
 
